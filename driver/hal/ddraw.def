@@ -1,0 +1,5 @@
+; the heap manager that DDRAW.DLL has for display drivers
+LIBRARY DDRAW.DLL
+EXPORTS
+    HeapVidMemAllocAligned@20
+    VidMemFree@8

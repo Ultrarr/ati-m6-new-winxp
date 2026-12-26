@@ -1,0 +1,1679 @@
+/* ATIM6DD.DLL, Direct3D: a DirectX 7 style driver (DrawPrimitives2 and
+ * surface handles) for the 3D engine of the R100 family.
+ *
+ * The runtime transforms and clips. A call of DrawPrimitives2 brings a list
+ * of commands: states are only noted, the registers that differ are written
+ * before the next triangle, and the vertices are copied into packets as they
+ * are: the chip takes Direct3D's own layout, and does the culling and the
+ * triangle setup.
+ *
+ * Registers from the headers of the MIT-licensed DRM, Mesa and X.org
+ * drivers.
+ * SPDX-License-Identifier: MIT */
+#include <initguid.h>
+#include "m6hal.h"
+#include <d3dhal.h>
+
+/* missing in MinGW's headers */
+struct _DDHAL_CREATESURFACEEXDATA {
+    DWORD dwFlags;
+    LPDDRAWI_DIRECTDRAW_LCL lpDDLcl;
+    LPDDRAWI_DDRAWSURFACE_LCL lpDDSLcl;
+    HRESULT ddRVal;
+};
+struct _DDHAL_DESTROYDDLOCALDATA {
+    DWORD dwFlags;
+    LPDDRAWI_DIRECTDRAW_LCL pDDLcl;
+    HRESULT ddRVal;
+};
+struct _D3DHAL_VALIDATETEXTURESTAGESTATEDATA {
+    ULONG_PTR dwhContext;
+    DWORD dwFlags;
+    ULONG_PTR dwReserved;
+    DWORD dwNumPasses;
+    HRESULT ddrval;
+};
+#define MISC2_CREATESURFACEEX   2
+#define MISC2_DESTROYDDLOCAL    8
+#define CB3_VALIDATE            4
+#define CB3_DRAWPRIMITIVES2     8
+#define CONTEXT_BAD             0x200
+#define COMMAND_UNPARSED        MAKE_DDHRESULT(3000)
+typedef HRESULT (CALLBACK *PARSE_UNKNOWN)(void *command, void **next);
+
+/* PP_CNTL */
+#define PP_SCISSOR      (1u << 1)
+#define PP_TEX(n)       (1u << (4 + (n)))
+#define PP_BLEND(n)     (1u << (12 + (n)))
+#define PP_SPECULAR     (1u << 21)
+#define PP_FOG          (1u << 22)
+#define PP_ALPHA_TEST   (1u << 23)
+#define FOG_FROM_VERTEX (3u << 25)      /* PP_FOG_COLOR: the specular colour's alpha */
+#define KEY_UNEQUAL     (2u << 16)      /* PP_MISC: texels of the key's colour are not drawn */
+/* PP_TXFILTER */
+#define TF_MAG_LINEAR   (1u << 0)
+#define TF_MIN(f)       ((DWORD)(f) << 1)   /* 1 linear, 2 with levels, +1 between them, +4 linear in them */
+#define TF_BIAS(b)      ((DWORD)(b) << 8)
+#define TF_LEVELS(n)    ((DWORD)(n) << 16)
+#define TF_CLAMP_S(m)   ((DWORD)(m) << 23)
+#define TF_CLAMP_T(m)   ((DWORD)(m) << 27)
+/* PP_TXFORMAT */
+#define TX_ALPHA        (1u << 6)
+#define TX_ROUTE(n)     ((DWORD)(n) << 24)  /* which of the vertex's coordinates */
+#define TX_KEY          (1u << 29)
+#define TX_PERSPECTIVE  (1u << 31)
+/* the units' arithmetic: PP_TXCBLEND, PP_TXABLEND. Three arguments, each
+ * the colour (even) or the alpha (odd) of something */
+enum { FROM_ZERO = 0, FROM_CURRENT = 2, FROM_DIFFUSE = 4, FROM_SPECULAR = 6, FROM_FACTOR = 8, FROM_TEXTURE = 10 };
+#define FROM_ALPHA      1
+#define FROM_INVERTED   0x100
+#define FROM_ONE        (FROM_ZERO | FROM_INVERTED)
+#define TB_ADD          (0u << 18)      /* A * B + C */
+#define TB_SUBTRACT     (1u << 18)      /* A * B - C */
+#define TB_ADDSIGNED    (2u << 18)      /* A * B + C - 1/2 */
+#define TB_BLEND        (3u << 18)      /* A * (1 - C) + B * C */
+#define TB_DOT3         (4u << 18)
+#define TB_SCALE(n)     ((DWORD)(n) << 21)  /* 1: twice, 2: four times */
+#define TB_CLAMP        (1u << 23)
+/* RB3D_CNTL */
+#define RB_BLEND        (1u << 0)
+#define RB_PLANE_MASK   (1u << 1)
+#define RB_DITHER       (1u << 2)
+#define RB_ROUND        (1u << 3)
+#define RB_STENCIL      (1u << 7)
+#define RB_Z            (1u << 8)
+#define RB_FORMAT(f)    ((DWORD)(f) << 10)
+#define RB_ZBLOCK16     (1u << 15)
+/* RB3D_ZSTENCILCNTL */
+#define ZS_Z24          2u
+#define ZS_Z_TEST(f)    ((DWORD)(f) << 4)
+#define ZS_S_TEST(f)    ((DWORD)(f) << 12)
+#define ZS_FAIL(o)      ((DWORD)(o) << 16)
+#define ZS_PASS(o)      ((DWORD)(o) << 20)
+#define ZS_ZFAIL(o)     ((DWORD)(o) << 24)
+#define ZS_Z_WRITE      (1u << 30)
+/* SE_CNTL */
+#define SE_CCW_SOLID    (3u << 1)       /* the front is what runs clockwise */
+#define SE_CW_SOLID     (3u << 3)
+#define SE_FLAT_FIRST   (0u << 6)       /* flat shading takes the first vertex's colours */
+#define SE_COLORS(m)    ((m) << 8 | (m) << 10 | (m) << 12)  /* 1 flat, 2 Gouraud: diffuse, alpha, specular */
+#define SE_FOG_GOURAUD  (2u << 14)
+#define SE_ROUND        (1u << 28 | 1u << 30)   /* to 1/8 of a pixel; the centres are Direct3D's */
+/* SE_VTX_FMT, in the order of the vertex: X Y Z W, colours, coordinates */
+#define VF_XYZW         0x80000001u
+#define VF_COLOR        0x00000008u
+#define VF_SPECULAR     0x00000040u
+static const DWORD VF_ST[3] = { 0x080, 0x100, 0x400 };
+/* SE_VF_CNTL */
+enum { POINT_LIST = 1, LINES, LINE_STRIP, TRIANGLES, FAN, STRIP };
+#define VC_INLINE       0x1B0u          /* the vertices follow; as the R100 has them; B G R A in memory */
+
+#define LEVELS 11                       /* 1024 to 1 */
+#define UNITS 3
+
+void *memset(void *d, int c, size_t n)
+{
+    BYTE *p = d;
+    __asm__ volatile("rep stosb" : "+D"(p), "+c"(n) : "a"(c) : "memory");
+    return d;
+}
+void *memcpy(void *d, const void *s, size_t n)
+{
+    void *p = d;
+    DWORD w = n / 4;
+    __asm__ volatile("rep movsl" : "+D"(p), "+S"(s), "+c"(w) : : "memory");
+    w = n & 3;
+    __asm__ volatile("rep movsb" : "+D"(p), "+S"(s), "+c"(w) : : "memory");
+    return d;
+}
+
+/* ------------------------------------------------------------ formats */
+
+typedef struct { DWORD bits, a, r, g, b, chip; } FORMAT;
+static const FORMAT texture_formats[] = {
+    { 16, 0,          0xF800,   0x07E0, 0x001F, 4 },
+    { 16, 0,          0x7C00,   0x03E0, 0x001F, 3 },
+    { 16, 0x8000,     0x7C00,   0x03E0, 0x001F, 3 },
+    { 16, 0xF000,     0x0F00,   0x00F0, 0x000F, 5 },
+    { 32, 0xFF000000, 0xFF0000, 0xFF00, 0x00FF, 6 },
+    { 32, 0,          0xFF0000, 0xFF00, 0x00FF, 6 },
+    { 8,  0,          0xE0,     0x1C,   0x03,   2 },
+};
+#define NFORMATS (sizeof texture_formats / sizeof *texture_formats)
+
+static const FORMAT *find_format(const DDPIXELFORMAT *p)
+{
+    if (!(p->dwFlags & DDPF_RGB) || p->dwFlags & (DDPF_FOURCC | DDPF_PALETTEINDEXED8 | DDPF_ZBUFFER))
+        return NULL;
+    for (DWORD i = 0; i < NFORMATS; i++) {
+        const FORMAT *f = &texture_formats[i];
+        if (f->bits == p->dwRGBBitCount && f->r == p->dwRBitMask && f->g == p->dwGBitMask && f->b == p->dwBBitMask &&
+            f->a == (p->dwFlags & DDPF_ALPHAPIXELS ? p->dwRGBAlphaBitMask : 0))
+            return f;
+    }
+    return NULL;
+}
+
+static DDPIXELFORMAT screen;
+
+const DDPIXELFORMAT *format_of(LPDDRAWI_DDRAWSURFACE_LCL s)
+{
+    if (s->dwFlags & DDRAWISURF_HASPIXELFORMAT)
+        return &s->lpGbl->ddpfSurface;
+    if (screen.dwRGBBitCount != m6->bpp) {
+        screen.dwSize = sizeof screen;
+        screen.dwFlags = DDPF_RGB | (m6->bpp == 8 ? DDPF_PALETTEINDEXED8 : 0);
+        screen.dwRGBBitCount = m6->bpp;
+        screen.dwRBitMask = m6->bpp == 16 ? 0xF800 : 0xFF0000;
+        screen.dwGBitMask = m6->bpp == 16 ? 0x07E0 : 0x00FF00;
+        screen.dwBBitMask = m6->bpp == 16 ? 0x001F : 0x0000FF;
+    }
+    return &screen;
+}
+
+/* the chip's number for a format it can draw to, or 0 */
+static DWORD target_format(const DDPIXELFORMAT *p)
+{
+    const FORMAT *f = find_format(p);
+    return f && (f->chip == 4 || f->chip == 3 || f->chip == 6) ? f->chip : 0;
+}
+
+/* Depth buffers have 16 bits, or 24 and perhaps 8 of stencil on top. */
+static BOOL depth_format(const DDPIXELFORMAT *p)
+{
+    if (!(p->dwFlags & DDPF_ZBUFFER))
+        return FALSE;
+    if (p->dwFlags & DDPF_STENCILBUFFER)
+        return p->dwZBufferBitDepth == 32 && p->dwStencilBitDepth == 8 && p->dwZBitMask == 0xFFFFFF;
+    return p->dwZBufferBitDepth == 16 || p->dwZBufferBitDepth == 32;
+}
+
+DWORD bytes_of(LPDDRAWI_DDRAWSURFACE_LCL s)
+{
+    const DDPIXELFORMAT *p = format_of(s);
+    return (s->ddsCaps.dwCaps & DDSCAPS_ZBUFFER ? p->dwZBufferBitDepth : p->dwRGBBitCount) / 8;
+}
+
+BOOL d3d_can_create(LPDDSURFACEDESC s)
+{
+    const DDPIXELFORMAT *p = &s->ddpfPixelFormat;
+    if (s->ddsCaps.dwCaps & DDSCAPS_ZBUFFER) {
+        if (s->dwFlags & DDSD_PIXELFORMAT)
+            return depth_format(p);
+        return !(s->dwFlags & DDSD_ZBUFFERBITDEPTH) || s->dwZBufferBitDepth == 16 || s->dwZBufferBitDepth == 32;
+    }
+    if (!(s->dwFlags & DDSD_PIXELFORMAT))
+        return m6->bpp != 8;
+    if (s->ddsCaps.dwCaps & DDSCAPS_TEXTURE && !find_format(p))
+        return FALSE;
+    return !(s->ddsCaps.dwCaps & DDSCAPS_3DDEVICE) || target_format(p);
+}
+
+/* ----------------------------------------------------------- surfaces */
+
+/* What a handle stands for. Handles are small numbers that each DirectDraw
+ * object of each process counts for itself; they are kept in pages. */
+typedef struct {
+    LPDDRAWI_DDRAWSURFACE_LCL lcl;
+    BYTE chip;                  /* the texture format; 0: no texture for the chip */
+    BYTE alpha;                 /* the format has alpha */
+    BYTE lw, lh;                /* log2 of width and height */
+    BYTE levels;                /* that the chip can use */
+    BYTE spare[3];
+    DWORD ofs;                  /* from the start of the video memory */
+} SURF;                         /* 16 bytes */
+#define PAGES 32
+static struct { LPDDRAWI_DIRECTDRAW_LCL dd; DWORD pid, first, used; } pages[PAGES];
+static SURF surfs[PAGES][256];
+static DWORD tick;
+
+static SURF *find_surf(LPDDRAWI_DIRECTDRAW_LCL dd, DWORD pid, DWORD handle)
+{
+    DWORD first = handle & ~255u;
+    for (int i = 0; i < PAGES; i++)
+        if (pages[i].dd == dd && pages[i].pid == pid && pages[i].first == first) {
+            pages[i].used = ++tick;
+            return &surfs[i][handle & 255];
+        }
+    return NULL;
+}
+
+/* a new page; when all are taken, the one not used for the longest time */
+static SURF *add_surf(LPDDRAWI_DIRECTDRAW_LCL dd, DWORD pid, DWORD handle)
+{
+    int n = 0;
+    SURF *s = find_surf(dd, pid, handle);
+    if (s)
+        return s;
+    for (int i = 1; i < PAGES; i++)
+        if (pages[i].used < pages[n].used)
+            n = i;
+    memset(surfs[n], 0, sizeof surfs[n]);
+    pages[n].dd = dd;
+    pages[n].pid = pid;
+    pages[n].first = handle & ~255u;
+    pages[n].used = ++tick;
+    return &surfs[n][handle & 255];
+}
+
+static LPDDRAWI_DDRAWSURFACE_LCL next_level(LPDDRAWI_DDRAWSURFACE_LCL s)
+{
+    for (LPATTACHLIST a = s->lpAttachList; a; a = a->lpLink) {
+        LPDDRAWI_DDRAWSURFACE_LCL n = a->lpAttached;
+        if (n && n->ddsCaps.dwCaps & DDSCAPS_TEXTURE &&
+            (n->lpGbl->wWidth < s->lpGbl->wWidth || n->lpGbl->wHeight < s->lpGbl->wHeight))
+            return n;
+    }
+    return NULL;
+}
+
+static int log2_of(DWORD n)
+{
+    int l = 0;
+    while (n >>= 1)
+        l++;
+    return l;
+}
+
+/* the textures in AGP memory: where programs see them, and the chip */
+
+/* a row of texels, as the chip expects it */
+static DWORD row_of(DWORD w, DWORD bits) { return (w * bits / 8 + 31) & ~31u; }
+
+/* The chip gets the address of the largest level alone: the others must
+ * follow one behind the other, their rows filled up to 32 bytes. */
+static void describe(SURF *s, LPDDRAWI_DDRAWSURFACE_LCL l)
+{
+    const FORMAT *f = find_format(format_of(l));
+    DWORD w = l->lpGbl->wWidth, h = l->lpGbl->wHeight, end;
+
+    s->lcl = l;
+    s->chip = s->levels = 0;
+    if (!f || !(l->ddsCaps.dwCaps & DDSCAPS_TEXTURE) || !w || !h || w > 1024 || h > 1024 || w & (w - 1) || h & (h - 1))
+        return;
+    s->lw = (BYTE)log2_of(w);
+    s->lh = (BYTE)log2_of(h);
+    s->alpha = f->a != 0;
+    s->ofs = end = l->lpGbl->fpVidMem - m6->fb_lin;
+    if (end & 31)
+        return;
+    for (; l && s->levels < LEVELS; l = next_level(l), w = w > 1 ? w / 2 : 1, h = h > 1 ? h / 2 : 1) {
+        LPDDRAWI_DDRAWSURFACE_GBL g = l->lpGbl;
+        if (g->wWidth != w || g->wHeight != h || (DWORD)g->lPitch != row_of(w, f->bits) ||
+            g->fpVidMem - m6->fb_lin != end || end >= m6->vram)
+            break;
+        end += h * (DWORD)g->lPitch;
+        s->levels++;
+    }
+    if (s->levels)
+        s->chip = (BYTE)f->chip;
+}
+
+static struct context3d *owner; /* whose states the registers hold */
+
+static DWORD WINAPI CreateSurfaceEx(LPDDHAL_CREATESURFACEEXDATA d)
+{
+    LPDDRAWI_DDRAWSURFACE_LCL l = d->lpDDSLcl;
+    DWORD h = l->lpSurfMore->dwSurfaceHandle;
+    if (h)
+        describe(add_surf(d->lpDDLcl, GetCurrentProcessId(), h), l);
+    owner = NULL;
+    texels_change();
+    d->ddRVal = DD_OK;
+    return HANDLED;
+}
+
+/* DDRAW's heap manager (dmemmgr.h) */
+typedef struct { DWORD start, pitch, reserved[2]; } ALIGNMENT;
+DECLSPEC_IMPORT FLATPTR WINAPI HeapVidMemAllocAligned(LPVIDMEM heap, DWORD w, DWORD h, ALIGNMENT *a, LPLONG pitch);
+DECLSPEC_IMPORT FLATPTR WINAPI HeapVidMemAllocAligned(LPVIDMEM heap, DWORD w, DWORD h, ALIGNMENT *a, LPLONG pitch);
+DECLSPEC_IMPORT void WINAPI VidMemFree(LPVMEMHEAP heap, FLATPTR p);
+
+/* Textures are placed here and not by DDRAW: see describe(). So are depth
+ * buffers: the chip arranges their pixels in tiles, which needs whole pages
+ * and a multiple of 64 pixels by 16 rows.
+ *
+ * dwReserved1 marks a surface as ours; the first of a chain has the block. */
+DWORD WINAPI CreateSurface(LPDDHAL_CREATESURFACEDATA d)
+{
+    LPDDRAWI_DDRAWSURFACE_LCL l = d->lplpSList[0];
+    const DWORD caps = l->ddsCaps.dwCaps;
+    const BOOL depth = (caps & DDSCAPS_ZBUFFER) != 0;
+    ALIGNMENT a = { depth ? 4096 : 32, depth ? 4096 : 32, { 0, 0 } };
+    DWORD bytes = bytes_of(l), all = 0;
+    LPVIDMEM heap = &d->lpDD->vmiData.pvmList[0];
+    FLATPTR p;
+
+    d->ddRVal = DD_OK;
+    if (!(caps & (DDSCAPS_TEXTURE | DDSCAPS_ZBUFFER)) ||
+        caps & (DDSCAPS_SYSTEMMEMORY | DDSCAPS_PRIMARYSURFACE | DDSCAPS_FLIP) || !bytes)
+        return NOTHANDLED;
+    for (DWORD i = 0; i < d->dwSCnt; i++) {
+        LPDDRAWI_DDRAWSURFACE_GBL g = d->lplpSList[i]->lpGbl;
+        g->lPitch = depth ? (LONG)(((g->wWidth + 63) & ~63u) * bytes) : (LONG)row_of(g->wWidth, bytes * 8);
+        all += (DWORD)g->lPitch * (depth ? (g->wHeight + 15) & ~15u : g->wHeight);
+    }
+    p = HeapVidMemAllocAligned(heap, all, 1, &a, NULL);
+    if (!p) {
+        d->ddRVal = DDERR_OUTOFVIDEOMEMORY;
+        return HANDLED;
+    }
+    for (DWORD i = 0, at = p; i < d->dwSCnt; i++) {
+        LPDDRAWI_DDRAWSURFACE_GBL g = d->lplpSList[i]->lpGbl;
+        g->fpVidMem = at;
+        g->lpVidMemHeap = heap->lpHeap;
+        g->dwReserved1 = i ? 1 : p;
+        at += (DWORD)g->lPitch * g->wHeight;
+    }
+    d->lpDDSurfaceDesc->lPitch = l->lpGbl->lPitch;
+    d->lpDDSurfaceDesc->dwFlags |= DDSD_PITCH;
+    return HANDLED;
+}
+
+/* ----------------------------------------------------------- contexts */
+
+#define STATES 256
+#define STAGE_STATES 32
+#define ALPHA_OLD 0x100         /* our own ALPHAOP: the texture's alpha if it has any, else the vertex's */
+typedef struct context3d {
+    DWORD id;                   /* what the runtime knows it by; 0: free */
+    DWORD pid, used;
+    LPDDRAWI_DIRECTDRAW_LCL dd;
+    LPDDRAWI_DDRAWSURFACE_LCL rt, zb;
+    int vx, vy, vw, vh;         /* the viewport */
+    DWORD rs[STATES];
+    DWORD tss[UNITS][STAGE_STATES];
+} CONTEXT3D;
+#define CONTEXTS 32
+static CONTEXT3D contexts[CONTEXTS];
+static DWORD next_id;
+
+static BOOL drawable(LPDDRAWI_DDRAWSURFACE_LCL l)
+{
+    return l && target_format(format_of(l)) && l->lpGbl->fpVidMem - m6->fb_lin < m6->vram;
+}
+
+static DWORD WINAPI ContextCreate(LPD3DHAL_CONTEXTCREATEDATA d)
+{
+    CONTEXT3D *c = &contexts[0];
+    for (int i = 0; i < CONTEXTS; i++) {
+        if (!contexts[i].id) {
+            c = &contexts[i];
+            break;
+        }
+        if (contexts[i].used < c->used)
+            c = &contexts[i];
+    }
+    if (!drawable(d->lpDDSLcl)) {
+        d->ddrval = DDERR_INVALIDPIXELFORMAT;
+        return HANDLED;
+    }
+    if (owner == c)
+        owner = NULL;
+    memset(c, 0, sizeof *c);
+    c->id = ++next_id * CONTEXTS + (DWORD)(c - contexts);
+    c->pid = GetCurrentProcessId();
+    c->used = ++tick;
+    c->dd = d->lpDDLcl;
+    c->rt = d->lpDDSLcl;
+    c->zb = d->lpDDSZLcl;
+    c->vw = c->rt->lpGbl->wWidth;
+    c->vh = c->rt->lpGbl->wHeight;
+    c->rs[D3DRENDERSTATE_ZENABLE] = c->zb != NULL;
+    c->rs[D3DRENDERSTATE_ZWRITEENABLE] = 1;
+    c->rs[D3DRENDERSTATE_ZFUNC] = D3DCMP_LESSEQUAL;
+    c->rs[D3DRENDERSTATE_FILLMODE] = D3DFILL_SOLID;
+    c->rs[D3DRENDERSTATE_SHADEMODE] = D3DSHADE_GOURAUD;
+    c->rs[D3DRENDERSTATE_CULLMODE] = D3DCULL_CCW;
+    c->rs[D3DRENDERSTATE_SRCBLEND] = D3DBLEND_ONE;
+    c->rs[D3DRENDERSTATE_DESTBLEND] = D3DBLEND_ZERO;
+    c->rs[D3DRENDERSTATE_ALPHAFUNC] = D3DCMP_ALWAYS;
+    c->rs[D3DRENDERSTATE_TEXTUREPERSPECTIVE] = 1;
+    c->rs[D3DRENDERSTATE_TEXTUREFACTOR] = 0xFFFFFFFF;
+    c->rs[D3DRENDERSTATE_STENCILFAIL] = c->rs[D3DRENDERSTATE_STENCILZFAIL] = c->rs[D3DRENDERSTATE_STENCILPASS] = D3DSTENCILOP_KEEP;
+    c->rs[D3DRENDERSTATE_STENCILFUNC] = D3DCMP_ALWAYS;
+    c->rs[D3DRENDERSTATE_STENCILMASK] = c->rs[D3DRENDERSTATE_STENCILWRITEMASK] = 0xFFFFFFFF;
+    for (int s = 0; s < UNITS; s++) {
+        DWORD *t = c->tss[s];
+        t[D3DTSS_COLOROP] = s ? D3DTOP_DISABLE : D3DTOP_MODULATE;
+        t[D3DTSS_ALPHAOP] = s ? D3DTOP_DISABLE : D3DTOP_SELECTARG1;
+        t[D3DTSS_COLORARG1] = t[D3DTSS_ALPHAARG1] = D3DTA_TEXTURE;
+        t[D3DTSS_COLORARG2] = t[D3DTSS_ALPHAARG2] = D3DTA_CURRENT;
+        t[D3DTSS_TEXCOORDINDEX] = (DWORD)s;
+        t[D3DTSS_ADDRESSU] = t[D3DTSS_ADDRESSV] = D3DTADDRESS_WRAP;
+        t[D3DTSS_MAGFILTER] = D3DTFG_POINT;
+        t[D3DTSS_MINFILTER] = D3DTFN_POINT;
+        t[D3DTSS_MIPFILTER] = D3DTFP_NONE;
+    }
+    d->dwhContext = c->id;
+    d->ddrval = DD_OK;
+    return HANDLED;
+}
+
+static CONTEXT3D *find_context(ULONG_PTR id)
+{
+    CONTEXT3D *c = &contexts[id % CONTEXTS];
+    return id && c->id == id ? c : NULL;
+}
+
+static void free_context(CONTEXT3D *c)
+{
+    c->id = 0;
+    if (owner == c)
+        owner = NULL;
+}
+
+static DWORD WINAPI ContextDestroy(LPD3DHAL_CONTEXTDESTROYDATA d)
+{
+    CONTEXT3D *c = find_context(d->dwhContext);
+    if (c)
+        free_context(c);
+    d->ddrval = DD_OK;
+    return HANDLED;
+}
+
+static DWORD WINAPI ContextDestroyAll(LPD3DHAL_CONTEXTDESTROYALLDATA d)
+{
+    for (int i = 0; i < CONTEXTS; i++)
+        if (contexts[i].pid == d->dwPID)
+            free_context(&contexts[i]);
+    d->ddrval = DD_OK;
+    return HANDLED;
+}
+
+DWORD WINAPI DestroySurface(LPDDHAL_DESTROYSURFACEDATA d)
+{
+    LPDDRAWI_DDRAWSURFACE_LCL l = d->lpDDSurface;
+    DWORD pid = GetCurrentProcessId();
+
+    for (int i = 0; i < CONTEXTS; i++) {
+        CONTEXT3D *c = &contexts[i];
+        if (c->id && c->pid == pid && (c->rt == l || c->zb == l)) {
+            if (c->rt == l)
+                c->rt = NULL;
+            if (c->zb == l)
+                c->zb = NULL;
+            if (owner == c)
+                owner = NULL;
+        }
+    }
+    /* the handle may be gone already */
+    if (l->ddsCaps.dwCaps & (DDSCAPS_TEXTURE | DDSCAPS_ZBUFFER | DDSCAPS_3DDEVICE))
+        for (int i = 0; i < PAGES; i++)
+            if (pages[i].dd && pages[i].pid == pid)
+                for (int n = 0; n < 256; n++)
+                    if (surfs[i][n].lcl == l) {
+                        surfs[i][n].lcl = NULL;
+                        surfs[i][n].chip = 0;
+                        owner = NULL;
+                    }
+    d->ddRVal = DD_OK;
+    if (!l->lpGbl->dwReserved1)
+        return NOTHANDLED;      /* DDRAW frees the memory */
+    if (l->lpGbl->dwReserved1 != 1)
+        VidMemFree(d->lpDD->vmiData.pvmList[0].lpHeap, l->lpGbl->dwReserved1);
+    l->lpGbl->dwReserved1 = 0;
+    return HANDLED;
+}
+
+static DWORD WINAPI DestroyDDLocal(LPDDHAL_DESTROYDDLOCALDATA d)
+{
+    DWORD pid = GetCurrentProcessId();
+    for (int i = 0; i < PAGES; i++)
+        if (pages[i].dd == d->pDDLcl && pages[i].pid == pid) {
+            pages[i].dd = NULL;
+            pages[i].used = 0;
+        }
+    d->ddRVal = DD_OK;
+    return HANDLED;
+}
+
+/* ---------------------------------------------------------- registers */
+
+int in_3d;
+static int texels_changed;      /* the chip may still have old ones */
+
+/* the registers that triangles need, with what they hold */
+enum { MISC, FOGCOLOR, BLENDS, ZOFFSET, ZPITCH, ZSTENCIL, PPCNTL, RBCNTL, TARGET, EXTENT, TPITCH, SETUP, COORDS, KEYCLR,
+       KEYMASK, STENCILREF, PLANE_BITS, WIDTH, BYPASS, CORNER, DASHES,
+       UNIT, UNIT_REGS = 7, NREGS = UNIT + UNITS * UNIT_REGS };
+enum { TXFILTER, TXFORMAT, TXOFFSET, TXCBLEND, TXABLEND, TXFACTOR, TXBORDER };  /* of a unit */
+static const WORD reg_of[NREGS] = {
+    R_PP_MISC, R_PP_FOG_COLOR, R_RB3D_BLENDCNTL, R_RB3D_DEPTHOFFSET, R_RB3D_DEPTHPITCH, R_RB3D_ZSTENCILCNTL, R_PP_CNTL,
+    R_RB3D_CNTL, R_RB3D_COLOROFFSET, R_RE_WIDTH_HEIGHT, R_RB3D_COLORPITCH, R_SE_CNTL, R_SE_COORD_FMT, R_CLR_CMP_CLR_3D,
+    R_CLR_CMP_MASK_3D, R_RB3D_STENCILREFMASK, R_RB3D_PLANEMASK, R_SE_LINE_WIDTH, R_SE_CNTL_STATUS, R_RE_TOP_LEFT,
+    R_RE_LINE_PATTERN,
+#define UNIT_AT(n) R_PP_TXFILTER(n), R_PP_TXFILTER(n) + 4, R_PP_TXFILTER(n) + 8, R_PP_TXFILTER(n) + 12, \
+                   R_PP_TXFILTER(n) + 16, R_PP_TXFILTER(n) + 20, R_PP_BORDER_COLOR(n)
+    UNIT_AT(0), UNIT_AT(1), UNIT_AT(2)
+};
+static DWORD held[NREGS];
+static BYTE known[NREGS];       /* held[n] is what the register holds */
+
+static inline void set(int n, DWORD v)
+{
+    if (held[n] == v && known[n])
+        return;
+    need(1);
+    put(reg_of[n], v);
+    held[n] = v;
+    known[n] = 1;
+}
+
+void registers_lost(void)
+{
+    memset(known, 0, sizeof known);
+    in_3d = 0;
+    owner = NULL;
+}
+
+void texels_change(void) { texels_changed = 1; }
+
+/* What one engine has drawn must be in memory before the other, or a
+ * texture unit, reads it. */
+static void settle(void)
+{
+    need(4);
+    put(R_RB3D_DSTCACHE_CTLSTAT, DC_FLUSH_ALL);
+    put(R_RB3D_ZCACHE_CTLSTAT, ZC_FLUSH_ALL);
+    put(R_DSTCACHE_CTLSTAT, DC_FLUSH_ALL);
+    put(R_WAIT_UNTIL, WAIT_2D_IDLECLEAN | WAIT_3D_IDLECLEAN | WAIT_HOST_IDLECLEAN);
+}
+
+void leave_3d(void)
+{
+    settle();
+    in_3d = 0;
+}
+
+static void enter_3d(void)
+{
+    if (!in_3d)
+        settle();
+    in_3d = 1;
+    set(BYPASS, TCL_BYPASS);
+    set(COORDS, 3);                     /* X, Y and Z are divided by W already */
+    set(WIDTH, 1 << 4);
+    set(DASHES, 1 << 16 | 0xFFFF);
+}
+
+/* ------------------------------------------------- states to registers */
+
+static struct {
+    DWORD format, size;         /* the chip's vertices: SE_VTX_FMT, dwords */
+    BOOL whole;                 /* those of Direct3D are the same */
+    int ocolor, ospecular, ouv[UNITS];      /* else: where their parts are; 0: none */
+    BOOL nothing;               /* no pixel can be drawn */
+    BOOL flat;
+    DWORD cull;                 /* 0 none, 1 clockwise, 2 the others */
+} vs;
+
+static DWORD fvf, stride;       /* of the vertices at hand */
+static enum { FRESH, NEW_TEXTURE, STALE } stale;    /* what changed since the registers were set */
+static SURF *bound;             /* the only texture, when another like it can take its place */
+static DWORD at_target, at_depth;       /* where the surfaces drawn to were */
+
+static const BYTE test_of[9] = { 7, 0, 1, 3, 2, 5, 6, 4, 7 };   /* by D3DCMP */
+
+static DWORD test(DWORD cmp) { return test_of[cmp < 9 ? cmp : 8]; }
+
+/* by D3DBLEND; of 12 and 13 the source's, the target's is the other */
+static const BYTE factor_of[14] = { 33, 32, 33, 34, 35, 38, 39, 40, 41, 36, 37, 42, 38, 39 };
+
+static SURF *texture(const CONTEXT3D *c, int stage)
+{
+    DWORD h = c->tss[stage][D3DTSS_TEXTUREMAP];
+    SURF *t = h ? find_surf(c->dd, c->pid, h) : NULL;
+    return t && t->chip ? t : NULL;
+}
+
+/* where the unit takes an argument of a stage from */
+static DWORD source(DWORD arg, int stage)
+{
+    DWORD s;
+    switch (arg & D3DTA_SELECTMASK) {
+    case D3DTA_CURRENT:  s = stage ? FROM_CURRENT : FROM_DIFFUSE; break;
+    case D3DTA_TEXTURE:  s = FROM_TEXTURE + 2 * (DWORD)stage; break;
+    case D3DTA_TFACTOR:  s = FROM_FACTOR; break;
+    case D3DTA_SPECULAR: s = FROM_SPECULAR; break;
+    default:             s = FROM_DIFFUSE;
+    }
+    if (arg & D3DTA_ALPHAREPLICATE)
+        s |= FROM_ALPHA;
+    if (arg & D3DTA_COMPLEMENT)
+        s |= FROM_INVERTED;
+    return s;
+}
+
+static DWORD unit(DWORD how, DWORD a, DWORD b, DWORD c, BOOL alpha)
+{
+    DWORD r = how | TB_CLAMP | (a & FROM_INVERTED ? 1u << 15 : 0) | (b & FROM_INVERTED ? 1u << 16 : 0) |
+              (c & FROM_INVERTED ? 1u << 17 : 0);
+    if (alpha)                          /* there it goes without the odd ones */
+        return r | (a & 31) >> 1 | (b & 31) >> 1 << 4 | (c & 31) >> 1 << 8;
+    return r | (a & 31) | (b & 31) << 5 | (c & 31) << 10;
+}
+
+/* PP_TXCBLEND or PP_TXABLEND for a stage's operation */
+static DWORD operation(DWORD op, DWORD arg1, DWORD arg2, int stage, const SURF *t, BOOL alpha)
+{
+    const DWORD current = stage ? FROM_CURRENT : FROM_DIFFUSE;
+    DWORD a = source(arg1, stage), b = source(arg2, stage), by;
+    const BOOL uses1 = (arg1 & D3DTA_SELECTMASK) == D3DTA_TEXTURE, uses2 = (arg2 & D3DTA_SELECTMASK) == D3DTA_TEXTURE;
+
+    if (op == ALPHA_OLD)
+        op = t && t->alpha ? D3DTOP_SELECTARG1 : D3DTOP_DISABLE;
+    /* without a texture the stage lets the colour pass */
+    if (op == D3DTOP_DISABLE || (!t && ((op != D3DTOP_SELECTARG2 && uses1) || (op != D3DTOP_SELECTARG1 && uses2))))
+        return unit(TB_ADD, FROM_ZERO, FROM_ZERO, current, alpha);
+    switch (op) {
+    case D3DTOP_SELECTARG1:   return unit(TB_ADD, FROM_ZERO, FROM_ZERO, a, alpha);
+    case D3DTOP_SELECTARG2:   return unit(TB_ADD, FROM_ZERO, FROM_ZERO, b, alpha);
+    case D3DTOP_MODULATE2X:   return unit(TB_ADD | TB_SCALE(1), a, b, FROM_ZERO, alpha);
+    case D3DTOP_MODULATE4X:   return unit(TB_ADD | TB_SCALE(2), a, b, FROM_ZERO, alpha);
+    case D3DTOP_ADD:          return unit(TB_ADD, a, FROM_ONE, b, alpha);
+    case D3DTOP_ADDSIGNED:    return unit(TB_ADDSIGNED, a, FROM_ONE, b, alpha);
+    case D3DTOP_ADDSIGNED2X:  return unit(TB_ADDSIGNED | TB_SCALE(1), a, FROM_ONE, b, alpha);
+    case D3DTOP_SUBTRACT:     return unit(TB_SUBTRACT, a, FROM_ONE, b, alpha);
+    case D3DTOP_ADDSMOOTH:    return unit(TB_BLEND, b, FROM_ONE, a, alpha);
+    case D3DTOP_DOTPRODUCT3:  return unit(TB_DOT3, a, b, FROM_ZERO, alpha);
+    case D3DTOP_BLENDDIFFUSEALPHA:   by = FROM_DIFFUSE; break;
+    case D3DTOP_BLENDFACTORALPHA:    by = FROM_FACTOR; break;
+    case D3DTOP_BLENDCURRENTALPHA:   by = current; break;
+    case D3DTOP_BLENDTEXTUREALPHA:   by = FROM_TEXTURE + 2 * (DWORD)stage; break;
+    case D3DTOP_BLENDTEXTUREALPHAPM:
+        return unit(TB_ADD, b, (FROM_TEXTURE + 2 * (DWORD)stage) | FROM_ALPHA | FROM_INVERTED, a, alpha);
+    case D3DTOP_MODULATEALPHA_ADDCOLOR:    return unit(TB_ADD, a | FROM_ALPHA, b, a, alpha);
+    case D3DTOP_MODULATECOLOR_ADDALPHA:    return unit(TB_ADD, a, b, a | FROM_ALPHA, alpha);
+    case D3DTOP_MODULATEINVALPHA_ADDCOLOR: return unit(TB_ADD, (a | FROM_ALPHA) ^ FROM_INVERTED, b, a, alpha);
+    case D3DTOP_MODULATEINVCOLOR_ADDALPHA: return unit(TB_ADD, a ^ FROM_INVERTED, b, a | FROM_ALPHA, alpha);
+    default:                  return unit(TB_ADD, a, b, FROM_ZERO, alpha);
+    }
+    return unit(TB_BLEND, b, a, by | FROM_ALPHA, alpha);
+}
+
+static DWORD clamping(DWORD address)
+{
+    static const BYTE mode[5] = { 0, 0, 1, 2, 4 };      /* by D3DTADDRESS */
+    return mode[address < 5 ? address : 0];
+}
+
+/* what depends on the texture alone: its place, size and levels */
+static void place_texture(int n, const DWORD *s, const SURF *t, DWORD rest_of_format)
+{
+    const BOOL lin = s[D3DTSS_MINFILTER] >= D3DTFN_LINEAR;
+    const DWORD mip = s[D3DTSS_MIPFILTER];
+    DWORD f = (s[D3DTSS_MAGFILTER] >= D3DTFG_LINEAR ? TF_MAG_LINEAR : 0) | TF_CLAMP_S(clamping(s[D3DTSS_ADDRESSU])) |
+              TF_CLAMP_T(clamping(s[D3DTSS_ADDRESSV]));
+
+    if (mip <= D3DTFP_NONE || t->levels < 2)
+        f |= TF_MIN(lin);
+    else {
+        union { DWORD d; float f; } bias = { s[D3DTSS_MIPMAPLODBIAS] };
+        int b = bias.f <= -1.0f ? -128 : bias.f < 0 ? (int)(bias.f * 128.0f) : bias.f >= 3.96f ? 127 : (int)(bias.f * 32.0f);
+        f |= TF_MIN(2 | (mip == D3DTFP_LINEAR) | (lin ? 4 : 0)) | TF_LEVELS(t->levels - 1) | TF_BIAS(b & 255);
+    }
+    n = UNIT + n * UNIT_REGS;
+    set(n + TXFILTER, f);
+    set(n + TXFORMAT, rest_of_format | (DWORD)t->lw << 8 | (DWORD)t->lh << 12);
+    set(n + TXOFFSET, card + t->ofs);
+}
+#define SIZE_BITS (15u << 8 | 15u << 12)
+
+/* Programs change the texture far more often than anything else. When the
+ * new one has the same format as the old, only its place and size differ. */
+static BOOL retexture(const CONTEXT3D *c)
+{
+    const SURF *old = bound;
+    SURF *t;
+    if (!old || texels_changed || !(t = texture(c, 0)) || t->chip != old->chip || t->alpha != old->alpha)
+        return FALSE;
+    place_texture(0, c->tss[0], t, held[UNIT + TXFORMAT] & ~SIZE_BITS);
+    bound = t;
+    return TRUE;
+}
+
+/* How the vertices are laid out for the chip: Direct3D's have the same order,
+ * with up to three pairs of coordinates; any others are put together one by
+ * one. */
+static void vertices(void)
+{
+    static const BYTE dwords[4] = { 2, 3, 4, 1 };
+    const int sets = (int)(fvf >> 8 & 15);
+    int at = 4;
+
+    vs.format = VF_XYZW;
+    vs.whole = !(fvf & D3DFVF_RESERVED1) && sets <= UNITS;
+    if (fvf & D3DFVF_RESERVED1)
+        at++;
+    vs.ocolor = vs.ospecular = 0;
+    if (fvf & D3DFVF_DIFFUSE) {
+        vs.ocolor = at++;
+        vs.format |= VF_COLOR;
+    } else
+        vs.whole = FALSE;
+    if (fvf & D3DFVF_SPECULAR) {
+        vs.ospecular = at++;
+        vs.format |= VF_SPECULAR;
+    }
+    for (int i = 0; i < UNITS; i++) {
+        vs.ouv[i] = i < sets ? at : 0;
+        if (i < sets) {
+            DWORD n = dwords[fvf >> (16 + 2 * i) & 3];
+            vs.format |= VF_ST[i];
+            at += (int)n;
+            if (n != 2)
+                vs.whole = FALSE;
+        }
+    }
+    vs.format |= VF_COLOR;
+    vs.size = 5 + (vs.ospecular != 0) + 2 * (DWORD)(sets < UNITS ? sets : UNITS);
+    if (vs.size * 4 != stride)
+        vs.whole = FALSE;
+}
+
+/* brings the registers and vs up to the states; FALSE: no target */
+static BOOL prepare(CONTEXT3D *c)
+{
+    const DWORD *rs = c->rs;
+    LPDDRAWI_DDRAWSURFACE_GBL g, z = c->zb ? c->zb->lpGbl : NULL;
+    const DDPIXELFORMAT *pf;
+    DWORD pp = PP_SCISSOR, rb = RB_ZBLOCK16 | RB_PLANE_MASK, misc, zs = 0, se;
+    int x0, y0, x1, y1, used = 0;
+    const int sets = (int)(fvf >> 8 & 15);
+    SURF *only = NULL;
+
+    if (!drawable(c->rt))
+        return FALSE;
+    g = c->rt->lpGbl;
+    enter_3d();
+    /* what was drawn to may be a texture now */
+    if (texels_changed || at_target != g->fpVidMem) {
+        settle();
+        for (int n = 0; n < UNITS; n++)
+            known[UNIT + n * UNIT_REGS + TXOFFSET] = 0;     /* written again it empties the texture cache */
+        texels_changed = 0;
+    }
+    owner = c;
+    bound = NULL;
+    at_target = g->fpVidMem;
+    at_depth = z ? z->fpVidMem : 0;
+    pf = format_of(c->rt);
+    set(TARGET, card + (g->fpVidMem - m6->fb_lin));
+    set(TPITCH, (DWORD)g->lPitch / (pf->dwRGBBitCount / 8));
+    set(PLANE_BITS, 0xFFFFFFFF);
+    rb |= RB_FORMAT(target_format(pf)) | (rs[D3DRENDERSTATE_DITHERENABLE] ? RB_DITHER : RB_ROUND);
+
+    x0 = c->vx > 0 ? c->vx : 0;
+    y0 = c->vy > 0 ? c->vy : 0;
+    x1 = c->vx + c->vw < g->wWidth ? c->vx + c->vw : g->wWidth;
+    y1 = c->vy + c->vh < g->wHeight ? c->vy + c->vh : g->wHeight;
+    vs.nothing = x0 >= x1 || y0 >= y1;
+    if (!vs.nothing) {
+        set(CORNER, (DWORD)y0 << 16 | (DWORD)x0);
+        set(EXTENT, (DWORD)(y1 - 1) << 16 | (DWORD)(x1 - 1));   /* the last pixel, not the size */
+    }
+
+    if (z) {
+        const BOOL deep = bytes_of(c->zb) == 4;
+        zs = deep ? ZS_Z24 : 0;
+        if (rs[D3DRENDERSTATE_ZENABLE]) {
+            rb |= RB_Z;
+            zs |= ZS_Z_TEST(test(rs[D3DRENDERSTATE_ZFUNC])) | (rs[D3DRENDERSTATE_ZWRITEENABLE] ? ZS_Z_WRITE : 0);
+        }
+        if (rs[D3DRENDERSTATE_STENCILENABLE] && format_of(c->zb)->dwFlags & DDPF_STENCILBUFFER) {
+            rb |= RB_STENCIL;
+            zs |= ZS_S_TEST(test(rs[D3DRENDERSTATE_STENCILFUNC])) | ZS_FAIL((rs[D3DRENDERSTATE_STENCILFAIL] - 1) & 7) |
+                  ZS_PASS((rs[D3DRENDERSTATE_STENCILPASS] - 1) & 7) | ZS_ZFAIL((rs[D3DRENDERSTATE_STENCILZFAIL] - 1) & 7);
+            set(STENCILREF, (rs[D3DRENDERSTATE_STENCILREF] & 255) | (rs[D3DRENDERSTATE_STENCILMASK] & 255) << 16 |
+                            rs[D3DRENDERSTATE_STENCILWRITEMASK] << 24);
+        }
+        if (rb & (RB_Z | RB_STENCIL)) {
+            set(ZOFFSET, card + (z->fpVidMem - m6->fb_lin));
+            set(ZPITCH, (DWORD)z->lPitch / (deep ? 4 : 2));
+            set(ZSTENCIL, zs);
+        }
+    }
+
+    vertices();
+    vs.flat = rs[D3DRENDERSTATE_SHADEMODE] == D3DSHADE_FLAT;
+    vs.cull = rs[D3DRENDERSTATE_CULLMODE] == D3DCULL_CW ? 1 : rs[D3DRENDERSTATE_CULLMODE] == D3DCULL_CCW ? 2 : 0;
+    se = SE_ROUND | SE_FLAT_FIRST | SE_FOG_GOURAUD | SE_COLORS(vs.flat ? 1u : 2u);
+    set(SETUP, se | (vs.cull == 1 ? 0 : SE_CW_SOLID) | (vs.cull == 2 ? 0 : SE_CCW_SOLID));
+
+    misc = KEY_UNEQUAL | (rs[D3DRENDERSTATE_ALPHAREF] & 255) | test(rs[D3DRENDERSTATE_ALPHAFUNC]) << 8;
+    if (rs[D3DRENDERSTATE_ALPHATESTENABLE])
+        pp |= PP_ALPHA_TEST;
+    set(MISC, misc);
+    if (rs[D3DRENDERSTATE_SPECULARENABLE] && vs.ospecular)
+        pp |= PP_SPECULAR;
+    if (rs[D3DRENDERSTATE_FOGENABLE] && vs.ospecular) {
+        pp |= PP_FOG;
+        set(FOGCOLOR, (rs[D3DRENDERSTATE_FOGCOLOR] & 0xFFFFFF) | FOG_FROM_VERTEX);
+    }
+
+    for (int n = 0; n < UNITS; n++) {
+        const DWORD *s = c->tss[n];
+        const int r = UNIT + n * UNIT_REGS;
+        SURF *t = sets ? texture(c, n) : NULL;
+        if (s[D3DTSS_COLOROP] == D3DTOP_DISABLE) {
+            if (n)
+                break;
+            t = NULL;
+            set(r + TXCBLEND, unit(TB_ADD, FROM_ZERO, FROM_ZERO, FROM_DIFFUSE, FALSE));
+            set(r + TXABLEND, unit(TB_ADD, FROM_ZERO, FROM_ZERO, FROM_DIFFUSE, TRUE));
+        } else {
+            set(r + TXCBLEND, operation(s[D3DTSS_COLOROP], s[D3DTSS_COLORARG1], s[D3DTSS_COLORARG2], n, t, FALSE));
+            set(r + TXABLEND, operation(s[D3DTSS_ALPHAOP], s[D3DTSS_ALPHAARG1], s[D3DTSS_ALPHAARG2], n, t, TRUE));
+            set(r + TXFACTOR, rs[D3DRENDERSTATE_TEXTUREFACTOR]);
+        }
+        pp |= PP_BLEND(n);
+        if (t) {
+            const DWORD from = s[D3DTSS_TEXCOORDINDEX] & 0xFFFF;
+            DWORD f = t->chip | (t->alpha ? TX_ALPHA : 0) | TX_ROUTE(from < (DWORD)sets && from < UNITS ? from : 0) |
+                      (rs[D3DRENDERSTATE_TEXTUREPERSPECTIVE] ? TX_PERSPECTIVE : 0);
+            pp |= PP_TEX(n);
+            if (!n && rs[D3DRENDERSTATE_COLORKEYENABLE] && t->lcl && t->lcl->dwFlags & DDRAWISURF_HASCKEYSRCBLT) {
+                f |= TX_KEY;
+                set(KEYCLR, t->lcl->ddckCKSrcBlt.dwColorSpaceLowValue);
+                set(KEYMASK, t->chip == 6 ? 0xFFFFFF : t->chip == 2 ? 0xFF : 0xFFFF);
+            }
+            if (s[D3DTSS_ADDRESSU] == D3DTADDRESS_BORDER || s[D3DTSS_ADDRESSV] == D3DTADDRESS_BORDER)
+                set(r + TXBORDER, s[D3DTSS_BORDERCOLOR]);
+            place_texture(n, s, t, f);
+            only = t;
+        }
+        used++;
+        if (s[D3DTSS_COLOROP] == D3DTOP_DISABLE)
+            break;
+    }
+    if (used == 1 && !rs[D3DRENDERSTATE_COLORKEYENABLE])
+        bound = only;
+
+    if (rs[D3DRENDERSTATE_ALPHABLENDENABLE]) {
+        DWORD s = rs[D3DRENDERSTATE_SRCBLEND], d = rs[D3DRENDERSTATE_DESTBLEND];
+        s = s < 14 ? s : 2;
+        d = s >= 12 ? s ^ 1 : d < 12 ? d : 1;       /* 12 and 13 name both factors */
+        rb |= RB_BLEND;
+        set(BLENDS, (DWORD)factor_of[s] << 16 | (DWORD)factor_of[d] << 24);
+    }
+    set(PPCNTL, pp);
+    set(RBCNTL, rb);
+    return TRUE;
+}
+
+/* ------------------------------------------------------------ vertices */
+
+typedef struct { float x, y, z, rhw; } TLV;
+
+#define ALWAYS static inline __attribute__((always_inline))
+#define PACKET_DWORDS 2048      /* of vertices, at most */
+
+/* a vertex as the chip wants it */
+static DWORD *gather(DWORD *o, const BYTE *v)
+{
+    const DWORD *p = (const DWORD *)v;
+    o[0] = p[0]; o[1] = p[1]; o[2] = p[2]; o[3] = p[3];
+    o[4] = vs.ocolor ? p[vs.ocolor] : 0xFFFFFFFF;
+    o += 5;
+    if (vs.ospecular)
+        *o++ = p[vs.ospecular];
+    for (int i = 0; i < UNITS; i++)
+        if (vs.ouv[i]) {
+            o[0] = p[vs.ouv[i]];
+            o[1] = p[vs.ouv[i] + 1];
+            o += 2;
+        }
+    return o;
+}
+
+ALWAYS DWORD *copy_one(DWORD *o, const BYTE *v)
+{
+    if (__builtin_expect(vs.whole, 1)) {
+        const DWORD *p = (const DWORD *)v;
+        const DWORD n = vs.size;
+        o[0] = p[0]; o[1] = p[1]; o[2] = p[2]; o[3] = p[3]; o[4] = p[4];
+        for (DWORD i = 5; i < n; i++)
+            o[i] = p[i];
+        return o + n;
+    }
+    return gather(o, v);
+}
+
+/* n vertices from v on, or those that x counts from v */
+static DWORD *copy(DWORD *o, const BYTE *v, const WORD *x, DWORD n)
+{
+    const DWORD size = stride;
+    if (x) {
+        for (; n; n--, x++)
+            o = copy_one(o, v + *x * size);
+    } else if (vs.whole) {
+        memcpy(o, v, n * size);
+        o += n * vs.size;
+    } else
+        for (; n; n--, v += size)
+            o = gather(o, v);
+    return o;
+}
+
+static inline DWORD *begin(DWORD type, DWORD n)
+{
+    DWORD *o;
+    room_for((int)(3 + n * vs.size));
+    o = out;
+    o[0] = PACKET3(DRAW_IMMD, 2 + n * vs.size);
+    o[1] = vs.format;
+    o[2] = type | VC_INLINE | n << 16;
+    return o + 3;
+}
+
+/* n vertices as one primitive, in several packets when there are many */
+static void emit(DWORD type, const BYTE *v, const WORD *x, DWORD n)
+{
+    const DWORD most = PACKET_DWORDS / vs.size / 6 * 6;
+    const BYTE *first = x ? v + *x * stride : v;
+    DWORD again = 0;                    /* vertices that the next packet repeats */
+
+    if (type == STRIP)
+        again = 2;
+    else if (type == LINE_STRIP || type == FAN)
+        again = 1;
+    for (DWORD at = 0;; ) {
+        const BOOL hub = type == FAN && at;     /* the fan's first vertex goes before the others */
+        DWORD now = n - at < most - hub ? n - at : most - hub;
+        DWORD *o = begin(type, now + hub);
+        if (hub)
+            o = copy_one(o, first);
+        out = copy(o, x ? v : v + at * stride, x ? x + at : NULL, now);
+        at += now;
+        if (at >= n)
+            return;
+        at -= again;
+    }
+}
+
+static DWORD fill_mode;
+
+/* a triangle by itself: flat ones, whose colour comes from the first vertex,
+ * and those that are not filled */
+static void face(const BYTE *a, const BYTE *b, const BYTE *c)
+{
+    const TLV *p = (const TLV *)a, *q = (const TLV *)b, *r = (const TLV *)c;
+    const BYTE *side[6] = { a, b, b, c, c, a };
+    DWORD *o;
+
+    if (fill_mode != D3DFILL_WIREFRAME && fill_mode != D3DFILL_POINT) {
+        o = begin(TRIANGLES, 3);
+        out = copy_one(copy_one(copy_one(o, a), b), c);
+        return;
+    }
+    if (vs.cull) {
+        float area = (p->x - r->x) * (q->y - r->y) - (p->y - r->y) * (q->x - r->x);
+        if ((area > 0) == (vs.cull == 1))
+            return;
+    }
+    if (fill_mode == D3DFILL_POINT) {
+        o = begin(POINT_LIST, 3);
+        out = copy_one(copy_one(copy_one(o, a), b), c);
+        return;
+    }
+    o = begin(LINES, 6);
+    for (int i = 0; i < 6; i++)
+        o = copy_one(o, side[i]);
+    out = o;
+}
+
+/* n triangles in Direct3D's order of their vertices */
+static void surface(DWORD type, const BYTE *v, const WORD *x, DWORD n)
+{
+#define AT(i) (v + (x ? x[i] : (i)) * stride)
+    if (vs.nothing || !n)
+        return;
+    if (!vs.flat && fill_mode != D3DFILL_WIREFRAME && fill_mode != D3DFILL_POINT) {
+        emit(type, v, x, type == TRIANGLES ? 3 * n : n + 2);
+        return;
+    }
+    for (DWORD i = 0; i < n; i++)
+        if (type == TRIANGLES)
+            face(AT(3 * i), AT(3 * i + 1), AT(3 * i + 2));
+        else if (type == FAN)
+            face(AT(i + 1), AT(i + 2), AT(0));
+        else if (i & 1)
+            face(AT(i), AT(i + 2), AT(i + 1));
+        else
+            face(AT(i), AT(i + 1), AT(i + 2));
+#undef AT
+}
+
+static void lines(DWORD type, const BYTE *v, const WORD *x, DWORD n)
+{
+    if (!vs.nothing && n)
+        emit(type, v, x, type == LINES ? 2 * n : n + 1);
+}
+
+/* ----------------------------------------------------------- commands */
+
+static inline DWORD bits(float f)
+{
+    union { float f; DWORD d; } u = { f };
+    return u.d;
+}
+
+/* Fills with the 3D engine: the only one that knows where the pixels of a
+ * depth buffer are, and it can do the target at the same time. rt NULL: only
+ * the depth buffer. */
+static void paint(LPDDRAWI_DDRAWSURFACE_LCL rt, DWORD color, LPDDRAWI_DDRAWSURFACE_LCL zb, DWORD what, float depth,
+                  DWORD stencil, const RECT *r, DWORD n)
+{
+    LPDDRAWI_DDRAWSURFACE_GBL g = rt ? rt->lpGbl : zb->lpGbl;
+    DWORD rb = RB_PLANE_MASK | RB_ROUND | RB_ZBLOCK16;
+    int w = g->wWidth, h = g->wHeight;
+
+    enter_3d();
+    owner = NULL;                       /* not the registers of any context */
+    if (rt) {
+        const DDPIXELFORMAT *pf = format_of(rt);
+        set(TARGET, card + (g->fpVidMem - m6->fb_lin));
+        set(TPITCH, (DWORD)g->lPitch / (pf->dwRGBBitCount / 8));
+        set(PLANE_BITS, 0xFFFFFFFF);
+        rb |= RB_FORMAT(target_format(pf));
+    } else {                            /* some target there must be; it is not changed */
+        set(TARGET, card + (g->fpVidMem - m6->fb_lin));
+        set(TPITCH, (DWORD)g->lPitch / bytes_of(zb));
+        set(PLANE_BITS, 0);
+        rb |= RB_FORMAT(bytes_of(zb) == 4 ? 6 : 4);
+    }
+    if (zb && what & (D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL)) {
+        const BOOL deep = bytes_of(zb) == 4;
+        set(ZOFFSET, card + (zb->lpGbl->fpVidMem - m6->fb_lin));
+        set(ZPITCH, (DWORD)zb->lpGbl->lPitch / (deep ? 4 : 2));
+        set(ZSTENCIL, (deep ? ZS_Z24 : 0) | ZS_Z_TEST(7) | (what & D3DCLEAR_ZBUFFER ? ZS_Z_WRITE : 0) | ZS_S_TEST(7) |
+                      ZS_FAIL(2) | ZS_PASS(2) | ZS_ZFAIL(2));
+        set(STENCILREF, (stencil & 255) | 0xFFFF0000);
+        rb |= RB_Z | (what & D3DCLEAR_STENCIL ? RB_STENCIL : 0);
+    }
+    set(RBCNTL, rb);
+    set(PPCNTL, PP_SCISSOR | PP_BLEND(0));
+    set(UNIT + TXCBLEND, unit(TB_ADD, FROM_ZERO, FROM_ZERO, FROM_DIFFUSE, FALSE));
+    set(UNIT + TXABLEND, unit(TB_ADD, FROM_ZERO, FROM_ZERO, FROM_DIFFUSE, TRUE));
+    set(SETUP, SE_ROUND | SE_COLORS(2u) | SE_FOG_GOURAUD | SE_CW_SOLID | SE_CCW_SOLID);
+    set(CORNER, 0);
+    set(EXTENT, (DWORD)(h - 1) << 16 | (DWORD)(w - 1));
+    for (; n; n--, r++) {
+        const float x0 = (float)(r->left > 0 ? r->left : 0) - 0.5f, x1 = (float)(r->right < w ? r->right : w) - 0.5f;
+        const float y0 = (float)(r->top > 0 ? r->top : 0) - 0.5f, y1 = (float)(r->bottom < h ? r->bottom : h) - 0.5f;
+        DWORD *o;
+        if (x0 >= x1 || y0 >= y1)
+            continue;
+        room_for(3 + 4 * 5);
+        o = out;
+        *o++ = PACKET3(DRAW_IMMD, 2 + 4 * 5);
+        *o++ = VF_XYZW | VF_COLOR;
+        *o++ = STRIP | VC_INLINE | 4 << 16;
+        for (int i = 0; i < 4; i++) {
+            *o++ = bits(i & 1 ? x1 : x0);
+            *o++ = bits(i & 2 ? y1 : y0);
+            *o++ = bits(depth);
+            *o++ = 0x3F800000;
+            *o++ = color;
+        }
+        out = o;
+    }
+}
+
+/* DDRAW's fill of a depth buffer, how programs before DirectX 7 clear it */
+BOOL depth_fill(LPDDRAWI_DDRAWSURFACE_LCL z, const RECTL *r, DWORD value)
+{
+    const DDPIXELFORMAT *p = format_of(z);
+    const RECT rect = { r->left, r->top, r->right, r->bottom };
+    if (p->dwZBufferBitDepth == 16)
+        paint(NULL, 0, z, D3DCLEAR_ZBUFFER, (float)(value & 0xFFFF) / 65535.0f, 0, &rect, 1);
+    else if (p->dwZBufferBitDepth == 32)
+        paint(NULL, 0, z, D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL, (float)(value & 0xFFFFFF) / 16777215.0f, value >> 24, &rect, 1);
+    else
+        return FALSE;
+    return TRUE;
+}
+
+static void clear(CONTEXT3D *c, const D3DHAL_DP2CLEAR *p, DWORD n)
+{
+    const RECT whole = { c->vx, c->vy, c->vx + c->vw, c->vy + c->vh }, *r = p->Rects;
+    DWORD what = p->dwFlags, color = p->dwFillColor;
+    LPDDRAWI_DDRAWSURFACE_GBL g;
+    const DDPIXELFORMAT *pf;
+    DWORD to;
+    int dx;
+
+    if (!drawable(c->rt))
+        return;
+    if (!n) {
+        r = &whole;
+        n = 1;
+    }
+    if (!c->zb)
+        what &= ~(DWORD)(D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL);
+    else if (!(format_of(c->zb)->dwFlags & DDPF_STENCILBUFFER))
+        what &= ~(DWORD)D3DCLEAR_STENCIL;
+    if (!(what & (D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL)))
+        return;
+    g = c->rt->lpGbl;
+    pf = format_of(c->rt);
+    to = place(g->fpVidMem, (DWORD)g->lPitch, pf->dwRGBBitCount / 8, &dx);
+    if (what & (D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL) || !to) {
+        paint(what & D3DCLEAR_TARGET ? c->rt : NULL, color, c->zb, what, p->dvFillDepth, p->dwFillStencil, r, n);
+        return;
+    }
+    if (pf->dwRGBBitCount == 16)
+        color = pf->dwGBitMask == 0x7E0 ? (color >> 8 & 0xF800) | (color >> 5 & 0x7E0) | (color >> 3 & 0x1F)
+                                        : (color >> 16 & 0x8000) | (color >> 9 & 0x7C00) | (color >> 6 & 0x3E0) | (color >> 3 & 0x1F);
+    if (in_3d)
+        leave_3d();
+    for (; n; n--, r++) {
+        int x0 = r->left > 0 ? r->left : 0, y0 = r->top > 0 ? r->top : 0;
+        int x1 = r->right < g->wWidth ? r->right : g->wWidth, y1 = r->bottom < g->wHeight ? r->bottom : g->wHeight;
+        fill(to, pf->dwRGBBitCount / 8, color, dx + x0, y0, x1 - x0, y1 - y0);
+    }
+}
+
+static void load_texture(CONTEXT3D *c, const D3DHAL_DP2TEXBLT *p)
+{
+    SURF *d = p->dwDDDestSurface ? find_surf(c->dd, c->pid, p->dwDDDestSurface) : NULL;
+    SURF *s = d ? find_surf(c->dd, c->pid, p->dwDDSrcSurface) : NULL;
+    LPDDRAWI_DDRAWSURFACE_LCL dl, sl;
+    RECTL r = p->rSrc;
+    int x = p->pDest.x, y = p->pDest.y;
+
+    if (!d || !s || !d->lcl || !s->lcl)
+        return;
+    dl = d->lcl;
+    sl = s->lcl;
+    while (sl && sl->lpGbl->wWidth > dl->lpGbl->wWidth)         /* the largest levels may stay behind */
+        sl = next_level(sl);
+    submit();
+    engine_wait();                      /* it may still draw with the old texels */
+    for (; dl && sl; dl = next_level(dl), sl = next_level(sl)) {
+        LPDDRAWI_DDRAWSURFACE_GBL dg = dl->lpGbl, sg = sl->lpGbl;
+        DWORD bytes = format_of(dl)->dwRGBBitCount / 8;
+        int w = r.right - r.left, h = r.bottom - r.top;
+        BYTE *to;
+        const BYTE *from;
+        if (format_of(sl)->dwRGBBitCount / 8 != bytes)
+            break;
+        if (x + w > dg->wWidth)
+            w = dg->wWidth - x;
+        if (y + h > dg->wHeight)
+            h = dg->wHeight - y;
+        if (w > 0 && h > 0) {
+            to = (BYTE *)dg->fpVidMem + y * dg->lPitch + x * (int)bytes;
+            from = (const BYTE *)sg->fpVidMem + r.top * sg->lPitch + r.left * (int)bytes;
+            if (dg->lPitch == sg->lPitch && w * (int)bytes == dg->lPitch)
+                memcpy(to, from, (DWORD)(h * dg->lPitch));
+            else
+                for (; h; h--, to += dg->lPitch, from += sg->lPitch)
+                    memcpy(to, from, (DWORD)w * bytes);
+        }
+        x >>= 1;
+        y >>= 1;
+        r.left >>= 1;
+        r.top >>= 1;
+        r.right = (r.right + 1) >> 1;
+        r.bottom = (r.bottom + 1) >> 1;
+    }
+    texels_changed = 1;
+}
+
+/* The texture states of the interfaces before DirectX 7, as the stages'. */
+static void old_state(CONTEXT3D *c, DWORD rs, DWORD v)
+{
+    DWORD *t = c->tss[0];
+    switch (rs) {
+    case D3DRENDERSTATE_TEXTUREHANDLE:
+        t[D3DTSS_TEXTUREMAP] = v;
+        break;
+    case D3DRENDERSTATE_TEXTUREADDRESS:
+        t[D3DTSS_ADDRESSU] = t[D3DTSS_ADDRESSV] = v;
+        break;
+    case D3DRENDERSTATE_TEXTUREADDRESSU:
+        t[D3DTSS_ADDRESSU] = v;
+        break;
+    case D3DRENDERSTATE_TEXTUREADDRESSV:
+        t[D3DTSS_ADDRESSV] = v;
+        break;
+    case D3DRENDERSTATE_TEXTUREMAG:
+        t[D3DTSS_MAGFILTER] = v == D3DFILTER_LINEAR ? D3DTFG_LINEAR : D3DTFG_POINT;
+        break;
+    case D3DRENDERSTATE_TEXTUREMIN: {
+        static const BYTE min[7] = { 1, 1, 2, 1, 2, 1, 2 }, mip[7] = { 1, 1, 1, 2, 2, 3, 3 };
+        if (v > 6)
+            v = 1;
+        t[D3DTSS_MINFILTER] = min[v];
+        t[D3DTSS_MIPFILTER] = mip[v];
+        break;
+    }
+    case D3DRENDERSTATE_TEXTUREMAPBLEND: {
+        static const struct { BYTE op; WORD alpha; } blend[9] = {
+            { D3DTOP_MODULATE, ALPHA_OLD }, { D3DTOP_SELECTARG1, D3DTOP_SELECTARG1 }, { D3DTOP_MODULATE, ALPHA_OLD },
+            { D3DTOP_BLENDTEXTUREALPHA, D3DTOP_SELECTARG2 }, { D3DTOP_MODULATE, D3DTOP_MODULATE },
+            { D3DTOP_SELECTARG1, D3DTOP_SELECTARG1 }, { D3DTOP_MODULATE, D3DTOP_MODULATE },
+            { D3DTOP_SELECTARG1, D3DTOP_SELECTARG1 }, { D3DTOP_ADD, D3DTOP_SELECTARG2 },
+        };
+        if (v > 8)
+            v = 2;
+        t[D3DTSS_COLOROP] = blend[v].op;
+        t[D3DTSS_ALPHAOP] = blend[v].alpha;
+        t[D3DTSS_COLORARG1] = t[D3DTSS_ALPHAARG1] = D3DTA_TEXTURE;
+        t[D3DTSS_COLORARG2] = t[D3DTSS_ALPHAARG2] = D3DTA_CURRENT;
+        c->tss[1][D3DTSS_COLOROP] = D3DTOP_DISABLE;
+        break;
+    }
+    }
+}
+
+static BOOL is_old_state(DWORD s)
+{
+    return s == D3DRENDERSTATE_TEXTUREADDRESS || s == D3DRENDERSTATE_TEXTUREADDRESSU ||
+           s == D3DRENDERSTATE_TEXTUREADDRESSV || s == D3DRENDERSTATE_TEXTUREMAG ||
+           s == D3DRENDERSTATE_TEXTUREMIN || s == D3DRENDERSTATE_TEXTUREMAPBLEND;
+}
+
+static PARSE_UNKNOWN parse_unknown;
+
+#define READY() \
+    if (stale == NEW_TEXTURE && retexture(c)) \
+        stale = FRESH; \
+    else if (stale) { \
+        if (!prepare(c)) { d->ddrval = DDERR_SURFACELOST; return HANDLED; } \
+        fill_mode = c->rs[D3DRENDERSTATE_FILLMODE]; \
+        stale = FRESH; \
+    }
+#define V(i) (v + (DWORD)(i) * size)
+
+static DWORD draw(LPD3DHAL_DRAWPRIMITIVES2DATA d)
+{
+    CONTEXT3D *c = find_context(d->dwhContext);
+    const BYTE *p = (const BYTE *)d->lpDDCommands->lpGbl->fpVidMem + d->dwCommandOffset, *start = p;
+    const BYTE *end = p + d->dwCommandLength, *v;
+    const DWORD size = d->dwVertexSize;
+    DWORD i, n;
+
+    if (d->dwFlags & D3DHALDP2_USERMEMVERTICES)
+        v = (const BYTE *)d->lpVertices + d->dwVertexOffset;
+    else
+        v = d->lpDDVertex ? (const BYTE *)d->lpDDVertex->lpGbl->fpVidMem + d->dwVertexOffset : NULL;
+    d->dwErrorOffset = 0;
+    d->ddrval = DD_OK;
+    if (!c) {
+        d->ddrval = CONTEXT_BAD;
+        return HANDLED;
+    }
+    if (c->rt && still_shown(c->rt->lpGbl->fpVidMem)) {
+        d->ddrval = DDERR_WASSTILLDRAWING;      /* the runtime calls again */
+        return HANDLED;
+    }
+    c->used = ++tick;
+    if (m6->reinit)
+        engine_init();
+    /* a texture's colour key can change without a command */
+    if (owner != c || !in_3d || texels_changed || c->rs[D3DRENDERSTATE_COLORKEYENABLE] || fvf != d->dwVertexType || !c->rt ||
+        c->rt->lpGbl->fpVidMem != at_target || (c->zb ? c->zb->lpGbl->fpVidMem : 0) != at_depth)
+        stale = STALE;
+    fvf = d->dwVertexType;
+    stride = size;
+
+    while (p < end) {
+        const D3DHAL_DP2COMMAND *cmd = (const D3DHAL_DP2COMMAND *)p;
+        const BYTE *q = p + sizeof *cmd;
+        const BYTE *w;
+        n = cmd->wPrimitiveCount;
+
+        switch (cmd->bCommand) {
+        /* ---- states */
+        case D3DDP2OP_RENDERSTATE:
+            for (i = 0; i < n; i++, q += 8) {
+                DWORD s = ((const DWORD *)q)[0], val = ((const DWORD *)q)[1];
+                if (s < STATES) {
+                    if (d->lpdwRStates)
+                        d->lpdwRStates[s] = val;
+                    if (s == D3DRENDERSTATE_TEXTUREHANDLE) {
+                        if (c->tss[0][D3DTSS_TEXTUREMAP] != val && stale == FRESH)
+                            stale = NEW_TEXTURE;
+                    } else if (c->rs[s] != val || is_old_state(s))
+                        stale = STALE;
+                    c->rs[s] = val;
+                    old_state(c, s, val);
+                }
+            }
+            break;
+        case D3DDP2OP_TEXTURESTAGESTATE:
+            for (i = 0; i < n; i++, q += 8) {
+                const D3DHAL_DP2TEXTURESTAGESTATE *s = (const D3DHAL_DP2TEXTURESTAGESTATE *)q;
+                if (s->wStage < UNITS && s->TSState < STAGE_STATES) {
+                    DWORD *t = c->tss[s->wStage];
+                    if (t[s->TSState] == s->dwValue && s->TSState != D3DTSS_ADDRESS)
+                        continue;
+                    t[s->TSState] = s->dwValue;
+                    if (s->TSState == D3DTSS_ADDRESS)
+                        t[D3DTSS_ADDRESSU] = t[D3DTSS_ADDRESSV] = s->dwValue;
+                    if (s->wStage || s->TSState != D3DTSS_TEXTUREMAP)
+                        stale = STALE;
+                    else if (stale == FRESH)
+                        stale = NEW_TEXTURE;
+                }
+            }
+            break;
+        case D3DDP2OP_VIEWPORTINFO: {
+            const D3DHAL_DP2VIEWPORTINFO *s = (const D3DHAL_DP2VIEWPORTINFO *)q;
+            for (i = 0; i < n; i++, s++) {
+                c->vx = (int)s->dwX;
+                c->vy = (int)s->dwY;
+                c->vw = (int)s->dwWidth;
+                c->vh = (int)s->dwHeight;
+            }
+            q = (const BYTE *)s;
+            stale = STALE;
+            break;
+        }
+        case D3DDP2OP_SETRENDERTARGET: {
+            const D3DHAL_DP2SETRENDERTARGET *s = (const D3DHAL_DP2SETRENDERTARGET *)q;
+            for (i = 0; i < n; i++, s++) {
+                SURF *t = find_surf(c->dd, c->pid, s->hRenderTarget);
+                SURF *z = s->hZBuffer ? find_surf(c->dd, c->pid, s->hZBuffer) : NULL;
+                c->rt = t ? t->lcl : NULL;
+                c->zb = z ? z->lcl : NULL;
+            }
+            q = (const BYTE *)s;
+            stale = STALE;
+            break;
+        }
+        case D3DDP2OP_WINFO:
+        case D3DDP2OP_ZRANGE:
+        case D3DDP2OP_SETPRIORITY:
+        case D3DDP2OP_SETTEXLOD:
+        case D3DDP2OP_UPDATEPALETTE:
+            q += n * 8;
+            break;
+        case D3DDP2OP_SETPALETTE:
+            q += n * sizeof(D3DHAL_DP2SETPALETTE);
+            break;
+        case D3DDP2OP_CLEAR:
+            clear(c, (const D3DHAL_DP2CLEAR *)q, n);
+            q += 16 + n * sizeof(RECT);
+            stale = STALE;
+            break;
+        case D3DDP2OP_TEXBLT:
+            for (i = 0; i < n; i++, q += sizeof(D3DHAL_DP2TEXBLT))
+                load_texture(c, (const D3DHAL_DP2TEXBLT *)q);
+            stale = STALE;
+            break;
+
+        /* ---- points and lines */
+        case D3DDP2OP_POINTS:
+            READY()
+            for (i = 0; i < n; i++, q += 4)
+                if (!vs.nothing && ((const WORD *)q)[0])
+                    emit(POINT_LIST, V(((const WORD *)q)[1]), NULL, ((const WORD *)q)[0]);
+            break;
+        case D3DDP2OP_LINELIST:
+            READY()
+            lines(LINES, V(*(const WORD *)q), NULL, n);
+            q += 2;
+            break;
+        case D3DDP2OP_LINESTRIP:
+            READY()
+            lines(LINE_STRIP, V(*(const WORD *)q), NULL, n);
+            q += 2;
+            break;
+        case D3DDP2OP_INDEXEDLINELIST:
+            READY()
+            lines(LINES, v, (const WORD *)q, n);
+            q += 4 * n;
+            break;
+        case D3DDP2OP_INDEXEDLINELIST2:
+            READY()
+            lines(LINES, V(*(const WORD *)q), (const WORD *)q + 1, n);
+            q += 2 + 4 * n;
+            break;
+        case D3DDP2OP_INDEXEDLINESTRIP:
+            READY()
+            lines(LINE_STRIP, V(*(const WORD *)q), (const WORD *)q + 1, n);
+            q += 2 + 2 * (n + 1);
+            break;
+        case D3DDP2OP_LINELIST_IMM:
+            READY()
+            w = (const BYTE *)((DWORD)(q + 3) & ~3u);
+            lines(LINES, w, NULL, n);
+            q = w + 2 * n * size;
+            break;
+
+        /* ---- triangles */
+        case D3DDP2OP_TRIANGLELIST:
+            READY()
+            surface(TRIANGLES, V(*(const WORD *)q), NULL, n);
+            q += 2;
+            break;
+        case D3DDP2OP_TRIANGLESTRIP:
+            READY()
+            surface(STRIP, V(*(const WORD *)q), NULL, n);
+            q += 2;
+            break;
+        case D3DDP2OP_TRIANGLEFAN:
+            READY()
+            surface(FAN, V(*(const WORD *)q), NULL, n);
+            q += 2;
+            break;
+        case D3DDP2OP_INDEXEDTRIANGLELIST:      /* a fourth word after each three */
+            READY()
+            for (i = 0; i < n; i++, q += 8)
+                surface(TRIANGLES, v, (const WORD *)q, 1);
+            break;
+        case D3DDP2OP_INDEXEDTRIANGLELIST2:
+            READY()
+            surface(TRIANGLES, V(*(const WORD *)q), (const WORD *)q + 1, n);
+            q += 2 + 6 * n;
+            break;
+        case D3DDP2OP_INDEXEDTRIANGLESTRIP:
+            READY()
+            surface(STRIP, V(*(const WORD *)q), (const WORD *)q + 1, n);
+            q += 2 + 2 * (n + 2);
+            break;
+        case D3DDP2OP_INDEXEDTRIANGLEFAN:
+            READY()
+            surface(FAN, V(*(const WORD *)q), (const WORD *)q + 1, n);
+            q += 2 + 2 * (n + 2);
+            break;
+        case D3DDP2OP_TRIANGLEFAN_IMM:
+            READY()
+            w = (const BYTE *)((DWORD)(q + 4 + 3) & ~3u);
+            surface(FAN, w, NULL, n);
+            q = w + (n + 2) * size;
+            break;
+
+        default: {
+            void *next = NULL;
+            HRESULT hr = parse_unknown ? parse_unknown((void *)p, &next) : COMMAND_UNPARSED;
+            if (FAILED(hr) || !next) {
+                d->dwErrorOffset = (DWORD)(p - start);
+                d->ddrval = FAILED(hr) ? hr : COMMAND_UNPARSED;
+                return HANDLED;
+            }
+            q = next;
+        }
+        }
+        p = q;
+    }
+    return HANDLED;
+}
+
+static DWORD WINAPI DrawPrimitives2(LPD3DHAL_DRAWPRIMITIVES2DATA d)
+{
+    DWORD r = draw(d);
+    submit();
+    return r;
+}
+
+static DWORD WINAPI ValidateTextureStageState(LPD3DHAL_VALIDATETEXTURESTAGESTATEDATA d)
+{
+    CONTEXT3D *c = find_context(d->dwhContext);
+    const DWORD ops = 1u << D3DTOP_DISABLE | 1u << D3DTOP_SELECTARG1 | 1u << D3DTOP_SELECTARG2 | 1u << D3DTOP_MODULATE |
+                      1u << D3DTOP_MODULATE2X | 1u << D3DTOP_MODULATE4X | 1u << D3DTOP_ADD | 1u << D3DTOP_ADDSIGNED |
+                      1u << D3DTOP_ADDSIGNED2X | 1u << D3DTOP_SUBTRACT | 1u << D3DTOP_ADDSMOOTH |
+                      1u << D3DTOP_BLENDDIFFUSEALPHA | 1u << D3DTOP_BLENDTEXTUREALPHA | 1u << D3DTOP_BLENDFACTORALPHA |
+                      1u << D3DTOP_BLENDTEXTUREALPHAPM | 1u << D3DTOP_BLENDCURRENTALPHA | 1u << D3DTOP_MODULATEALPHA_ADDCOLOR |
+                      1u << D3DTOP_MODULATECOLOR_ADDALPHA | 1u << D3DTOP_MODULATEINVALPHA_ADDCOLOR |
+                      1u << D3DTOP_MODULATEINVCOLOR_ADDALPHA | 1u << D3DTOP_DOTPRODUCT3;
+    d->ddrval = DD_OK;
+    d->dwNumPasses = 1;
+    for (int s = 0; c && s < UNITS; s++) {
+        DWORD op = c->tss[s][D3DTSS_COLOROP];
+        if (op == D3DTOP_DISABLE)
+            break;
+        if (op > 31 || !(ops >> op & 1)) {
+            d->ddrval = D3DERR_UNSUPPORTEDCOLOROPERATION;
+            d->dwNumPasses = 0;
+        }
+    }
+    return HANDLED;
+}
+
+/* --------------------------------------------------------------- caps */
+
+static DDSURFACEDESC formats[NFORMATS];
+static D3DHAL_GLOBALDRIVERDATA global;
+static D3DHAL_CALLBACKS callbacks;
+
+static void prim_caps(D3DPRIMCAPS *p)
+{
+    p->dwSize = sizeof *p;
+    p->dwMiscCaps = D3DPMISCCAPS_MASKZ | D3DPMISCCAPS_CULLNONE | D3DPMISCCAPS_CULLCW | D3DPMISCCAPS_CULLCCW;
+    p->dwRasterCaps = D3DPRASTERCAPS_DITHER | D3DPRASTERCAPS_ZTEST | D3DPRASTERCAPS_SUBPIXEL | D3DPRASTERCAPS_FOGVERTEX |
+                      D3DPRASTERCAPS_MIPMAPLODBIAS;
+    p->dwZCmpCaps = p->dwAlphaCmpCaps = 0xFF;
+    p->dwSrcBlendCaps = D3DPBLENDCAPS_ZERO | D3DPBLENDCAPS_ONE | D3DPBLENDCAPS_SRCALPHA | D3DPBLENDCAPS_INVSRCALPHA |
+                        D3DPBLENDCAPS_DESTALPHA | D3DPBLENDCAPS_INVDESTALPHA | D3DPBLENDCAPS_DESTCOLOR |
+                        D3DPBLENDCAPS_INVDESTCOLOR | D3DPBLENDCAPS_SRCALPHASAT | D3DPBLENDCAPS_BOTHSRCALPHA | D3DPBLENDCAPS_BOTHINVSRCALPHA;
+    p->dwDestBlendCaps = D3DPBLENDCAPS_ZERO | D3DPBLENDCAPS_ONE | D3DPBLENDCAPS_SRCCOLOR | D3DPBLENDCAPS_INVSRCCOLOR |
+                         D3DPBLENDCAPS_SRCALPHA | D3DPBLENDCAPS_INVSRCALPHA | D3DPBLENDCAPS_DESTALPHA |
+                         D3DPBLENDCAPS_INVDESTALPHA | D3DPBLENDCAPS_DESTCOLOR | D3DPBLENDCAPS_INVDESTCOLOR;
+    p->dwShadeCaps = D3DPSHADECAPS_COLORFLATRGB | D3DPSHADECAPS_COLORGOURAUDRGB | D3DPSHADECAPS_SPECULARFLATRGB |
+                     D3DPSHADECAPS_SPECULARGOURAUDRGB | D3DPSHADECAPS_ALPHAFLATBLEND | D3DPSHADECAPS_ALPHAGOURAUDBLEND |
+                     D3DPSHADECAPS_FOGFLAT | D3DPSHADECAPS_FOGGOURAUD;
+    p->dwTextureCaps = D3DPTEXTURECAPS_PERSPECTIVE | D3DPTEXTURECAPS_POW2 | D3DPTEXTURECAPS_ALPHA |
+                       D3DPTEXTURECAPS_TRANSPARENCY;
+    p->dwTextureFilterCaps =
+        D3DPTFILTERCAPS_NEAREST | D3DPTFILTERCAPS_LINEAR | D3DPTFILTERCAPS_MIPNEAREST | D3DPTFILTERCAPS_MIPLINEAR |
+        D3DPTFILTERCAPS_LINEARMIPNEAREST | D3DPTFILTERCAPS_LINEARMIPLINEAR | D3DPTFILTERCAPS_MINFPOINT |
+        D3DPTFILTERCAPS_MINFLINEAR | D3DPTFILTERCAPS_MIPFPOINT | D3DPTFILTERCAPS_MIPFLINEAR | D3DPTFILTERCAPS_MAGFPOINT |
+        D3DPTFILTERCAPS_MAGFLINEAR;
+    p->dwTextureBlendCaps = D3DPTBLENDCAPS_DECAL | D3DPTBLENDCAPS_MODULATE | D3DPTBLENDCAPS_DECALALPHA |
+                            D3DPTBLENDCAPS_MODULATEALPHA | D3DPTBLENDCAPS_COPY | D3DPTBLENDCAPS_ADD;
+    p->dwTextureAddressCaps = D3DPTADDRESSCAPS_WRAP | D3DPTADDRESSCAPS_MIRROR | D3DPTADDRESSCAPS_CLAMP |
+                              D3DPTADDRESSCAPS_BORDER | D3DPTADDRESSCAPS_INDEPENDENTUV;
+}
+
+static void answer(LPDDHAL_GETDRIVERINFODATA d, const void *data, DWORD size)
+{
+    d->dwActualSize = size;
+    memcpy(d->lpvData, data, size < d->dwExpectedSize ? size : d->dwExpectedSize);
+    d->ddRVal = DD_OK;
+}
+
+static BOOL is(const GUID *a, const GUID *b)
+{
+    const DWORD *x = (const DWORD *)a, *y = (const DWORD *)b;
+    return x[0] == y[0] && x[1] == y[1] && x[2] == y[2] && x[3] == y[3];
+}
+
+static DWORD WINAPI GetDriverInfo(LPDDHAL_GETDRIVERINFODATA d)
+{
+    d->ddRVal = DDERR_CURRENTLYNOTAVAIL;
+    if (is(&d->guidInfo, &GUID_D3DCallbacks3)) {
+        D3DHAL_CALLBACKS3 c = { .dwSize = sizeof c, .dwFlags = CB3_VALIDATE | CB3_DRAWPRIMITIVES2,
+                                .ValidateTextureStageState = ValidateTextureStageState, .DrawPrimitives2 = DrawPrimitives2 };
+        answer(d, &c, sizeof c);
+    } else if (is(&d->guidInfo, &GUID_Miscellaneous2Callbacks)) {
+        DDHAL_DDMISCELLANEOUS2CALLBACKS c = { .dwSize = sizeof c, .dwFlags = MISC2_CREATESURFACEEX | MISC2_DESTROYDDLOCAL,
+                                              .CreateSurfaceEx = CreateSurfaceEx, .DestroyDDLocal = DestroyDDLocal };
+        answer(d, &c, sizeof c);
+    } else if (is(&d->guidInfo, &GUID_D3DExtendedCaps)) {
+        D3DHAL_D3DEXTENDEDCAPS c;
+        memset(&c, 0, sizeof c);
+        c.dwSize = sizeof c;
+        c.dwMinTextureWidth = c.dwMinTextureHeight = 1;
+        c.dwMaxTextureWidth = c.dwMaxTextureHeight = 1024;
+        /* the scissors cut off what lies outside of the viewport */
+        c.dvGuardBandLeft = c.dvGuardBandTop = -2048.0f;
+        c.dvGuardBandRight = c.dvGuardBandBottom = 2047.0f;
+        c.dwFVFCaps = 8;
+        c.dwTextureOpCaps = D3DTEXOPCAPS_DISABLE | D3DTEXOPCAPS_SELECTARG1 | D3DTEXOPCAPS_SELECTARG2 |
+                            D3DTEXOPCAPS_MODULATE | D3DTEXOPCAPS_MODULATE2X | D3DTEXOPCAPS_MODULATE4X | D3DTEXOPCAPS_ADD |
+                            D3DTEXOPCAPS_ADDSIGNED | D3DTEXOPCAPS_ADDSIGNED2X | D3DTEXOPCAPS_SUBTRACT | D3DTEXOPCAPS_ADDSMOOTH |
+                            D3DTEXOPCAPS_BLENDDIFFUSEALPHA | D3DTEXOPCAPS_BLENDTEXTUREALPHA | D3DTEXOPCAPS_BLENDFACTORALPHA |
+                            D3DTEXOPCAPS_BLENDTEXTUREALPHAPM | D3DTEXOPCAPS_BLENDCURRENTALPHA |
+                            D3DTEXOPCAPS_MODULATEALPHA_ADDCOLOR | D3DTEXOPCAPS_MODULATECOLOR_ADDALPHA |
+                            D3DTEXOPCAPS_MODULATEINVALPHA_ADDCOLOR | D3DTEXOPCAPS_MODULATEINVCOLOR_ADDALPHA |
+                            D3DTEXOPCAPS_DOTPRODUCT3;
+        c.dwStencilCaps = 0xFF;         /* all of D3DSTENCILCAPS */
+        c.wMaxTextureBlendStages = c.wMaxSimultaneousTextures = UNITS;
+        answer(d, &c, sizeof c);
+    } else if (is(&d->guidInfo, &GUID_ZPixelFormats)) {
+        struct { DWORD n; DDPIXELFORMAT f[3]; } z;
+        memset(&z, 0, sizeof z);
+        z.n = 3;
+        for (int i = 0; i < 3; i++) {
+            z.f[i].dwSize = sizeof z.f[i];
+            z.f[i].dwFlags = DDPF_ZBUFFER;
+            z.f[i].dwZBufferBitDepth = i ? 32 : 16;
+            z.f[i].dwZBitMask = i ? 0xFFFFFF : 0xFFFF;
+        }
+        z.f[2].dwFlags |= DDPF_STENCILBUFFER;
+        z.f[2].dwStencilBitDepth = 8;
+        z.f[2].dwStencilBitMask = 0xFF000000;
+        answer(d, &z, sizeof z);
+    } else if (is(&d->guidInfo, &GUID_D3DParseUnknownCommandCallback)) {
+        parse_unknown = (PARSE_UNKNOWN)d->lpvData;
+        d->ddRVal = DD_OK;
+    }
+    return HANDLED;
+}
+
+void d3d_init(M6CB32 *cb)
+{
+    in_3d = 0;
+    owner = NULL;
+    texels_change();
+    for (DWORD i = 0; i < NFORMATS; i++) {
+        const FORMAT *f = &texture_formats[i];
+        DDSURFACEDESC *s = &formats[i];
+        s->dwSize = sizeof *s;
+        s->dwFlags = DDSD_CAPS | DDSD_PIXELFORMAT;
+        s->ddsCaps.dwCaps = DDSCAPS_TEXTURE;
+        s->ddpfPixelFormat.dwSize = sizeof(DDPIXELFORMAT);
+        s->ddpfPixelFormat.dwFlags = DDPF_RGB | (f->a ? DDPF_ALPHAPIXELS : 0);
+        s->ddpfPixelFormat.dwRGBBitCount = f->bits;
+        s->ddpfPixelFormat.dwRBitMask = f->r;
+        s->ddpfPixelFormat.dwGBitMask = f->g;
+        s->ddpfPixelFormat.dwBBitMask = f->b;
+        s->ddpfPixelFormat.dwRGBAlphaBitMask = f->a;
+    }
+    global.dwSize = sizeof global;
+    global.hwCaps.dwSize = sizeof global.hwCaps;
+    global.hwCaps.dwFlags = D3DDD_COLORMODEL | D3DDD_DEVCAPS | D3DDD_LINECAPS | D3DDD_TRICAPS | D3DDD_DEVICERENDERBITDEPTH |
+                            D3DDD_DEVICEZBUFFERBITDEPTH;
+    global.hwCaps.dcmColorModel = D3DCOLOR_RGB;
+    global.hwCaps.dwDevCaps = D3DDEVCAPS_FLOATTLVERTEX | D3DDEVCAPS_EXECUTESYSTEMMEMORY | D3DDEVCAPS_TLVERTEXSYSTEMMEMORY |
+                              D3DDEVCAPS_TEXTUREVIDEOMEMORY | D3DDEVCAPS_DRAWPRIMTLVERTEX | D3DDEVCAPS_DRAWPRIMITIVES2 |
+                              D3DDEVCAPS_DRAWPRIMITIVES2EX | D3DDEVCAPS_HWRASTERIZATION;
+    prim_caps(&global.hwCaps.dpcLineCaps);
+    prim_caps(&global.hwCaps.dpcTriCaps);
+    global.hwCaps.dwDeviceRenderBitDepth = DDBD_16 | DDBD_32;
+    global.hwCaps.dwDeviceZBufferBitDepth = DDBD_16 | DDBD_32;
+    global.dwNumTextureFormats = NFORMATS;
+    global.lpTextureFormats = formats;
+    callbacks.dwSize = sizeof callbacks;
+    callbacks.ContextCreate = ContextCreate;
+    callbacks.ContextDestroy = ContextDestroy;
+    callbacks.ContextDestroyAll = ContextDestroyAll;
+    cb->GetDriverInfo = (DWORD)GetDriverInfo;
+    cb->d3d_global = (DWORD)&global;
+    cb->d3d_callbacks = (DWORD)&callbacks;
+}

@@ -1,6 +1,10 @@
 /*
  * Test model of parts of the Radeon R100/RV100 that QEMU's ati-vga leaves
- * out: page flips and the vertical blank, the 2D engine's source colour key.
+ * out: page flips and the vertical blank, the 2D engine's source colour key,
+ * the command processor with the PCI GART, and the 3D engine.
+ *
+ * R100_NOCP in the environment: the command processor never starts.
+ * R100_NODRAW: triangles take no time, to measure the driver alone.
  *
  * Written for the driver tests of ati-m6-new-winxp from the register names
  * and use in the MIT-licensed DRM, X.org and Mesa drivers. It is not checked
@@ -11,8 +15,10 @@
  */
 
 #include "qemu/osdep.h"
+#include <math.h>
 #include "qemu/log.h"
 #include "qemu/timer.h"
+#include "hw/pci/pci_device.h"
 #include "ati_int.h"
 #include "ati_regs.h"
 
@@ -112,6 +118,1019 @@ bool ati_r100_blt(ATIVGAState *s, int bpp, uint8_t *dst, unsigned dst_x,
     return true;
 }
 
+/* ------------------------------------------------------- the chip's memory */
+
+#define MC_FB_LOCATION  0x0148
+#define AIC_CNTL        0x01d0
+#define AIC_PT_BASE     0x01d8
+#define AIC_LO_ADDR     0x01dc
+#define AIC_HI_ADDR     0x01e0
+#define BUS_CNTL        0x0030
+
+#define FB_BASE         0xd0000000u     /* where the BIOS put it */
+
+#define REG(r) (s->r100[(r) / 4])
+
+/* video memory at an address of the chip; NULL: not all of it is there */
+static uint8_t *video(ATIVGAState *s, uint32_t addr, uint32_t len)
+{
+    uint32_t ofs = addr - FB_BASE;
+    return ofs < s->vga.vram_size && len <= s->vga.vram_size - ofs
+           ? s->vga.vram_ptr + ofs : NULL;
+}
+
+static uint32_t mc_read(ATIVGAState *s, uint32_t addr)
+{
+    uint32_t v = 0;
+    uint8_t *p = video(s, addr, 4);
+
+    if (p) {
+        return ldl_le_p(p);
+    }
+    if (REG(BUS_CNTL) & BIT(6)) {
+        qemu_log_mask(LOG_GUEST_ERROR, "r100: bus master is off\n");
+        return 0;
+    }
+    if (REG(AIC_CNTL) & 1 && addr >= REG(AIC_LO_ADDR) &&
+        addr <= REG(AIC_HI_ADDR)) {
+        pci_dma_read(&s->dev, REG(AIC_PT_BASE) +
+                     ((addr - REG(AIC_LO_ADDR)) >> 12) * 4, &v, 4);
+        addr = (le32_to_cpu(v) & ~0xfffu) | (addr & 0xfff);
+    }
+    pci_dma_read(&s->dev, addr, &v, 4);
+    return le32_to_cpu(v);
+}
+
+/* ----------------------------------------------------------- 3D: state */
+
+#define PP_MISC         0x1c14
+#define PP_FOG_COLOR    0x1c18
+#define RB3D_BLENDCNTL  0x1c20
+#define RB3D_DEPTHOFFSET 0x1c24
+#define RB3D_DEPTHPITCH 0x1c28
+#define RB3D_ZSTENCILCNTL 0x1c2c
+#define PP_CNTL         0x1c38
+#define RB3D_CNTL       0x1c3c
+#define RB3D_COLOROFFSET 0x1c40
+#define RE_WIDTH_HEIGHT 0x1c44
+#define RB3D_COLORPITCH 0x1c48
+#define SE_CNTL         0x1c4c
+#define SE_COORD_FMT    0x1c50
+#define PP_TX(n, r)     (0x1c54 + (n) * 0x18 + (r) * 4)
+enum { TXFILTER, TXFORMAT, TXOFFSET, TXCBLEND, TXABLEND, TFACTOR };
+#define PP_BORDER_COLOR(n) (0x1d40 + (n) * 4)
+#define SE_LINE_WIDTH   0x1db8
+#define RB3D_STENCILREFMASK 0x1d7c
+#define RB3D_ROPCNTL    0x1d80
+#define RB3D_PLANEMASK  0x1d84
+#define SE_CNTL_STATUS  0x2140
+#define SE_VTX_FMT      0x2080
+#define SE_VF_CNTL      0x2084
+#define SE_PORT_DATA0   0x2000
+#define RE_TOP_LEFT     0x26c0
+
+typedef struct {
+    double x, y, z, w;          /* w: 1/w */
+    double c[4], f[4];          /* diffuse and specular, B G R A, 0..255 */
+    double st[3][2];
+} Vertex;
+
+typedef struct {
+    int w, h, bpp, format, levels;
+    const uint8_t *level[12];
+    int pitch[12];
+} Texture;
+
+typedef struct {
+    ATIVGAState *s;
+    uint8_t *color, *depth;
+    int cpitch, zpitch, cbytes, zbytes, cformat;
+    uint32_t climit, zlimit;
+    int x0, y0, x1, y1;
+    Texture tex[3];
+} Target;
+
+static double clampd(double v, double lo, double hi)
+{
+    return v < lo ? lo : v > hi ? hi : v;
+}
+
+static int log2i(int n)
+{
+    int l = 0;
+    while (n >>= 1) {
+        l++;
+    }
+    return l;
+}
+
+/* a chain of levels, each row padded to 32 bytes */
+static bool get_texture(ATIVGAState *s, int n, Texture *t)
+{
+    static const uint8_t bits[16] = { 8, 16, 8, 16, 16, 16, 32, 32, 8,
+                                      0, 16, 16, 4, 0, 8, 8 };
+    uint32_t f = REG(PP_TX(n, TXFORMAT)), ofs = REG(PP_TX(n, TXOFFSET));
+    int i, rows;
+
+    t->format = f & 31;
+    t->w = 1 << (f >> 8 & 15);
+    t->h = 1 << (f >> 12 & 15);
+    t->bpp = t->format < 16 ? bits[t->format] : 0;
+    if (!t->bpp || f & (BIT(7) | BIT(30)) || t->w > 2048 || t->h > 2048) {
+        qemu_log_mask(LOG_UNIMP, "r100: texture format %08x\n", f);
+        return false;
+    }
+    if (ofs & 31) {
+        qemu_log_mask(LOG_UNIMP, "r100: texture offset %08x\n", ofs);
+    }
+    ofs &= ~31u;
+    t->levels = (REG(PP_TX(n, TXFILTER)) >> 16 & 15) + 1;
+    if (t->levels > log2i(MAX(t->w, t->h)) + 1) {
+        qemu_log_mask(LOG_GUEST_ERROR, "r100: %d levels at %dx%d\n",
+                      t->levels, t->w, t->h);
+        t->levels = 1;
+    }
+    for (i = 0; i < t->levels; i++) {
+        int w = MAX(t->w >> i, 1), h = MAX(t->h >> i, 1);
+        bool dxt = t->format >= 12;
+        t->pitch[i] = dxt ? (w + 3) / 4 * (t->bpp == 4 ? 8 : 16)
+                          : w * t->bpp / 8;
+        t->pitch[i] = (t->pitch[i] + 31) & ~31;
+        rows = dxt ? (h + 3) / 4 : h;
+        t->level[i] = video(s, ofs, t->pitch[i] * rows);
+        if (!t->level[i]) {
+            qemu_log_mask(LOG_GUEST_ERROR, "r100: texture at %08x\n", ofs);
+            return false;
+        }
+        ofs += t->pitch[i] * rows;
+    }
+    return true;
+}
+
+static double wide(uint32_t v, int bits)
+{
+    return v * 255.0 / ((1 << bits) - 1);
+}
+
+static void unpack565(uint32_t v, double *c)
+{
+    c[0] = wide(v & 31, 5);
+    c[1] = wide(v >> 5 & 63, 6);
+    c[2] = wide(v >> 11 & 31, 5);
+    c[3] = 255;
+}
+
+/* one texel as B G R A; raw: its bits */
+static void texel(const Texture *t, int l, int x, int y, double *c,
+                  uint32_t *raw)
+{
+    const uint8_t *p = t->level[l];
+    uint32_t v;
+    int i;
+
+    if (t->format >= 12) {              /* DXT1, DXT2/3, DXT4/5 */
+        int size = t->bpp == 4 ? 8 : 16, k;
+        uint32_t c0, c1;
+        double e[4][4];
+        p += y / 4 * t->pitch[l] + x / 4 * size;
+        k = (y & 3) * 4 + (x & 3);
+        const uint8_t *q = p + size - 8;
+        c0 = lduw_le_p(q);
+        c1 = lduw_le_p(q + 2);
+        unpack565(c0, e[0]);
+        unpack565(c1, e[1]);
+        for (i = 0; i < 3; i++) {
+            bool four = size == 16 || c0 > c1;
+            e[2][i] = four ? (2 * e[0][i] + e[1][i]) / 3
+                           : (e[0][i] + e[1][i]) / 2;
+            e[3][i] = four ? (e[0][i] + 2 * e[1][i]) / 3 : 0;
+        }
+        e[2][3] = 255;
+        e[3][3] = size == 16 || c0 > c1 ? 255 : 0;
+        i = ldl_le_p(q + 4) >> 2 * k & 3;
+        memcpy(c, e[i], sizeof(e[i]));
+        if (t->format == 14) {
+            c[3] = (ldq_le_p(p) >> 4 * k & 15) * 17;
+        } else if (t->format == 15) {
+            int a0 = p[0], a1 = p[1], n = ldq_le_p(p) >> (16 + 3 * k) & 7;
+            c[3] = n == 0 ? a0 : n == 1 ? a1
+                 : a0 > a1 ? ((8 - n) * a0 + (n - 1) * a1) / 7.0
+                 : n == 6 ? 0 : n == 7 ? 255
+                 : ((6 - n) * a0 + (n - 1) * a1) / 5.0;
+        }
+        *raw = 0;
+        return;
+    }
+    p += y * t->pitch[l] + x * t->bpp / 8;
+    v = t->bpp == 8 ? *p : t->bpp == 16 ? lduw_le_p(p) : ldl_le_p(p);
+    *raw = v;
+    c[3] = 255;
+    switch (t->format) {
+    case 0: case 8:                     /* I8, Y8 */
+        c[0] = c[1] = c[2] = v;
+        c[3] = t->format ? 255 : v;
+        break;
+    case 1:
+        c[0] = c[1] = c[2] = v & 255;
+        c[3] = v >> 8;
+        break;
+    case 2:
+        c[0] = wide(v & 3, 2);
+        c[1] = wide(v >> 2 & 7, 3);
+        c[2] = wide(v >> 5, 3);
+        break;
+    case 3:
+        c[0] = wide(v & 31, 5);
+        c[1] = wide(v >> 5 & 31, 5);
+        c[2] = wide(v >> 10 & 31, 5);
+        c[3] = v >> 15 ? 255 : 0;
+        break;
+    case 4:
+        unpack565(v, c);
+        break;
+    case 5:
+        for (i = 0; i < 4; i++) {
+            c[i] = (v >> 4 * i & 15) * 17;
+        }
+        break;
+    default:
+        for (i = 0; i < 4; i++) {
+            c[i] = v >> 8 * i & 255;
+        }
+        break;
+    }
+}
+
+/* -1: the border */
+static int address(int i, int n, int mode)
+{
+    if (mode & 1) {                     /* mirrored */
+        int m = i & (2 * n - 1);
+        if (mode == 1) {
+            return m < n ? m : 2 * n - 1 - m;
+        }
+        i = i < 0 ? -1 - i : i;
+    }
+    switch (mode >> 1) {
+    case 0:
+        return i & (n - 1);
+    case 2:
+        return i < 0 || i >= n ? -1 : i;
+    default:
+        return i < 0 ? 0 : i >= n ? n - 1 : i;
+    }
+}
+
+/* *dead: the texel's colour is the key */
+static void sample_level(ATIVGAState *s, const Texture *t, int n, int l,
+                         bool linear, double u, double v, double *out)
+{
+    uint32_t filter = REG(PP_TX(n, TXFILTER)), raw;
+    int w = MAX(t->w >> l, 1), h = MAX(t->h >> l, 1), i, j, k;
+    double c[4], x = u * w, y = v * h, fx, fy;
+
+    if (!linear) {
+        i = address(floor(x), w, filter >> 23 & 7);
+        j = address(floor(y), h, filter >> 27 & 7);
+        if (i < 0 || j < 0) {
+            for (k = 0; k < 4; k++) {
+                out[k] = REG(PP_BORDER_COLOR(n)) >> 8 * k & 255;
+            }
+        } else {
+            texel(t, l, i, j, out, &raw);
+        }
+        return;
+    }
+    x -= 0.5;
+    y -= 0.5;
+    fx = x - floor(x);
+    fy = y - floor(y);
+    memset(out, 0, 4 * sizeof(double));
+    for (k = 0; k < 4; k++) {
+        double part = (k & 1 ? fx : 1 - fx) * (k & 2 ? fy : 1 - fy);
+        int m;
+        i = address((int)floor(x) + (k & 1), w, filter >> 23 & 7);
+        j = address((int)floor(y) + (k >> 1), h, filter >> 27 & 7);
+        if (i < 0 || j < 0) {
+            for (m = 0; m < 4; m++) {
+                c[m] = REG(PP_BORDER_COLOR(n)) >> 8 * m & 255;
+            }
+        } else {
+            texel(t, l, i, j, c, &raw);
+        }
+        for (m = 0; m < 4; m++) {
+            out[m] += part * c[m];
+        }
+    }
+}
+
+static void sample(ATIVGAState *s, const Texture *t, int n, double u, double v,
+                   double lod, double *out)
+{
+    uint32_t filter = REG(PP_TX(n, TXFILTER));
+    int min = filter >> 1 & 15, bias = (int8_t)(filter >> 8), l;
+    double c[4], part;
+
+    lod += bias < 0 ? bias / 128.0 : bias / 32.0;
+    if (lod <= 0) {
+        sample_level(s, t, n, 0, filter & 1, u, v, out);
+        return;
+    }
+    if (min < 2) {
+        sample_level(s, t, n, 0, min & 1, u, v, out);
+        return;
+    }
+    lod = MIN(lod, t->levels - 1);
+    if (min & 1) {                      /* between two levels */
+        l = floor(lod);
+        part = lod - l;
+        sample_level(s, t, n, l, min & 4, u, v, out);
+        if (part > 0) {
+            sample_level(s, t, n, l + 1, min & 4, u, v, c);
+            for (l = 0; l < 4; l++) {
+                out[l] += part * (c[l] - out[l]);
+            }
+        }
+    } else {
+        sample_level(s, t, n, (int)floor(lod + 0.5), min & 4, u, v, out);
+    }
+}
+
+/* ---------------------------------------------------------- 3D: a pixel */
+
+static bool compare(int f, uint32_t a, uint32_t b)
+{
+    switch (f) {        /* never < <= == >= > != always */
+    case 0: return false;
+    case 1: return a < b;
+    case 2: return a <= b;
+    case 3: return a == b;
+    case 4: return a >= b;
+    case 5: return a > b;
+    case 6: return a != b;
+    }
+    return true;
+}
+
+static uint32_t stencil_op(int op, uint32_t v, uint32_t ref)
+{
+    switch (op) {
+    case 1: return 0;
+    case 2: return ref;
+    case 3: return v < 255 ? v + 1 : 255;
+    case 4: return v ? v - 1 : 0;
+    case 5: return ~v & 255;
+    case 6: return (v + 1) & 255;
+    case 7: return (v - 1) & 255;
+    }
+    return v;
+}
+
+/* the texture units' arithmetic, for one unit */
+static void combine(ATIVGAState *s, int n, double *cur, const double *diffuse,
+                    const double *specular, double tex[3][4])
+{
+    uint32_t cb = REG(PP_TX(n, TXCBLEND)), ab = REG(PP_TX(n, TXABLEND));
+    uint32_t tf = REG(PP_TX(n, TFACTOR));
+    double from[18][4], a[3][4], r[4], dot = 0;
+    int i, j, k;
+
+    memset(from, 0, sizeof(from));
+    for (i = 0; i < 4; i++) {
+        from[1][i] = cur[i];
+        from[2][i] = diffuse[i];
+        from[3][i] = specular[i];
+        from[4][i] = tf >> 8 * i & 255;
+        for (j = 0; j < 3; j++) {
+            from[5 + j][i] = tex[j][i];
+        }
+    }
+    for (k = 0; k < 3; k++) {
+        int arg = cb >> 5 * k & 31;
+        for (i = 0; i < 3; i++) {
+            a[k][i] = from[arg >> 1][arg & 1 ? 3 : i];
+            if (cb >> (15 + k) & 1) {
+                a[k][i] = 255 - a[k][i];
+            }
+        }
+        a[k][3] = from[ab >> 4 * k & 15][3];
+        if (ab >> (15 + k) & 1) {
+            a[k][3] = 255 - a[k][3];
+        }
+    }
+    for (i = 0; i < 4; i++) {
+        uint32_t ctl = i < 3 ? cb : ab;
+        double x = a[0][i], y = a[1][i], z = a[2][i];
+        switch (ctl >> 18 & 7) {
+        case 0: x = x * y / 255 + z; break;
+        case 1: x = x * y / 255 - z; break;
+        case 2: x = x * y / 255 + z - 127.5; break;
+        case 3: x = x + (y - x) * z / 255; break;
+        case 4:
+            if (i == 0) {
+                for (k = 0; k < 3; k++) {
+                    dot += (a[0][k] - 127.5) * (a[1][k] - 127.5) / 127.5 * 2;
+                }
+            }
+            x = i < 3 ? dot : x * y / 255 + z;
+            break;
+        default:
+            qemu_log_mask(LOG_UNIMP, "r100: blend %08x\n", ctl);
+        }
+        x *= 1 << (ctl >> 21 & 3);
+        r[i] = ctl & BIT(23) ? clampd(x, 0, 255) : x;
+    }
+    memcpy(cur, r, sizeof(r));
+}
+
+static double factor(int f, int i, const double *src, const double *dst)
+{
+    switch (f) {
+    case 32: return 0;
+    case 33: return 1;
+    case 34: return src[i] / 255;
+    case 35: return 1 - src[i] / 255;
+    case 36: return dst[i] / 255;
+    case 37: return 1 - dst[i] / 255;
+    case 38: return src[3] / 255;
+    case 39: return 1 - src[3] / 255;
+    case 40: return dst[3] / 255;
+    case 41: return 1 - dst[3] / 255;
+    case 42: return i == 3 ? 1 : MIN(src[3], 255 - dst[3]) / 255;
+    }
+    qemu_log_mask(LOG_UNIMP, "r100: blend factor %d\n", f);
+    return 1;
+}
+
+static const uint8_t bayer[4][4] = {
+    { 0, 8, 2, 10 }, { 12, 4, 14, 6 }, { 3, 11, 1, 9 }, { 15, 7, 13, 5 },
+};
+
+static uint32_t narrow(double v, int bits, bool dither, int x, int y)
+{
+    int most = (1 << bits) - 1;
+    v = clampd(v, 0, 255) * most / 255;
+    return MIN((int)(v + (dither ? (bayer[y & 3][x & 3] + 0.5) / 16 : 0.5)),
+               most);
+}
+
+static void pixel(Target *t, int x, int y, double depth, const double *diffuse,
+                  const double *specular, double st[3][2], const double *lod)
+{
+    ATIVGAState *s = t->s;
+    uint32_t pp = REG(PP_CNTL), rb = REG(RB3D_CNTL), misc = REG(PP_MISC);
+    uint32_t zc = REG(RB3D_ZSTENCILCNTL), refmask = REG(RB3D_STENCILREFMASK);
+    double cur[4], tex[3][4], spec[4], dst[4];
+    uint32_t old, v, zmax = t->zbytes == 2 ? 0xffff : 0xffffff;
+    uint8_t *p = t->color + y * t->cpitch + x * t->cbytes, *zp = NULL;
+    bool dither = rb & BIT(2);
+    int i, n;
+
+    memcpy(cur, diffuse, sizeof(cur));
+    memcpy(spec, specular, sizeof(spec));
+    memset(tex, 0, sizeof(tex));
+    for (n = 0; n < 3; n++) {
+        if (pp >> (4 + n) & 1) {
+            Texture *u = &t->tex[n];
+            if (REG(PP_TX(n, TXFORMAT)) & BIT(29)) {    /* chroma key */
+                uint32_t raw;
+                double c[4];
+                int f = misc >> 16 & 3, l = 0, w, h;
+                bool is;
+                uint32_t mask = u->bpp == 32 ? 0xffffff
+                              : (1u << u->bpp) - 1;
+                w = u->w;
+                h = u->h;
+                texel(u, l,
+                      MAX(address(floor(st[n][0] * w), w,
+                                  REG(PP_TX(n, TXFILTER)) >> 23 & 7), 0),
+                      MAX(address(floor(st[n][1] * h), h,
+                                  REG(PP_TX(n, TXFILTER)) >> 27 & 7), 0),
+                      c, &raw);
+                /* CLR_CMP_CLR_3D and its mask */
+                is = !((raw ^ REG(0x1a24)) & REG(0x1a28) & mask);
+                if (f == 0 || (f == 2 && is) || (f == 3 && !is)) {
+                    return;
+                }
+            }
+            sample(s, u, n, st[n][0], st[n][1], lod[n], tex[n]);
+            if (!(REG(PP_TX(n, TXFORMAT)) & BIT(6))) {
+                tex[n][3] = 255;        /* ALPHA_IN_MAP is not set */
+            }
+        }
+    }
+    for (n = 0; n < 3; n++) {
+        if (pp >> (12 + n) & 1) {
+            combine(s, n, cur, diffuse, specular, tex);
+        }
+    }
+    if (pp & BIT(21)) {
+        for (i = 0; i < 3; i++) {
+            cur[i] += spec[i];
+        }
+    }
+    for (i = 0; i < 4; i++) {
+        cur[i] = clampd(cur[i], 0, 255);
+    }
+    if (pp & BIT(23) && !compare(misc >> 8 & 7, cur[3] + 0.5, misc & 255)) {
+        return;
+    }
+    if (pp & BIT(22)) {
+        uint32_t fc = REG(PP_FOG_COLOR);
+        if ((fc >> 25 & 3) != 3) {
+            qemu_log_mask(LOG_UNIMP, "r100: PP_FOG_COLOR %08x\n", fc);
+        }
+        for (i = 0; i < 3; i++) {
+            double to = fc >> 8 * i & 255;
+            cur[i] = to + (cur[i] - to) * spec[3] / 255;
+        }
+    }
+
+    if (rb & (BIT(8) | BIT(7))) {
+        uint32_t zs, z, sten, ns, ref = refmask & 255, m = refmask >> 16 & 255;
+        bool pass = true, zpass = true;
+        zp = t->depth + y * t->zpitch + x * t->zbytes;
+        zs = t->zbytes == 2 ? lduw_le_p(zp) : ldl_le_p(zp);
+        z = zs & zmax;
+        sten = zs >> 24;
+        ns = sten;
+        v = clampd(depth, 0, 1) * zmax + 0.5;
+        if (rb & BIT(7) && t->zbytes == 4) {
+            pass = compare(zc >> 12 & 7, ref & m, sten & m);
+        }
+        if (pass && rb & BIT(8)) {
+            zpass = compare(zc >> 4 & 7, v, z);
+        }
+        if (rb & BIT(7) && t->zbytes == 4) {
+            uint32_t wm = refmask >> 24;
+            ns = stencil_op(zc >> (!pass ? 16 : zpass ? 20 : 24) & 7, sten, ref);
+            ns = (ns & wm) | (sten & ~wm);
+        }
+        if (pass && zpass && rb & BIT(8) && zc & BIT(30)) {
+            z = v;
+        }
+        if (t->zbytes == 2) {
+            stw_le_p(zp, z);
+        } else {
+            stl_le_p(zp, ns << 24 | z);
+        }
+        if (!pass || !zpass) {
+            return;
+        }
+    }
+
+    old = t->cbytes == 2 ? lduw_le_p(p) : ldl_le_p(p);
+    if (rb & BIT(0)) {
+        uint32_t bc = REG(RB3D_BLENDCNTL);
+        int fs = bc >> 16 & 63, fd = bc >> 24 & 63;
+        double r[4];
+        if (t->cformat == 6) {
+            for (i = 0; i < 4; i++) {
+                dst[i] = old >> 8 * i & 255;
+            }
+        } else if (t->cformat == 4) {
+            unpack565(old, dst);
+        } else {
+            dst[0] = wide(old & 31, 5);
+            dst[1] = wide(old >> 5 & 31, 5);
+            dst[2] = wide(old >> 10 & 31, 5);
+            dst[3] = old >> 15 ? 255 : 0;
+        }
+        for (i = 0; i < 4; i++) {
+            r[i] = cur[i] * factor(fs, i, cur, dst) +
+                   dst[i] * factor(fd, i, cur, dst) * (bc & BIT(13) ? -1 : 1);
+        }
+        memcpy(cur, r, sizeof(r));
+    }
+    if (t->cformat == 6) {
+        v = narrow(cur[0], 8, false, 0, 0) | narrow(cur[1], 8, false, 0, 0) << 8
+          | narrow(cur[2], 8, false, 0, 0) << 16
+          | narrow(cur[3], 8, false, 0, 0) << 24;
+    } else if (t->cformat == 4) {
+        v = narrow(cur[0], 5, dither, x, y) | narrow(cur[1], 6, dither, x, y) << 5
+          | narrow(cur[2], 5, dither, x, y) << 11;
+    } else {
+        v = narrow(cur[0], 5, dither, x, y) | narrow(cur[1], 5, dither, x, y) << 5
+          | narrow(cur[2], 5, dither, x, y) << 10 | (cur[3] >= 127.5) << 15;
+    }
+    if (rb & BIT(1)) {
+        v = (v & REG(RB3D_PLANEMASK)) | (old & ~REG(RB3D_PLANEMASK));
+    }
+    if (t->cbytes == 2) {
+        stw_le_p(p, v);
+    } else {
+        stl_le_p(p, v);
+    }
+}
+
+/* ------------------------------------------------------ 3D: primitives */
+
+static bool target(ATIVGAState *s, Target *t)
+{
+    uint32_t rb = REG(RB3D_CNTL), pp = REG(PP_CNTL), h;
+    int n;
+
+    t->s = s;
+    t->cformat = rb >> 10 & 15;
+    t->cbytes = t->cformat == 6 ? 4 : 2;
+    if (t->cformat != 6 && t->cformat != 4 && t->cformat != 3) {
+        qemu_log_mask(LOG_UNIMP, "r100: RB3D_CNTL %08x\n", rb);
+        return false;
+    }
+    if (REG(RB3D_COLOROFFSET) & 15 || REG(RB3D_COLORPITCH) & ~0x1ff8 ||
+        REG(RB3D_DEPTHOFFSET) & 15 || REG(RB3D_DEPTHPITCH) & ~0x1ff8) {
+        qemu_log_mask(LOG_UNIMP, "r100: targets %08x %08x %08x %08x\n",
+                      REG(RB3D_COLOROFFSET), REG(RB3D_COLORPITCH),
+                      REG(RB3D_DEPTHOFFSET), REG(RB3D_DEPTHPITCH));
+        return false;
+    }
+    if (REG(SE_VF_CNTL) & BIT(9) || !(REG(SE_CNTL_STATUS) & BIT(8))) {
+        qemu_log_mask(LOG_UNIMP, "r100: RV100 has no TCL\n");
+        return false;
+    }
+    t->x0 = REG(RE_TOP_LEFT) & 0x7ff;
+    t->y0 = REG(RE_TOP_LEFT) >> 16 & 0x7ff;
+    t->x1 = (REG(RE_WIDTH_HEIGHT) & 0x7ff) + 1;
+    t->y1 = (REG(RE_WIDTH_HEIGHT) >> 16 & 0x7ff) + 1;
+    if (!(pp & BIT(1))) {
+        qemu_log_mask(LOG_UNIMP, "r100: drawing without scissors\n");
+        return false;
+    }
+    t->cpitch = REG(RB3D_COLORPITCH) * t->cbytes;
+    t->x1 = MIN(t->x1, REG(RB3D_COLORPITCH));
+    h = t->y1;
+    t->color = video(s, REG(RB3D_COLOROFFSET), h * t->cpitch);
+    t->depth = NULL;
+    t->zbytes = (REG(RB3D_ZSTENCILCNTL) & 15) == 0 ? 2 : 4;
+    if (rb & (BIT(8) | BIT(7))) {
+        if ((REG(RB3D_ZSTENCILCNTL) & 13) != 0) {
+            qemu_log_mask(LOG_UNIMP, "r100: RB3D_ZSTENCILCNTL %08x\n",
+                          REG(RB3D_ZSTENCILCNTL));
+            return false;
+        }
+        t->zpitch = REG(RB3D_DEPTHPITCH) * t->zbytes;
+        t->depth = video(s, REG(RB3D_DEPTHOFFSET), h * t->zpitch);
+        t->x1 = MIN(t->x1, REG(RB3D_DEPTHPITCH));
+        if (!t->depth) {
+            qemu_log_mask(LOG_GUEST_ERROR, "r100: depth outside\n");
+            return false;
+        }
+    }
+    if (!t->color) {
+        qemu_log_mask(LOG_GUEST_ERROR, "r100: target outside\n");
+        return false;
+    }
+    for (n = 0; n < 3; n++) {
+        if (pp >> (4 + n) & 1 && !get_texture(s, n, &t->tex[n])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+typedef struct { double a, dx, dy; } Plane;
+
+static double at(const Plane *p, double x, double y)
+{
+    return p->a + p->dx * x + p->dy * y;
+}
+
+static double nearest_pixel_fraction(ATIVGAState *s, double v)
+{
+    double k = 16 >> (REG(SE_CNTL) >> 30);
+    return (REG(SE_CNTL) >> 28 & 3 ? floor(v * k + 0.5) : floor(v * k)) / k;
+}
+
+static void triangle(Target *t, const Vertex *v0, const Vertex *v1,
+                     const Vertex *v2)
+{
+    ATIVGAState *s = t->s;
+    const Vertex *v[3] = { v0, v1, v2 }, *flat;
+    uint32_t se = REG(SE_CNTL), pp = REG(PP_CNTL);
+    double x[3], y[3], area, shift = se & BIT(27) ? 0.5 : 0;
+    Plane z, w, c[4], f[4], st[3][2];
+    int i, n, px, py, x0, x1, y0, y1;
+    bool cw, front;
+
+    for (i = 0; i < 3; i++) {
+        x[i] = nearest_pixel_fraction(s, v[i]->x) - shift;
+        y[i] = nearest_pixel_fraction(s, v[i]->y) - shift;
+    }
+    area = (x[1] - x[0]) * (y[2] - y[0]) - (x[2] - x[0]) * (y[1] - y[0]);
+    if (area == 0 || isnan(area)) {
+        return;
+    }
+    cw = area > 0;                      /* as seen, y goes down */
+    front = cw == !(se & 1);
+    if (((se >> (front ? 3 : 1)) & 3) != 3) {
+        return;
+    }
+    i = se >> 6 & 3;
+    flat = v[i == 3 ? 2 : i];
+
+#define PLANE(p, e0, e1, e2) do { \
+        double q0 = (e0), q1 = (e1), q2 = (e2); \
+        (p).dx = ((q1 - q0) * (y[2] - y[0]) - (q2 - q0) * (y[1] - y[0])) / area; \
+        (p).dy = ((q2 - q0) * (x[1] - x[0]) - (q1 - q0) * (x[2] - x[0])) / area; \
+        (p).a = q0 - (p).dx * x[0] - (p).dy * y[0]; \
+    } while (0)
+#define SHADED(p, m, bits) do { \
+        int how = se >> (bits) & 3; \
+        const Vertex *u0 = how == 2 ? v0 : flat, *u1 = how == 2 ? v1 : flat; \
+        const Vertex *u2 = how == 2 ? v2 : flat; \
+        PLANE(p, how ? u0->m : 0, how ? u1->m : 0, how ? u2->m : 0); \
+    } while (0)
+    PLANE(z, v0->z, v1->z, v2->z);
+    PLANE(w, v0->w, v1->w, v2->w);
+    for (i = 0; i < 4; i++) {
+        SHADED(c[i], c[i], i < 3 ? 8 : 10);
+        SHADED(f[i], f[i], i < 3 ? 12 : 14);
+    }
+    for (n = 0; n < 3; n++) {
+        bool persp = REG(PP_TX(n, TXFORMAT)) & BIT(31);
+        for (i = 0; i < 2; i++) {
+            PLANE(st[n][i], v0->st[n][i] * (persp ? v0->w : 1),
+                  v1->st[n][i] * (persp ? v1->w : 1),
+                  v2->st[n][i] * (persp ? v2->w : 1));
+        }
+    }
+
+    x0 = MAX(t->x0, ceil(MIN(MIN(x[0], x[1]), x[2])));
+    x1 = MIN(t->x1 - 1, floor(MAX(MAX(x[0], x[1]), x[2])));
+    y0 = MAX(t->y0, ceil(MIN(MIN(y[0], y[1]), y[2])));
+    y1 = MIN(t->y1 - 1, floor(MAX(MAX(y[0], y[1]), y[2])));
+    for (py = y0; py <= y1; py++) {
+        for (px = x0; px <= x1; px++) {
+            double dc[4], df[4], uv[3][2] = { { 0 } }, lod[3] = { 0 };
+            bool in = true;
+            for (i = 0; i < 3 && in; i++) {
+                int j = i == 2 ? 0 : i + 1;
+                double ex = x[j] - x[i], ey = y[j] - y[i], e;
+                e = ex * (py - y[i]) - ey * (px - x[i]);
+                if (!cw) {
+                    e = -e;
+                    ex = -ex;
+                    ey = -ey;
+                }
+                /* left edges go up, top ones to the right */
+                in = e > 0 || (e == 0 && (ey < 0 || (ey == 0 && ex > 0)));
+            }
+            if (!in) {
+                continue;
+            }
+            for (i = 0; i < 4; i++) {
+                dc[i] = clampd(at(&c[i], px, py), 0, 255);
+                df[i] = clampd(at(&f[i], px, py), 0, 255);
+            }
+            for (n = 0; n < 3; n++) {
+                double q, qx, qy, a, b, len;
+                if (!(pp >> (4 + n) & 1)) {
+                    continue;
+                }
+                q = qx = qy = 1;
+                if (REG(PP_TX(n, TXFORMAT)) & BIT(31)) {
+                    q = at(&w, px, py);
+                    qx = at(&w, px + 1, py);
+                    qy = at(&w, px, py + 1);
+                }
+                uv[n][0] = at(&st[n][0], px, py) / q;
+                uv[n][1] = at(&st[n][1], px, py) / q;
+                a = (at(&st[n][0], px + 1, py) / qx - uv[n][0]) * t->tex[n].w;
+                b = (at(&st[n][1], px + 1, py) / qx - uv[n][1]) * t->tex[n].h;
+                len = a * a + b * b;
+                a = (at(&st[n][0], px, py + 1) / qy - uv[n][0]) * t->tex[n].w;
+                b = (at(&st[n][1], px, py + 1) / qy - uv[n][1]) * t->tex[n].h;
+                len = MAX(len, a * a + b * b);
+                lod[n] = len > 0 ? log2(len) / 2 : -99;
+            }
+            pixel(t, px, py, at(&z, px, py), dc, df, uv, lod);
+        }
+    }
+}
+
+/* lines and points as thin rectangles */
+static void bar(Target *t, const Vertex *a, const Vertex *b, double dx,
+                double dy)
+{
+    ATIVGAState *s = t->s;
+    uint32_t se = REG(SE_CNTL);
+    Vertex c[4] = { *a, *a, *b, *b };
+    int i;
+
+    for (i = 0; i < 4; i++) {
+        c[i].x += i == 1 || i == 2 ? dx : -dx;
+        c[i].y += i == 1 || i == 2 ? dy : -dy;
+    }
+    REG(SE_CNTL) |= 0x1e;               /* no culling */
+    triangle(t, &c[0], &c[1], &c[2]);
+    triangle(t, &c[0], &c[2], &c[3]);
+    REG(SE_CNTL) = se;
+}
+
+static void line(Target *t, const Vertex *a, const Vertex *b)
+{
+    ATIVGAState *s = t->s;
+    double half = (REG(SE_LINE_WIDTH) & 0xffff) / 32.0;
+    if (fabs(a->x - b->x) >= fabs(a->y - b->y)) {
+        bar(t, a, b, 0, half);
+    } else {
+        bar(t, a, b, half, 0);
+    }
+}
+
+static void point(Target *t, const Vertex *a)
+{
+    Vertex l = *a, r = *a;
+    l.x -= 0.5;
+    r.x += 0.5;
+    bar(t, &l, &r, 0, 0.5);
+}
+
+static void draw(ATIVGAState *s, uint32_t fmt, uint32_t cntl,
+                 const uint32_t *d, uint32_t dwords)
+{
+    uint32_t n = cntl >> 16, size, i, k, coord = REG(SE_COORD_FMT);
+    const uint32_t known = 1 | BIT(3) | BIT(6) | BIT(7) | BIT(8) | BIT(10) |
+                           BIT(31);
+    g_autofree Vertex *v = NULL;
+    Target t;
+
+    size = 2 + (fmt >> 31) + (fmt & 1) + (fmt >> 3 & 1) + (fmt >> 6 & 1) +
+           2 * ((fmt >> 7 & 1) + (fmt >> 8 & 1) + (fmt >> 10 & 1));
+    if (fmt & ~known || (cntl >> 4 & 3) != 3 || !(cntl & BIT(8)) ||
+        n * size != dwords) {
+        qemu_log_mask(LOG_GUEST_ERROR, "r100: draw fmt %08x cntl %08x, %u "
+                      "dwords\n", fmt, cntl, dwords);
+        return;
+    }
+    REG(SE_VF_CNTL) = cntl;
+    if ((coord & 0x030f0003) != 3 || REG(SE_CNTL) & 0x03000000) {
+        qemu_log_mask(LOG_UNIMP, "r100: SE_COORD_FMT %08x SE_CNTL %08x\n",
+                      coord, REG(SE_CNTL));
+        return;
+    }
+    if (getenv("R100_NODRAW") || !target(s, &t)) {
+        return;
+    }
+    v = g_new0(Vertex, n + 1);
+    for (i = 0; i < n; i++) {
+        uint32_t color = 0xffffffff, spec = 0;
+#define F() ({ float f_; memcpy(&f_, d++, 4); (double)f_; })
+        v[i].x = F();
+        v[i].y = F();
+        v[i].z = fmt >> 31 ? F() : 0;
+        v[i].w = fmt & 1 ? F() : 1;
+        if (fmt & BIT(3)) {
+            color = *d++;
+        }
+        if (fmt & BIT(6)) {
+            spec = *d++;
+        }
+        if (cntl & BIT(6)) {            /* R G B A in memory */
+            color = (color & 0xff00ff00) | (color >> 16 & 255) |
+                    (color & 255) << 16;
+            spec = (spec & 0xff00ff00) | (spec >> 16 & 255) |
+                   (spec & 255) << 16;
+        }
+        for (k = 0; k < 4; k++) {
+            v[i].c[k] = color >> 8 * k & 255;
+            v[i].f[k] = spec >> 8 * k & 255;
+        }
+        for (k = 0; k < 3; k++) {
+            if (fmt & (k == 2 ? BIT(10) : BIT(7 + k))) {
+                v[i].st[k][0] = F();
+                v[i].st[k][1] = F();
+            }
+        }
+        for (k = 0; k < 3; k++) {       /* which set the unit takes */
+            int from = REG(PP_TX(k, TXFORMAT)) >> 24 & 3;
+            if (from != k && from < 3) {
+                memcpy(v[n].st[k], v[i].st[from], sizeof(v[n].st[k]));
+            } else {
+                memcpy(v[n].st[k], v[i].st[k], sizeof(v[n].st[k]));
+            }
+        }
+        memcpy(v[i].st, v[n].st, sizeof(v[i].st));
+#undef F
+    }
+    switch (cntl & 15) {
+    case 1:
+        for (i = 0; i < n; i++) {
+            point(&t, &v[i]);
+        }
+        break;
+    case 2:
+        for (i = 0; i + 1 < n; i += 2) {
+            line(&t, &v[i], &v[i + 1]);
+        }
+        break;
+    case 3:
+        for (i = 0; i + 1 < n; i++) {
+            line(&t, &v[i], &v[i + 1]);
+        }
+        break;
+    case 4:
+        for (i = 0; i + 2 < n; i += 3) {
+            triangle(&t, &v[i], &v[i + 1], &v[i + 2]);
+        }
+        break;
+    case 5:
+        for (i = 1; i + 1 < n; i++) {
+            triangle(&t, &v[0], &v[i], &v[i + 1]);
+        }
+        break;
+    case 6:
+        for (i = 0; i + 2 < n; i++) {
+            if (i & 1) {                /* its first vertex stays the first */
+                triangle(&t, &v[i], &v[i + 2], &v[i + 1]);
+            } else {
+                triangle(&t, &v[i], &v[i + 1], &v[i + 2]);
+            }
+        }
+        break;
+    default:
+        qemu_log_mask(LOG_UNIMP, "r100: primitive %08x\n", cntl);
+    }
+    memory_region_set_dirty(&s->vga.vram, REG(RB3D_COLOROFFSET) - FB_BASE,
+                            t.y1 * t.cpitch);
+}
+
+/* the same through registers: SE_VTX_FMT, SE_VF_CNTL, then the vertices */
+static void port_data(ATIVGAState *s, uint32_t data)
+{
+    uint32_t fmt = REG(SE_VTX_FMT), size, all;
+
+    size = 2 + (fmt >> 31) + (fmt & 1) + (fmt >> 3 & 1) + (fmt >> 6 & 1) +
+           2 * ((fmt >> 7 & 1) + (fmt >> 8 & 1) + (fmt >> 10 & 1));
+    all = size * (REG(SE_VF_CNTL) >> 16);
+    if (all > ARRAY_SIZE(s->port) || s->nport >= ARRAY_SIZE(s->port)) {
+        qemu_log_mask(LOG_UNIMP, "r100: %u dwords to the port\n", all);
+        s->nport = 0;
+        return;
+    }
+    s->port[s->nport++] = data;
+    if (s->nport == all) {
+        s->nport = 0;
+        draw(s, fmt, REG(SE_VF_CNTL), s->port, all);
+    }
+}
+
+/* ------------------------------------------------- the command processor */
+
+#define CP_RB_BASE      0x0700
+#define CP_RB_CNTL      0x0704
+#define CP_RB_RPTR      0x0710
+#define CP_RB_WPTR      0x0714
+#define CP_RB_RPTR_WR   0x071c
+#define CP_CSQ_CNTL     0x0740
+#define CP_ME_RAM_DATAL 0x07e0
+
+static void cp_run(ATIVGAState *s)
+{
+    uint32_t mask = (2u << (REG(CP_RB_CNTL) & 63)) - 1, mode;
+    uint32_t base = REG(CP_RB_BASE), wptr = REG(CP_RB_WPTR) & mask;
+    g_autofree uint32_t *d = NULL;
+
+    mode = REG(CP_CSQ_CNTL) >> 28;
+    if ((mode != 2 && mode != 4) || getenv("R100_NOCP")) {
+        return;                         /* it is off */
+    }
+    if (s->ucode < 256 || base & 0xfff || !REG(CP_RB_CNTL)) {
+        qemu_log_mask(LOG_GUEST_ERROR, "r100: CP not set up\n");
+        return;
+    }
+    d = g_new(uint32_t, 0x4000);
+    while (s->rptr != wptr) {
+        uint32_t h, n, i;
+#define NEXT() ({ uint32_t v_ = mc_read(s, base + s->rptr * 4); \
+                  s->rptr = (s->rptr + 1) & mask; v_; })
+        h = NEXT();
+        if (h >> 30 == 2) {
+            continue;
+        }
+        n = (h >> 16 & 0x3fff) + 1;
+        if (n > ((wptr - s->rptr) & mask)) {
+            qemu_log_mask(LOG_GUEST_ERROR, "r100: packet %08x is cut\n", h);
+            s->rptr = wptr;
+            return;
+        }
+        for (i = 0; i < n; i++) {
+            d[i] = NEXT();
+        }
+#undef NEXT
+        if (h >> 30 == 0) {
+            for (i = 0; i < n; i++) {
+                uint32_t r = (h & 0x1fff) * 4 + (h & BIT(15) ? 0 : i * 4);
+                ati_r100_mmio(s, r, d[i]);
+            }
+        } else if (h >> 30 == 3 && (h >> 8 & 0xff) == 0x29 && n >= 2) {
+            draw(s, d[0], d[1], d + 2, n - 2);
+        } else if (h >> 30 != 3 || (h >> 8 & 0xff) != 0x10) {
+            qemu_log_mask(LOG_GUEST_ERROR, "r100: packet %08x\n", h);
+        }
+    }
+}
+
 /* ---------------------------------------------------------- registers */
 
 /* true: handled here alone */
@@ -129,8 +1148,20 @@ bool ati_r100_read(ATIVGAState *s, hwaddr addr, uint64_t *val)
         *val = (s->regs.crtc_offset & ~OFFSET_WAITS) |
                (s->flip_waits ? OFFSET_WAITS : 0);
         return true;
+    case MC_FB_LOCATION:
+        *val = ((FB_BASE + s->vga.vram_size - 1) & 0xffff0000) | FB_BASE >> 16;
+        return true;
+    case CP_RB_RPTR:
+        *val = s->rptr;
+        return true;
     case CLR_CMP_CNTL ... CLR_CMP_MASK:
-        *val = s->r100[addr / 4];
+    case BUS_CNTL:
+    case AIC_CNTL ... AIC_HI_ADDR:
+    case CP_RB_BASE ... CP_RB_CNTL:
+    case CP_RB_WPTR ... CP_CSQ_CNTL:
+    case 0x15e0 ... 0x15f4:             /* scratch registers */
+    case 0x1c14 ... 0x1dff:
+        *val = REG(addr);
         return true;
     }
     return false;
@@ -140,9 +1171,15 @@ bool ati_r100_write(ATIVGAState *s, hwaddr addr, uint32_t data)
 {
     int64_t in;
 
-    s->r100[addr / 4] = data;
-    if (addr == CRTC_OFFSET &&
-        s->vga.vbe_regs[VBE_DISPI_INDEX_ENABLE] & VBE_DISPI_ENABLED) {
+    switch (addr) {
+    case SRC_PITCH_OFFSET:              /* QEMU's have no FB_BASE */
+    case DST_PITCH_OFFSET:
+        ati_r100_pass(s, addr, data - (FB_BASE >> 10));
+        return true;
+    case CRTC_OFFSET:
+        if (!(s->vga.vbe_regs[VBE_DISPI_INDEX_ENABLE] & VBE_DISPI_ENABLED)) {
+            return false;
+        }
         if (!s->flip_waits) {
             s->flip_waits = true;
             s->flip_frame = frame_now(&in);
@@ -151,7 +1188,32 @@ bool ati_r100_write(ATIVGAState *s, hwaddr addr, uint32_t data)
         flip_timer(s);
         return true;
     }
-    return addr >= CLR_CMP_CNTL && addr <= CLR_CMP_MASK;
+    REG(addr) = data;
+    switch (addr) {
+    case SE_PORT_DATA0 ... SE_PORT_DATA0 + 0x3c:
+        port_data(s, data);
+        return true;
+    case SE_VF_CNTL:
+        s->nport = 0;
+        return true;
+    case CP_ME_RAM_DATAL:
+        s->ucode++;
+        return true;
+    case CP_RB_RPTR_WR:
+        if (REG(CP_RB_CNTL) >> 31) {
+            s->rptr = data;
+        }
+        return true;
+    case CP_RB_WPTR:
+    case CP_CSQ_CNTL:
+        cp_run(s);
+        return true;
+    case CLR_CMP_CNTL ... CLR_CMP_MASK:
+    case BUS_CNTL:
+    case 0x1c14 ... 0x1dff:
+        return true;
+    }
+    return false;
 }
 
 void ati_r100_init(ATIVGAState *s)
@@ -163,5 +1225,7 @@ void ati_r100_reset(ATIVGAState *s)
 {
     timer_del(&s->flip_timer);
     s->flip_waits = false;
+    s->rptr = s->ucode = s->nport = 0;
     memset(s->r100, 0, sizeof(s->r100));
+    REG(BUS_CNTL) = BIT(6);
 }

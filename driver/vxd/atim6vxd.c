@@ -45,6 +45,12 @@ static DWORD pci(DWORD dev, DWORD reg)
     return inpd(0xCFC);
 }
 
+static void pci_write(DWORD dev, DWORD reg, DWORD v)
+{
+    outpd(0xCF8, 0x80000000ul | dev << 8 | reg);
+    outpd(0xCFC, v);
+}
+
 static DWORD reg(DWORD r) { return *(volatile DWORD *)(info->regs_lin + r); }
 
 /* bus, device and function of the card, -1: none */
@@ -61,6 +67,24 @@ static DWORD find_card(void)
                 return d;
     }
     return 0xFFFFFFFFul;
+}
+
+/* one physical block for the chip's bus master; without it the driver works,
+ * but slower */
+static void init_bm(DWORD dev)
+{
+    DWORD n, phys = 0, lin;
+    for (n = M6_BM_PAGES; n >= 16; n /= 2) {
+        lin = _PageAllocate(n + 1, PG_SYS, 0, 0, 0, 0xFFFFF, &phys, PAGEFIXED | PAGECONTIG | PAGEUSEALIGN);
+        if (!lin)
+            continue;
+        info->bm_lin = lin;
+        info->bm_phys = phys;
+        info->bm_pages = n + 1;
+        /* the upper half are status bits that a 1 clears */
+        pci_write(dev, 4, (pci(dev, 4) & 0xFFFF) | 4);
+        return;
+    }
 }
 
 static BOOL init_card(void)
@@ -89,6 +113,7 @@ static BOOL init_card(void)
     info->fb_lin = _MapPhysToLinear(info->fb_phys, info->vram, 0);
     if (info->fb_lin == 0xFFFFFFFFul)
         return FALSE;
+    init_bm(dev);
     return TRUE;
 }
 
@@ -122,6 +147,8 @@ DWORD __stdcall pre_hires_to_vga(REGS *r)
     (void)r;
     for (n = 0; n < 2000000l && reg(R_RBBM_STATUS) & RBBM_ACTIVE; n++)
         ;
+    if (info->bm_pages)     /* the ring stands still until the next start */
+        *(volatile DWORD *)(info->regs_lin + R_CP_CSQ_CNTL) = 0;
     info->busy = 0;
     info->reinit = 1;
     return 0;

@@ -16,13 +16,32 @@
          trace_ati_mm_write(size, addr, ati_reg_name(addr & ~3ULL), data);
      }
 +    if (s->dev_id == PCI_DEVICE_ID_ATI_RADEON_QY && size == 4 && !(addr & 3) &&
-+        ati_r100_write(s, addr, data)) {
++        !s->r100_pass && ati_r100_write(s, addr, data)) {
 +        return;
 +    }
      switch (addr) {
      case MM_INDEX:
          s->regs.mm_index = data & ~3;
-@@ -1017,6 +1025,7 @@
+@@ -941,6 +949,18 @@
+     }
+ }
+ 
++void ati_r100_mmio(ATIVGAState *s, hwaddr addr, uint32_t data)
++{
++    ati_mm_write(s, addr, data, 4);
++}
++
++void ati_r100_pass(ATIVGAState *s, hwaddr addr, uint32_t data)
++{
++    s->r100_pass = true;
++    ati_mm_write(s, addr, data, 4);
++    s->r100_pass = false;
++}
++
+ static const MemoryRegionOps ati_mm_ops = {
+     .read = ati_mm_read,
+     .write = ati_mm_write,
+@@ -1017,6 +1037,7 @@
      /* most interrupts are not yet emulated but MacOS needs at least VBlank */
      dev->config[PCI_INTERRUPT_PIN] = 1;
      timer_init_ns(&s->vblank_timer, QEMU_CLOCK_VIRTUAL, ati_vga_vblank_irq, s);
@@ -30,7 +49,7 @@
  }
  
  static void ati_vga_reset(DeviceState *dev)
-@@ -1025,6 +1034,7 @@
+@@ -1025,6 +1046,7 @@
  
      timer_del(&s->vblank_timer);
      ati_vga_update_irq(s);
@@ -38,7 +57,7 @@
  
      /* reset vga */
      vga_common_reset(&s->vga);
-@@ -1036,6 +1046,7 @@
+@@ -1036,6 +1058,7 @@
      ATIVGAState *s = ATI_VGA(dev);
  
      timer_del(&s->vblank_timer);
@@ -62,14 +81,16 @@
          DPRINTF("pixman_blt(%p, %p, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d)\n",
 --- a/hw/display/ati_int.h
 +++ b/hw/display/ati_int.h
-@@ -100,10 +100,23 @@
+@@ -100,10 +100,28 @@
      MemoryRegion io;
      MemoryRegion mm;
      ATIVGARegs regs;
 +    /* ati_r100.c */
 +    QEMUTimer flip_timer;
-+    bool flip_waits;
++    bool flip_waits, r100_pass;
 +    int64_t flip_frame;
++    uint32_t rptr, ucode, nport;
++    uint32_t port[0x4000];
 +    uint32_t r100[0x4000 / 4];
  };
  
@@ -82,6 +103,9 @@
 +bool ati_r100_blt(ATIVGAState *s, int bpp, uint8_t *dst, unsigned dst_x,
 +                  unsigned dst_y, int dst_stride, const uint8_t *src,
 +                  unsigned src_x, unsigned src_y, int src_stride);
++/* a register as the CPU writes it, and past the hook, in ati.c */
++void ati_r100_mmio(ATIVGAState *s, hwaddr addr, uint32_t data);
++void ati_r100_pass(ATIVGAState *s, hwaddr addr, uint32_t data);
 +void ati_r100_init(ATIVGAState *s);
 +void ati_r100_reset(ATIVGAState *s);
 +

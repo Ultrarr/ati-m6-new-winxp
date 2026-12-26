@@ -1,6 +1,6 @@
 /* ATIM6DD.DLL - the 32-bit half of the Mobility Radeon's DirectDraw driver:
  * surfaces in video memory, fills, copies and copies with a source colour
- * key by the drawing engine, page flips.
+ * key by the drawing engine, page flips. Direct3D is in atim6d3d.c.
  *
  * DDRAW loads it above 2 GB with shared sections, so one copy serves all
  * processes. It imports only from KERNEL32. The calls come with the Win16 lock
@@ -8,13 +8,7 @@
  *
  * Registers from the headers of the MIT-licensed DRM and X.org drivers.
  * SPDX-License-Identifier: MIT */
-#include <windows.h>
-#include <ddraw.h>
-#include <ddrawi.h>
-#include "m6info.h"
-
-#define HANDLED     DDHAL_DRIVER_HANDLED
-#define NOTHANDLED  DDHAL_DRIVER_NOTHANDLED
+#include "m6hal.h"
 
 /* missing in MinGW's ddrawi.h */
 typedef struct {
@@ -38,91 +32,36 @@ typedef struct {
 } TOGDIDATA;
 #define DDWAITVB_I_TESTVB 0x80000006
 
-static M6INFO *m6;
-static volatile DWORD *regs;
+M6INFO *m6;
+volatile DWORD *regs;
 static HINSTANCE self;
-
-static int room;                /* free entries of the engine's FIFO, at least */
-static DWORD card;              /* where the frame buffer is for the engine */
-
-/* ------------------------------------------------------------- engine */
-
-static inline DWORD rd(DWORD r) { return regs[r / 4]; }
-static inline void wr(DWORD r, DWORD v) { regs[r / 4] = v; }
-
-static BOOL has_room(int n)
-{
-    if (room < n)
-        room = (int)(rd(R_RBBM_STATUS) & RBBM_FIFO_FREE);
-    return room >= n;
-}
-
-/* before at most n writes to the engine */
-static inline void need(int n)
-{
-    long i;
-    if (room < n)
-        for (i = 0; i < 2000000 && !has_room(n); i++)
-            ;
-    room -= n;
-}
-
-/* what the engine has drawn may still be in its cache */
-static void flush(void)
-{
-    long n;
-    wr(R_RB3D_DSTCACHE_CTLSTAT, DC_FLUSH_ALL);
-    for (n = 0; n < 2000000 && rd(R_RB3D_DSTCACHE_CTLSTAT) & DC_BUSY; n++)
-        ;
-    m6->busy = 0;
-}
-
-static BOOL engine_busy(void)
-{
-    if (!m6->busy)
-        return FALSE;
-    if (rd(R_RBBM_STATUS) & RBBM_ACTIVE)
-        return TRUE;
-    flush();
-    return FALSE;
-}
-
-static void engine_wait(void)
-{
-    long n;
-    for (n = 0; n < 2000000 && engine_busy(); n++)
-        ;
-    m6->busy = 0;
-}
-
-/* The registers that no blit here changes. After a mode set, which the
- * video BIOS does, they can hold anything. */
-static void engine_init(void)
-{
-    m6->reinit = 0;
-    room = 0;
-    card = (rd(R_MC_FB_LOCATION) & 0xFFFF) << 16;
-    wr(R_SURFACE_CNTL, SURF_TRANSL_DIS);
-    need(8);
-    wr(R_RB3D_CNTL, 0);
-    wr(R_DP_WRITE_MASK, 0xFFFFFFFF);
-    wr(R_DEFAULT_SC_BOTTOM_RIGHT, 0x1FFF1FFF);
-    wr(R_SC_TOP_LEFT, 0);
-    wr(R_SC_BOTTOM_RIGHT, 0x1FFF1FFF);
-    wr(R_CLR_CMP_CNTL, 0);
-    wr(R_CLR_CMP_MASK, 0xFFFFFFFF);
-}
 
 /* Pitch and offset register of a surface in video memory, and in *x the
  * pixels before it: the engine's offsets are in KB. 0: the engine cannot
  * draw there. */
-static DWORD place(DWORD lin, DWORD pitch, DWORD bytes, int *x)
+DWORD place(DWORD lin, DWORD pitch, DWORD bytes, int *x)
 {
     DWORD off = lin - m6->fb_lin, rest = off & 1023;
     if (off >= m6->vram || rest % bytes || !pitch || pitch % M6_PITCH || pitch > 1023 * M6_PITCH)
         return 0;
     *x = (int)(rest / bytes);
     return pitch / M6_PITCH << 22 | (card + off) >> 10;
+}
+
+static const DWORD datatype[5] = { 0, 2u << 8, 4u << 8, 0, 6u << 8 };   /* by bytes per pixel */
+
+void fill(DWORD place, DWORD bytes, DWORD color, int x, int y, int w, int h)
+{
+    if (w <= 0 || h <= 0)
+        return;
+    need(6);
+    put(R_DP_GUI_MASTER_CNTL, GMC_PITCH_OFFSETS | GMC_WR_MSK_DIS | datatype[bytes] | GMC_BRUSH_SOLID | GMC_SRC_COLOR |
+                              GMC_CLR_CMP_DIS | PATCOPY);
+    put(R_DP_BRUSH_FRGD_CLR, color);
+    put(R_DP_CNTL, 3);
+    put(R_DST_PITCH_OFFSET, place);
+    put(R_DST_Y_X, (DWORD)y << 16 | (DWORD)x);
+    put(R_DST_HEIGHT_WIDTH, (DWORD)h << 16 | (DWORD)w); /* starts it */
 }
 
 /* -------------------------------------------------------------- flips */
@@ -138,7 +77,7 @@ static BOOL flip_waits(void)
 }
 
 /* the page is the one a flip has not taken off the screen yet */
-static BOOL still_shown(DWORD lin)
+BOOL still_shown(DWORD lin)
 {
     return flip_waits() && lin == flip_from;
 }
@@ -224,10 +163,13 @@ static DWORD WINAPI WaitForVerticalBlank(VBLANKDATA *d)
 static DWORD WINAPI CanCreateSurface(LPDDHAL_CANCREATESURFACEDATA d)
 {
     LPDDSURFACEDESC s = d->lpDDSurfaceDesc;
-    const DWORD no = DDSCAPS_OVERLAY | DDSCAPS_ALPHA | DDSCAPS_ZBUFFER | DDSCAPS_TEXTURE | DDSCAPS_3DDEVICE;
+    const DWORD no = DDSCAPS_OVERLAY | DDSCAPS_ALPHA;
 
     d->ddRVal = DD_OK;
-    if (s->ddsCaps.dwCaps & no ||
+    if (s->ddsCaps.dwCaps & (DDSCAPS_ZBUFFER | DDSCAPS_TEXTURE | DDSCAPS_3DDEVICE)) {
+        if (!d3d_can_create(s))
+            d->ddRVal = DDERR_INVALIDPIXELFORMAT;
+    } else if (s->ddsCaps.dwCaps & no ||
         (d->bIsDifferentPixelFormat && (!(s->ddpfPixelFormat.dwFlags & DDPF_RGB) ||
                                         s->ddpfPixelFormat.dwRGBBitCount != m6->bpp)))
         d->ddRVal = DDERR_INVALIDPIXELFORMAT;
@@ -243,17 +185,17 @@ static DWORD WINAPI Lock(LPDDHAL_LOCKDATA d)
         d->ddRVal = DDERR_WASSTILLDRAWING;
         return HANDLED;
     }
+    if (d->lpDDSurface->ddsCaps.dwCaps & DDSCAPS_TEXTURE)
+        texels_change();
     d->ddRVal = DD_OK;
     return NOTHANDLED;              /* DDRAW computes the address */
 }
-
-#define BLT_REGS 12             /* the most that one blit writes */
 
 static DWORD WINAPI GetBltStatus(STATUSDATA *d)
 {
     BOOL wait;
     if (d->dwFlags == DDGBS_CANBLT)
-        wait = still_shown(d->lpDDSurface->lpGbl->fpVidMem) || !has_room(BLT_REGS);
+        wait = still_shown(d->lpDDSurface->lpGbl->fpVidMem) || !has_room();
     else
         wait = engine_busy();
     d->ddRVal = wait ? DDERR_WASSTILLDRAWING : DD_OK;
@@ -263,27 +205,34 @@ static DWORD WINAPI GetBltStatus(STATUSDATA *d)
 static DWORD WINAPI Blt(LPDDHAL_BLTDATA d)
 {
     LPDDRAWI_DDRAWSURFACE_GBL dst = d->lpDDDestSurface->lpGbl, src;
-    const DWORD known = DDBLT_COLORFILL | DDBLT_ROP | DDBLT_KEYSRCOVERRIDE |
+    const DWORD known = DDBLT_COLORFILL | DDBLT_DEPTHFILL | DDBLT_ROP | DDBLT_KEYSRCOVERRIDE |
                         DDBLT_ASYNC | DDBLT_WAIT | DDBLT_DONOTWAIT;
-    const BOOL fills = (d->dwFlags & DDBLT_COLORFILL) != 0, key = (d->dwFlags & DDBLT_KEYSRCOVERRIDE) != 0;
-    DWORD bytes = m6->bpp / 8;      /* CanCreateSurface lets no other surface in */
+    const BOOL depth = (d->dwFlags & DDBLT_DEPTHFILL) != 0, fills = (d->dwFlags & DDBLT_COLORFILL) != 0;
+    const BOOL key = (d->dwFlags & DDBLT_KEYSRCOVERRIDE) != 0;
+    DWORD bytes = bytes_of(d->lpDDDestSurface);
     int w = d->rDest.right - d->rDest.left, h = d->rDest.bottom - d->rDest.top;
     DWORD dop, sop = 0, cntl;
     int dx, dy = d->rDest.top, sx = 0, sy = 0, dir = 3;
 
-    if (d->dwFlags & ~known || !(d->dwFlags & (DDBLT_COLORFILL | DDBLT_ROP)))
+    /* also when DDRAW has to do it */
+    if (d->lpDDDestSurface->ddsCaps.dwCaps & DDSCAPS_TEXTURE)
+        texels_change();
+    if (d->dwFlags & ~known || !(d->dwFlags & (DDBLT_COLORFILL | DDBLT_DEPTHFILL | DDBLT_ROP)) ||
+        (bytes != 1 && bytes != 2 && bytes != 4))
         return NOTHANDLED;
     if (m6->reinit)
         engine_init();
-    dop = place(dst->fpVidMem, dst->lPitch, bytes, &dx);
+    dop = place(dst->fpVidMem, (DWORD)dst->lPitch, bytes, &dx);
     if (!dop)
         return NOTHANDLED;
     dx += d->rDest.left;
-    if (!fills) {
-        if (d->bltFX.dwROP != SRCCOPY || !d->lpDDSrcSurface)
+    if (!fills && !depth) {
+        /* the pixels of a depth buffer are not where the 2D engine looks */
+        if (d->bltFX.dwROP != SRCCOPY || !d->lpDDSrcSurface || bytes_of(d->lpDDSrcSurface) != bytes ||
+            (d->lpDDSrcSurface->ddsCaps.dwCaps | d->lpDDDestSurface->ddsCaps.dwCaps) & DDSCAPS_ZBUFFER)
             return NOTHANDLED;
         src = d->lpDDSrcSurface->lpGbl;
-        sop = place(src->fpVidMem, src->lPitch, bytes, &sx);
+        sop = place(src->fpVidMem, (DWORD)src->lPitch, bytes, &sx);
         if (!sop || d->rSrc.right - d->rSrc.left != w || d->rSrc.bottom - d->rSrc.top != h)
             return NOTHANDLED;
         sx += d->rSrc.left;
@@ -295,38 +244,45 @@ static DWORD WINAPI Blt(LPDDHAL_BLTDATA d)
     d->ddRVal = DD_OK;
     if (w <= 0 || h <= 0)
         return HANDLED;
-    if (still_shown(dst->fpVidMem) || (!(d->dwFlags & DDBLT_WAIT) && !has_room(BLT_REGS))) {
+    if (still_shown(dst->fpVidMem) || (!(d->dwFlags & DDBLT_WAIT) && !has_room())) {
         d->ddRVal = DDERR_WASSTILLDRAWING;
         return HANDLED;
     }
 
-    cntl = GMC_PITCH_OFFSETS | GMC_WR_MSK_DIS | (bytes == 1 ? 2 : bytes == 2 ? 4 : 6) << 8;
-    need(BLT_REGS);
-    m6->busy = 1;
-    if (fills) {
-        wr(R_DP_GUI_MASTER_CNTL, cntl | GMC_BRUSH_SOLID | GMC_SRC_COLOR | GMC_CLR_CMP_DIS | PATCOPY);
-        wr(R_DP_BRUSH_FRGD_CLR, d->bltFX.dwFillColor);
-    } else {
-        cntl |= GMC_BRUSH_NONE | GMC_SRC_COLOR | GMC_SRC_MEMORY | SRCCOPY;
-        wr(R_DP_GUI_MASTER_CNTL, key ? cntl : cntl | GMC_CLR_CMP_DIS);
-        if (key) {
-            wr(R_CLR_CMP_CLR_SRC, d->bltFX.ddckSrcColorkey.dwColorSpaceLowValue);
-            wr(R_CLR_CMP_CNTL, CLR_CMP_SRC_KEY);
-        }
-        /* the source may be what the engine has just drawn */
-        wr(R_DSTCACHE_CTLSTAT, DC_FLUSH_ALL);
-        wr(R_WAIT_UNTIL, WAIT_2D_IDLECLEAN | WAIT_DMA_GUI_IDLE);
-        wr(R_SRC_PITCH_OFFSET, sop);
-        if (!dir) {
-            dx += w - 1; sx += w - 1;
-            dy += h - 1; sy += h - 1;
-        }
-        wr(R_SRC_Y_X, (DWORD)sy << 16 | (DWORD)sx);
+    if (depth) {
+        if (!depth_fill(d->lpDDDestSurface, &d->rDest, d->bltFX.dwFillDepth))
+            return NOTHANDLED;
+        submit();
+        return HANDLED;
     }
-    wr(R_DP_CNTL, dir);
-    wr(R_DST_PITCH_OFFSET, dop);
-    wr(R_DST_Y_X, (DWORD)dy << 16 | (DWORD)dx);
-    wr(R_DST_HEIGHT_WIDTH, (DWORD)h << 16 | (DWORD)w);  /* starts it */
+    if (in_3d)
+        leave_3d();
+    if (fills) {
+        fill(dop, bytes, d->bltFX.dwFillColor, dx, dy, w, h);
+        submit();
+        return HANDLED;
+    }
+    cntl = GMC_PITCH_OFFSETS | GMC_WR_MSK_DIS | datatype[bytes] | GMC_BRUSH_NONE | GMC_SRC_COLOR | GMC_SRC_MEMORY | SRCCOPY;
+    need(11);
+    put(R_DP_GUI_MASTER_CNTL, key ? cntl : cntl | GMC_CLR_CMP_DIS);
+    if (key) {
+        put(R_CLR_CMP_CLR_SRC, d->bltFX.ddckSrcColorkey.dwColorSpaceLowValue);
+        put(R_CLR_CMP_CNTL, CLR_CMP_SRC_KEY);
+    }
+    /* the source may be what the engine has just drawn */
+    put(R_DSTCACHE_CTLSTAT, DC_FLUSH_ALL);
+    put(R_WAIT_UNTIL, WAIT_2D_IDLECLEAN | WAIT_DMA_GUI_IDLE);
+    put(R_SRC_PITCH_OFFSET, sop);
+    if (!dir) {
+        dx += w - 1; sx += w - 1;
+        dy += h - 1; sy += h - 1;
+    }
+    put(R_SRC_Y_X, (DWORD)sy << 16 | (DWORD)sx);
+    put(R_DP_CNTL, dir);
+    put(R_DST_PITCH_OFFSET, dop);
+    put(R_DST_Y_X, (DWORD)dy << 16 | (DWORD)dx);
+    put(R_DST_HEIGHT_WIDTH, (DWORD)h << 16 | (DWORD)w); /* starts it */
+    submit();
     return HANDLED;
 }
 
@@ -339,10 +295,11 @@ __declspec(dllexport) DWORD WINAPI DriverInit(M6INFO *info)
     m6 = info;
     regs = (volatile DWORD *)info->regs_lin;
     flip_pending = 0;
-    room = 0;
     info->reinit = 1;
     info->cb.hInstance            = (DWORD)self;
     info->cb.CanCreateSurface     = (DWORD)CanCreateSurface;
+    info->cb.CreateSurface        = (DWORD)CreateSurface;
+    info->cb.DestroySurface       = (DWORD)DestroySurface;
     info->cb.Lock                 = (DWORD)Lock;
     info->cb.Blt                  = (DWORD)Blt;
     info->cb.GetBltStatus         = (DWORD)GetBltStatus;
@@ -350,6 +307,7 @@ __declspec(dllexport) DWORD WINAPI DriverInit(M6INFO *info)
     info->cb.GetFlipStatus        = (DWORD)GetFlipStatus;
     info->cb.WaitForVerticalBlank = (DWORD)WaitForVerticalBlank;
     info->cb.FlipToGDISurface     = (DWORD)FlipToGDISurface;
+    d3d_init(&info->cb);
     return 1;
 }
 

@@ -44,8 +44,9 @@ $(B)/atim6.vxd: $(B)/atim6vxd.obj $(B)/vxd_lib.obj $(B)/fixlink vxd/atim6vxd.lnk
 	cd $(B) && wlink op quiet @../vxd/atim6vxd.lnk
 	$(B)/fixlink -vxd32 $@
 
-$(B)/atim6dd.dll: hal/atim6dd.c hal/atim6dd.def m6info.h $(B)/fixlink
-	$(MCC) $(CDLL) -I. -s -shared -nostdlib -o $@ hal/atim6dd.c hal/atim6dd.def -lkernel32 -lgcc \
+$(B)/atim6dd.dll: hal/atim6dd.c hal/atim6cp.c hal/atim6d3d.c hal/m6hal.h hal/m6ucode.h hal/atim6dd.def hal/ddraw.def m6info.h $(B)/fixlink
+	i686-w64-mingw32-dlltool -k -d hal/ddraw.def -l $(B)/libheap.a
+	$(MCC) $(CDLL) -I. -s -shared -nostdlib -o $@ hal/atim6dd.c hal/atim6cp.c hal/atim6d3d.c hal/atim6dd.def $(B)/libheap.a -lkernel32 -lgcc \
 	  -Wl,-e,_DllMain@12,--image-base,0xB0060000,--disable-dynamicbase,--disable-nxcompat,--subsystem,windows:4.0
 	$(B)/fixlink -shared $@
 

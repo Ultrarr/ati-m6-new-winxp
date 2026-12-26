@@ -18,7 +18,6 @@
 #include "m6drv.h"
 
 #define OBJ_PBITMAP     5
-#define REFUSED         0ul             /* Windows 98's GDI hangs the desktop on any other answer */
 #define SLOTS           96
 #define ALIGN           1024ul          /* of a bitmap in video memory */
 #define HOME            64              /* where the pixels go in the object */
@@ -59,7 +58,8 @@ static void Release( DEVBMP FAR *b )
 {
     WORD    i;
 
-    for( i = 0; i < used && slots[i].b != b; i++ )
+    /* the selector may come with another RPL than when the object was made */
+    for( i = 0; i < used && ((DWORD)slots[i].b | 0x30000ul) != ((DWORD)b | 0x30000ul); i++ )
         ;
     if( i == used )
         return;
@@ -108,12 +108,12 @@ DWORD WINAPI __loadds RealizeObject( LPPDEVICE lpDev, WORD style, LPVOID in, LPV
         bm->bmPlanes == 1 && bm->bmBitsPixel == (BYTE)wBpp ) {
         if( !wEnabled || !wBpp || DDActive() || bm->bmWidth > 2048 || bm->bmHeight > 2048 ||
             (DWORD)(WORD)bm->bmWidth * (WORD)bm->bmHeight < LEAST )
-            return( REFUSED );
+            goto memory;
         pitch = (WORD)bm->bmWidth * (wBpp / 8) + M6_PITCH - 1 & ~(M6_PITCH - 1);
         size = ((DWORD)pitch * (WORD)bm->bmHeight + ALIGN - 1) & ~(ALIGN - 1);
         i = Find( size );
         if( i == SLOTS )
-            return( REFUSED );
+            goto memory;
         bytes = HOME + size;
         if( !out )
             return( bytes );
@@ -145,5 +145,38 @@ DWORD WINAPI __loadds RealizeObject( LPPDEVICE lpDev, WORD style, LPVOID in, LPV
         WaitEngine();                   /* GDI does not know that there was anything to wait for */
         return( bytes );
     }
+
+memory:                                 /* a bitmap as without RC_DEVBITS, by the DIB engine */
     return( ((REALIZE)DIB_RealizeObjectExt)( lpDev, style, in, out, xform, lpDriverPDevice ) );
+}
+
+#define DBB_SET     1
+#define DBB_GET     2
+typedef DWORD (WINAPI *BITS)( LPDIBENGINE, DWORD, DWORD, LPSTR );   /* the header has BOOL */
+extern void __cdecl MoveFarBytes( WORD dsel, DWORD dofs, WORD ssel, DWORD sofs, DWORD bytes );
+
+/* Get- and SetBitmapBits. The caller's lines are as wide as the bitmap, those
+ * here a multiple of 8 pixels, and the DIB engine copies them as they are.
+ * Windows 98 saves all device bitmaps this way before a mode set. */
+DWORD WINAPI __loadds BitmapBits( LPDIBENGINE lpDev, DWORD flags, DWORD count, LPSTR bits )
+{
+    DWORD   line = ((DWORD)lpDev->deWidth * lpDev->deBitsPixel + 15) / 16 * 2, here, there, n, left = count;
+    WORD    y, sel = (WORD)((DWORD)bits >> 16);
+
+    WaitEngine();
+    if( !IsDevBmp( lpDev ) || line == lpDev->deWidthBytes || !bits || (flags != DBB_SET && flags != DBB_GET) )
+        return( ((BITS)DIB_BitmapBits)( lpDev, flags, count, bits ) );
+    here = lpDev->deBitsOffset;
+    there = (WORD)(DWORD)bits;
+    for( y = 0; y < lpDev->deHeight && left; y++ ) {
+        n = left < line ? left : line;
+        if( flags == DBB_GET )
+            MoveFarBytes( sel, there, lpDev->deBitsSelector, here, n );
+        else
+            MoveFarBytes( lpDev->deBitsSelector, here, sel, there, n );
+        here += lpDev->deWidthBytes;
+        there += line;
+        left -= n;
+    }
+    return( count - left );
 }

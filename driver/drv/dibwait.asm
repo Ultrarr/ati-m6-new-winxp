@@ -1,7 +1,7 @@
 ;; The DIB engine's functions that may read or write a bitmap in video memory
 ;; without a BeginAccess for it: they wait for the drawing engine first.
 ;; The rest are in vmdisp9x's dibthunk.asm.
-;; Also _MoveFar32 and _FillRing, for bitmaps.c and accel.c.
+;; Also _MoveFar32, _MoveFarBytes and _FillRing, for bitmaps.c and accel.c.
 ;; SPDX-License-Identifier: MIT
 .386
 
@@ -38,7 +38,6 @@ FWD	FastBorder
 FWD	DibToDevice
 FWD	StretchBlt
 FWD	StretchDIBits
-FWD	BitmapBits
 
 extrn	DIB_DibBltExt : far
 public	DibBlt
@@ -97,6 +96,36 @@ _FillRing proc near
 	pop	bp
 	ret
 _FillRing endp
+
+;; void MoveFarBytes(WORD dsel, DWORD dofs, WORD ssel, DWORD sofs, DWORD bytes)
+public	_MoveFarBytes
+_MoveFarBytes proc near
+	push	bp
+	mov	bp, sp
+	push	ds
+	push	es
+	push	esi
+	push	edi
+	mov	es, [bp + 4]
+	mov	edi, [bp + 6]
+	mov	ds, [bp + 10]
+	mov	esi, [bp + 12]
+	mov	ecx, [bp + 16]
+	shr	ecx, 2
+	cld
+	db	67h
+	rep movsd
+	mov	ecx, [bp + 16]
+	and	ecx, 3
+	db	67h
+	rep movsb
+	pop	edi
+	pop	esi
+	pop	es
+	pop	ds
+	pop	bp
+	ret
+_MoveFarBytes endp
 
 _TEXT	ends
 end

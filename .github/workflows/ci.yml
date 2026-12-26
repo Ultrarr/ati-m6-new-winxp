@@ -47,9 +47,11 @@ jobs:
         run: |
           mkdir -p out/driver
           i686-w64-mingw32-gcc -O2 -march=pentium -std=gnu11 -Wall -Wextra -Werror -Wno-unused-parameter \
-            -s -mwindows -Wl,--subsystem,windows:4.0 -o out/RUNNER.EXE ci/runner.c
+            -s -mwindows -nostartfiles -Wl,--subsystem,windows:4.0 -o out/RUNNER.EXE ci/runner.c bench/start.c
           make -C bench
           cp bench/*.EXE out/
+          # a Pentium MMX has no CMOV
+          for f in out/*.EXE; do ! i686-w64-mingw32-objdump -d $f | grep -m1 cmov; done
           cp driver/build/atim6.{drv,vxd,inf} driver/build/atim6dd.dll out/driver/
           python3 ci/package.py out/atim6.zip
 

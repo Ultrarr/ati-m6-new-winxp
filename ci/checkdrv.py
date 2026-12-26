@@ -1,0 +1,107 @@
+#!/usr/bin/env python3
+"""checkdrv.py driver/build: the built files are what Windows 98 can load.
+
+The emulator tests find most mistakes too, but not all: win98rw is less strict
+than Windows 98 in places, and a DLL that starts to import something works in
+the emulator as long as that DLL happens to be loaded.
+"""
+import re
+import struct
+import sys
+from pathlib import Path
+
+bad = 0
+
+
+def check(ok, what):
+    global bad
+    print(("ok    " if ok else "FAIL  ") + what)
+    bad += not ok
+
+
+def u16(b, o):
+    return struct.unpack_from("<H", b, o)[0]
+
+
+def u32(b, o):
+    return struct.unpack_from("<I", b, o)[0]
+
+
+def names(b, o):
+    """a resident name table of an NE or LE file: {name: ordinal}"""
+    r = {}
+    while b[o]:
+        n = b[o]
+        r[b[o + 1:o + 1 + n].decode("latin-1")] = u16(b, o + 1 + n)
+        o += n + 3
+    return r
+
+
+def drv(b):
+    h = u32(b, 0x3C)
+    check(b[h:h + 2] == b"NE", "atim6.drv is a 16-bit (NE) file")
+    check(b[h + 0x36] == 2 and u16(b, h + 0x0C) & 0x8000, "atim6.drv is a library for Windows")
+    check(u16(b, h + 0x3E) == 0x400, "atim6.drv expects Windows 4.0")
+    check("DISPLAY" in names(b, h + u16(b, h + 0x26)), "atim6.drv's module name is DISPLAY")
+
+
+def vxd(b):
+    h = u32(b, 0x3C)
+    check(b[h:h + 2] == b"LE", "atim6.vxd is an LE file")
+    check(u16(b, h + 0x0A) == 4, "atim6.vxd is made for Windows 386 (VxD)")
+    all_names = {**names(b, h + u32(b, h + 0x58)), **names(b, u32(b, h + 0x88))}
+    check(any(o == 1 and n.endswith("_DDB") for n, o in all_names.items()), "atim6.vxd exports its DDB as 1")
+
+
+def dll(b):
+    h = u32(b, 0x3C)
+    opt = h + 24
+    check(b[h:h + 4] == b"PE\0\0" and u16(b, h + 4) == 0x14C, "atim6dd.dll is a PE file for the 386")
+    check((u16(b, opt + 48), u16(b, opt + 50)) == (4, 0), "atim6dd.dll asks for subsystem 4.0")
+    check(u32(b, opt + 28) >= 0x80000000, "atim6dd.dll's base is in the shared memory above 2 GB")
+    size = u16(b, h + 20)
+    sections = [(b[o:o + 8].rstrip(b"\0").decode(), b[o:o + 40])
+                for o in range(opt + size, opt + size + 40 * u16(b, h + 6), 40)]
+    check(all(u32(s, 36) & 0x10000000 for _, s in sections), "atim6dd.dll's sections are all shared")
+
+    def at(rva):
+        for _, s in sections:
+            if u32(s, 12) <= rva < u32(s, 12) + max(u32(s, 8), u32(s, 16)):
+                return rva - u32(s, 12) + u32(s, 20)
+        raise ValueError(hex(rva))
+
+    imports, exports, relocs = u32(b, opt + 104), u32(b, opt + 96), u32(b, opt + 136)
+    # KERNEL32 and DDRAW are at the same place in every process, other DLLs are not
+    used, i = set(), at(imports) if imports else 0
+    while i and u32(b, i + 12):
+        used.add(b[at(u32(b, i + 12)):].split(b"\0", 1)[0].decode().upper())
+        i += 20
+    check(used <= {"KERNEL32.DLL", "DDRAW.DLL"}, f"atim6dd.dll imports from KERNEL32 and DDRAW at most: {sorted(used)}")
+    check(relocs != 0, "atim6dd.dll can be relocated")
+    e = at(exports)
+    found = [b[at(u32(b, at(u32(b, e + 32)) + 4 * i)):].split(b"\0", 1)[0].decode() for i in range(u32(b, e + 24))]
+    check("DriverInit" in found, f"atim6dd.dll exports DriverInit ({', '.join(found)})")
+
+
+def inf(b, build):
+    check(b.count(b"\n") == b.count(b"\r\n"), "atim6.inf has DOS line ends")
+    t = b.decode("ascii")
+    parts = {m[1].lower(): m[2] for m in re.finditer(r"^\[([^\]]+)\]\r?\n(.*?)(?=^\[|\Z)", t, re.M | re.S)}
+    files = [s.split("=")[0].strip().lower() for s in parts["sourcedisksfiles"].split("\n") if "=" in s]
+    copied = [s.strip().lower() for s in parts["m6.copy"].split("\n") if s.strip()]
+    check(sorted(files) == sorted(copied), "atim6.inf copies the files that it lists")
+    check(all((build / f).is_file() for f in files), f"the files of atim6.inf are built ({', '.join(files)})")
+    for dev in ("4C59", "4C5A", "5159", "515A"):
+        check(f"PCI\\VEN_1002&DEV_{dev}" in t, f"atim6.inf knows the card 1002:{dev}")
+
+
+def main():
+    build = Path(sys.argv[1])
+    for name, f in (("atim6.drv", drv), ("atim6.vxd", vxd), ("atim6dd.dll", dll)):
+        f((build / name).read_bytes())
+    inf((build / "atim6.inf").read_bytes(), build)
+    return bad > 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

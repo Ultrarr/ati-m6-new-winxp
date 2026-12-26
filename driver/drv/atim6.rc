@@ -1,0 +1,38 @@
+/* Resources of ATIM6.DRV; the binary ones (system colours, object sizes and
+ * stock fonts) are built from vmdisp9x's sources. */
+#include <windows.h>
+#include <ver.h>
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION     4,10,0,1
+PRODUCTVERSION  4,10,0,1
+FILEFLAGSMASK   VS_FFI_FILEFLAGSMASK
+FILEFLAGS       0
+FILEOS          VOS_DOS_WINDOWS16
+FILETYPE        VFT_DRV
+FILESUBTYPE     VFT2_DRV_DISPLAY
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904E4"
+        BEGIN
+            VALUE "CompanyName", "ati-m6-new-win98\0"
+            VALUE "FileDescription", "ATI Mobility Radeon M6 display driver\0"
+            VALUE "FileVersion", "4.10.0.1\0"
+            VALUE "InternalName", "DISPLAY\0"
+            VALUE "OriginalFilename", "atim6.drv\0"
+            VALUE "ProductName", "ati-m6-new-win98\0"
+            VALUE "ProductVersion", "4.10.0.1\0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1252
+    END
+END
+
+1       oembin  PRELOAD config.bin
+2       oembin          colortab.bin
+3       oembin  PRELOAD fonts.bin
+fonts   oembin          fonts.bin
+2003    oembin  PRELOAD fonts120.bin

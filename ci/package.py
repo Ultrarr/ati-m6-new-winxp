@@ -1,0 +1,31 @@
+#!/usr/bin/env python3
+"""package.py OUT.zip: the driver, the test programs and instructions for a
+laptop, in one archive. After `make -C driver` and `make -C bench`.
+Text files get DOS line ends and code page 1251, names fit 8.3."""
+import sys
+import zipfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def text(path):
+    s = path.read_text(encoding="utf-8")
+    return s.replace("\r\n", "\n").replace("\n", "\r\n").encode("cp1251")
+
+
+def main():
+    build, bench = ROOT / "driver/build", ROOT / "bench"
+    files = {"README.TXT": text(ROOT / "package/README.txt"),
+             "LICENSE.TXT": text(ROOT / "reference/vmdisp9x/LICENSE")}
+    for name in ("atim6.inf", "atim6.drv", "atim6.vxd", "atim6dd.dll"):
+        files["DRIVER/" + name.upper()] = (build / name).read_bytes()
+    for name in ("GDITEST", "DDTEST", "D3DTEST", "D3BENCH"):
+        files["TESTS/%s.EXE" % name] = (bench / (name + ".EXE")).read_bytes()
+    with zipfile.ZipFile(sys.argv[1], "w", zipfile.ZIP_DEFLATED) as z:
+        for name, data in files.items():
+            z.writestr(name, data)
+            print("%8d  %s" % (len(data), name))
+
+
+main()

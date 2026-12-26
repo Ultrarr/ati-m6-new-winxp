@@ -18,7 +18,7 @@
 #include "m6drv.h"
 
 #define OBJ_PBITMAP     5
-#define REFUSED         0x80000000ul
+#define REFUSED         0ul             /* Windows 98's GDI hangs the desktop on any other answer */
 #define SLOTS           96
 #define ALIGN           1024ul          /* of a bitmap in video memory */
 #define HOME            64              /* where the pixels go in the object */
@@ -97,8 +97,9 @@ DWORD WINAPI __loadds RealizeObject( LPPDEVICE lpDev, WORD style, LPVOID in, LPV
     DWORD       size, bytes;
     WORD        pitch, i, k;
 
-    if( style == (WORD)-OBJ_PBITMAP && in && IsDevBmp( in ) ) {
-        b = in;
+    /* Windows 98 gives the object to delete in out, with in NULL; win98rw in in */
+    b = in ? in : out;
+    if( style == (WORD)-OBJ_PBITMAP && b && IsDevBmp( b ) ) {
         Release( b );
         b->d.deDriverReserved = 0;
         return( 1 );

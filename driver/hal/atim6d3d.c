@@ -1311,8 +1311,7 @@ static DWORD draw(LPD3DHAL_DRAWPRIMITIVES2DATA d)
         return HANDLED;
     }
     c->used = ++tick;
-    if (m6->reinit)
-        engine_init();
+    take_engine();
     /* a texture's colour key can change without a command */
     if (owner != c || !in_3d || texels_changed || c->rs[D3DRENDERSTATE_COLORKEYENABLE] || fvf != d->dwVertexType || !c->rt ||
         c->rt->lpGbl->fpVidMem != at_target || (c->zb ? c->zb->lpGbl->fpVidMem : 0) != at_depth)

@@ -113,6 +113,7 @@ static BOOL init_card(void)
     info->fb_lin = _MapPhysToLinear(info->fb_phys, info->vram, 0);
     if (info->fb_lin == 0xFFFFFFFFul)
         return FALSE;
+    info->vram -= 4096;         /* for the pointer's image */
     init_bm(dev);
     return TRUE;
 }
@@ -145,11 +146,13 @@ DWORD __stdcall pre_hires_to_vga(REGS *r)
 {
     long n;
     (void)r;
-    for (n = 0; n < 2000000l && reg(R_RBBM_STATUS) & RBBM_ACTIVE; n++)
+    for (n = 0; n < 2000000l && ((info->ring && reg(R_CP_RB_RPTR) != info->ring_at) || reg(R_RBBM_STATUS) & RBBM_ACTIVE); n++)
         ;
     if (info->bm_pages)     /* the ring stands still until the next start */
         *(volatile DWORD *)(info->regs_lin + R_CP_CSQ_CNTL) = 0;
     info->busy = 0;
+    info->ring = 0;
+    info->owner = OWNER_NONE;
     info->reinit = 1;
     return 0;
 }

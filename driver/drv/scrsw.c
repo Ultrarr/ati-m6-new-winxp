@@ -164,6 +164,7 @@ void SwitchToBgnd( void )
 {
     dbg_printf( "SwitchToBgnd\n" );
 
+    EvictBitmaps();
 
     lpDriverPDevice->deFlags |= BUSY;   /// @todo Does this need to be a locked op?
     wEnabled = 0;

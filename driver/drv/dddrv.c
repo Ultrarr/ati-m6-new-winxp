@@ -174,6 +174,11 @@ BOOL DDCreateDriverObject( int bReset )
     return( SetInfo( &h->info, bReset ) );
 }
 
+BOOL DDActive( void )
+{
+    return( SetInfo != NULL );
+}
+
 BOOL DDGet32BitDriverName( DD32BITDRIVERDATA_t FAR *d )
 {
     _fmemcpy( d, &dll, sizeof( dll ) );
@@ -183,6 +188,7 @@ BOOL DDGet32BitDriverName( DD32BITDRIVERDATA_t FAR *d )
 
 BOOL DDNewCallbackFns( DCICMD_t FAR *cmd )
 {
+    EvictBitmaps();                     /* DirectDraw gets all the video memory */
     SetInfo = ((LPDDHALDDRAWFNS)cmd->dwParam1)->lpSetInfo;
     return( TRUE );
 }

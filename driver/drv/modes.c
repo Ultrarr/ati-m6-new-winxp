@@ -176,6 +176,9 @@ BOOL ConnectVxD( void )
         return( FALSE );
     m6->fb_sel   = MakeSelector( m6->fb_lin, m6->vram );
     m6->regs_sel = MakeSelector( m6->regs_lin & ~0xFFFul, M6_REGS + 0x1000 );
+    m6->cur_sel  = MakeSelector( m6->fb_lin + m6->vram, 0x1000 );
+    if( m6->bm_pages )                  /* behind the page table */
+        m6->ring_sel = MakeSelector( m6->bm_lin + 4096, (m6->bm_pages - 1) * 4096 );
     return( m6->fb_sel && m6->regs_sel );
 }
 
@@ -300,6 +303,10 @@ static int SetDisplayMode( WORD wXRes, WORD wYRes, int bFullSet )
     WaitEngine();
     /* Inform the VDD that the mode is about to change. */
     CallVDD( VDD_PRE_MODE_CHANGE );
+    if( m6->ring ) {                    /* hal/ starts it again */
+        Write32( Regs() + R_CP_CSQ_CNTL, 0 );
+        m6->ring = 0;
+    }
     if( VBESetMode( m->vbe | 0x4000 ) != 0x004F )
         return( 0 );
     if( m->set_pitch && VBESetPitch( m->pitch ) != m->pitch )
@@ -310,6 +317,7 @@ static int SetDisplayMode( WORD wXRes, WORD wYRes, int bFullSet )
     m6->height = m->h;
     m6->bpp    = m->bpp;
     m6->pitch  = m->pitch;
+    EngineReset();
 
     if( bFullSet ) {
         wScreenX = m->w;
@@ -319,6 +327,7 @@ static int SetDisplayMode( WORD wXRes, WORD wYRes, int bFullSet )
         if( wBpp == 16 )
             wPDeviceFlags |= FIVE6FIVE;
     }
+    ShowPointer();
     return( 1 );
 }
 

@@ -67,7 +67,18 @@
  
 --- a/hw/display/ati_2d.c
 +++ b/hw/display/ati_2d.c
-@@ -117,6 +117,11 @@
+@@ -89,6 +89,10 @@
+             s->regs.dst_width, s->regs.dst_height,
+             (s->regs.dp_cntl & DST_X_LEFT_TO_RIGHT ? '>' : '<'),
+             (s->regs.dp_cntl & DST_Y_TOP_TO_BOTTOM ? 'v' : '^'));
++    if (ati_r100_2d(s, bpp, dst_bits, dst_x, dst_y, dst_stride)) {
++        memory_region_set_dirty(&s->vga.vram, 0, s->vga.vram_size);
++        return;
++    }
+     switch (s->regs.dp_mix & GMC_ROP3_MASK) {
+     case ROP3_SRCCOPY:
+     {
+@@ -117,6 +121,11 @@
              return;
          }
  
@@ -81,7 +92,7 @@
          DPRINTF("pixman_blt(%p, %p, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d)\n",
 --- a/hw/display/ati_int.h
 +++ b/hw/display/ati_int.h
-@@ -100,10 +100,28 @@
+@@ -100,10 +100,30 @@
      MemoryRegion io;
      MemoryRegion mm;
      ATIVGARegs regs;
@@ -100,6 +111,8 @@
  
 +bool ati_r100_read(ATIVGAState *s, hwaddr addr, uint64_t *val);
 +bool ati_r100_write(ATIVGAState *s, hwaddr addr, uint32_t data);
++bool ati_r100_2d(ATIVGAState *s, int bpp, uint8_t *dst, unsigned dst_x,
++                 unsigned dst_y, int dst_stride);
 +bool ati_r100_blt(ATIVGAState *s, int bpp, uint8_t *dst, unsigned dst_x,
 +                  unsigned dst_y, int dst_stride, const uint8_t *src,
 +                  unsigned src_x, unsigned src_y, int src_stride);

@@ -4,13 +4,18 @@
 #ifndef M6INFO_H
 #define M6INFO_H
 
-#define M6_VERSION   2
+#define M6_VERSION   3
 #define M6_MODES     48         /* the most modes taken from the BIOS */
 #define M6_HAL_OFS   4096       /* the DirectDraw part (drv/dddrv.c) starts here */
 #define M6_PAGES     4          /* 4 KiB pages allocated in all */
 #define M6_REGS      0x4000     /* bytes of registers that are mapped */
 #define M6_PITCH     64         /* the engine's pitches are multiples of this, bytes */
 #define M6_BM_PAGES  64         /* pages of the command ring, a power of 2 */
+
+/* M6INFO.owner */
+#define OWNER_NONE   0
+#define OWNER_HAL    1          /* ATIM6DD.DLL */
+#define OWNER_GDI    2          /* ATIM6.DRV */
 
 #pragma pack(push, 1)
 typedef struct {
@@ -38,8 +43,13 @@ typedef struct {
     DWORD regs_lin;
     DWORD vram;                 /* bytes that may be used */
     DWORD fb_sel, regs_sel;     /* selectors of both, made by the 16-bit half */
+    DWORD cur_sel;              /* and of the pointer's image, behind the vram bytes */
+    DWORD ring_sel;             /* and of the ring */
     DWORD width, height, bpp, pitch;    /* the desktop; width 0: not set */
-    volatile DWORD busy;        /* the 32-bit half gave the engine work */
+    volatile DWORD busy;        /* the engine has got work */
+    volatile DWORD owner;       /* who gave it the last */
+    volatile DWORD ring;        /* dwords of the ring, if the command processor runs */
+    volatile DWORD ring_at;     /* the next one to write */
     volatile DWORD reinit;      /* a mode was set: the engine's registers are lost */
     DWORD bm_lin, bm_phys, bm_pages;    /* one block: a page for the chip's page table, then the ring; 0: none */
     DWORD nmodes;
@@ -61,6 +71,10 @@ typedef struct {
 #define   CRTC_VBLANK        0x00000001ul
 #define R_RBBM_SOFT_RESET    0x00F0
 #define   RESET_ENGINE       0x0000007Ful
+#define R_CRTC_GEN_CNTL      0x0050
+#define   CRTC_DBL_SCAN      0x00000001ul
+#define   CRTC_CUR_EN        0x00010000ul
+#define   CRTC_CUR_MODE      0x00700000ul   /* 0: black, white, clear and inverting */
 #define R_CONFIG_MEMSIZE     0x00F8
 #define R_HOST_PATH_CNTL     0x0130
 #define   HDP_INVALIDATE     0x08000000ul   /* the CPU's reads must not come from an old buffer */
@@ -74,6 +88,12 @@ typedef struct {
 #define   CRTC_FLIP_WAITS    0x40000000ul   /* the new offset is not on the screen yet */
 #define   CRTC_OFFSET_LOCK   0x80000000ul
 #define R_CRTC_OFFSET_CNTL   0x0228
+#define R_CUR_OFFSET         0x0260
+#define   CUR_LOCK           0x80000000ul   /* in the three; ends with a CUR_OFFSET without it */
+#define R_CUR_HORZ_VERT_POSN 0x0264
+#define R_CUR_HORZ_VERT_OFF  0x0268
+#define R_CUR_CLR0           0x026C
+#define R_CUR_CLR1           0x0270
 #define R_CP_RB_BASE         0x0700     /* the command processor's ring */
 #define R_CP_RB_CNTL         0x0704
 #define   RB_NO_UPDATE       0x08000000ul
@@ -101,13 +121,18 @@ typedef struct {
 #define R_DST_HEIGHT_WIDTH   0x143C     /* starts the blit */
 #define R_DP_GUI_MASTER_CNTL 0x146C
 #define   GMC_PITCH_OFFSETS  0x00000003ul   /* both surfaces have registers of their own */
+#define   GMC_BRUSH_8X8_MONO 0x00000000ul
+#define   GMC_LEFT_IS_BIT0   0x00004000ul   /* the order of the pixels in a byte of it */
 #define   GMC_BRUSH_SOLID    0x000000D0ul
 #define   GMC_BRUSH_NONE     0x000000F0ul
 #define   GMC_SRC_COLOR      0x00003000ul
 #define   GMC_SRC_MEMORY     0x02000000ul
 #define   GMC_CLR_CMP_DIS    0x10000000ul
 #define   GMC_WR_MSK_DIS     0x40000000ul
+#define R_BRUSH_Y_X          0x1474
+#define R_DP_BRUSH_BKGD_CLR  0x1478
 #define R_DP_BRUSH_FRGD_CLR  0x147C
+#define R_BRUSH_DATA0        0x1480     /* and 1: the 8 x 8 bits */
 #define R_CLR_CMP_CNTL       0x15C0
 #define   CLR_CMP_SRC_KEY    0x01000004ul   /* source pixels equal to the colour are not drawn */
 #define R_CLR_CMP_CLR_SRC    0x15C4

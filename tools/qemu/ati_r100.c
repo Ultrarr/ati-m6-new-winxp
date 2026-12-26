@@ -1,6 +1,7 @@
 /*
  * Test model of parts of the Radeon R100/RV100 that QEMU's ati-vga leaves
  * out: page flips and the vertical blank, the 2D engine's source colour key,
+ * brushes of 8 x 8 bits and all raster operations,
  * the command processor with the PCI GART, and the 3D engine.
  *
  * R100_NOCP in the environment: the command processor never starts.
@@ -113,6 +114,68 @@ bool ati_r100_blt(ATIVGAState *s, int bpp, uint8_t *dst, unsigned dst_x,
             if ((v & mask) != key) {
                 memcpy(dst + (dst_y + r) * dst_stride + (dst_x + c) * by, p, by);
             }
+        }
+    }
+    return true;
+}
+
+/* Blits with a brush of 8 x 8 bits or a raster operation that ati_2d.c does
+ * not have. The pattern starts at the destination's corner; the leftmost
+ * pixel is bit 0 with GMC_BYTE_LSB_TO_MSB, else bit 7. */
+bool ati_r100_2d(ATIVGAState *s, int bpp, uint8_t *dst, unsigned dst_x,
+                 unsigned dst_y, int dst_stride)
+{
+    uint32_t cntl = s->r100[0x146c / 4], brush = cntl >> 4 & 15;
+    unsigned rop = s->regs.dp_mix >> 16 & 0xff;
+    unsigned x, y, by = bpp / 8, w = s->regs.dst_width, h = s->regs.dst_height;
+    bool l2r = s->regs.dp_cntl & 1, t2b = s->regs.dp_cntl & 2;
+    bool reads = (rop >> 2 ^ rop) & 0x33, paints = (rop >> 4 ^ rop) & 0x0f;
+    unsigned src_x = l2r ? s->regs.src_x : s->regs.src_x + 1 - w;
+    unsigned src_y = t2b ? s->regs.src_y : s->regs.src_y + 1 - h;
+    const uint8_t *src = s->vga.vram_ptr + s->regs.src_offset;
+    uint32_t origin = s->r100[0x1474 / 4];
+
+    if (s->dev_id != PCI_DEVICE_ID_ATI_RADEON_QY || rop == 0xcc ||
+        (rop == 0xf0 && brush == 13)) {
+        return false;
+    }
+    if ((paints && brush != 13 && brush != 0) || (reads && (cntl >> 24 & 7) != 2) ||
+        !(cntl & GMC_DST_CLR_CMP_FCN_CLEAR) || (cntl & 3) != 3) {
+        qemu_log_mask(LOG_UNIMP, "r100: 2D blit %08x\n", cntl);
+        return true;
+    }
+    if (reads && (src_x > 0x3fff || src_y > 0x3fff ||
+                  (uint64_t)s->regs.src_offset + (src_y + h - 1) * s->regs.src_pitch +
+                  (src_x + w) * by > s->vga.vram_size)) {
+        qemu_log_mask(LOG_GUEST_ERROR, "r100: source outside vram\n");
+        return true;
+    }
+    for (y = 0; y < h; y++) {
+        unsigned r = t2b ? y : h - 1 - y;
+        for (x = 0; x < w; x++) {
+            unsigned c = l2r ? x : w - 1 - x, i, px, py;
+            uint8_t *d = dst + (dst_y + r) * dst_stride + (dst_x + c) * by;
+            uint32_t D = by == 1 ? *d : by == 2 ? lduw_le_p(d) : ldl_le_p(d);
+            uint32_t S = 0, P = s->regs.dp_brush_frgd_clr, v = 0;
+
+            if (reads) {
+                const uint8_t *p = src + (src_y + r) * s->regs.src_pitch + (src_x + c) * by;
+                S = by == 1 ? *p : by == 2 ? lduw_le_p(p) : ldl_le_p(p);
+            }
+            if (brush == 0) {
+                px = (dst_x + c + origin) & 7;
+                py = (dst_y + r + (origin >> 8)) & 7;
+                i = s->r100[(0x1480 + (py & 4)) / 4] >> (py & 3) * 8 & 0xff;
+                if (!(i >> (cntl & 1 << 14 ? px : 7 - px) & 1)) {
+                    P = s->regs.dp_brush_bkgd_clr;
+                }
+            }
+            for (i = 0; i < 8; i++) {
+                if (rop >> i & 1) {
+                    v |= (i & 4 ? P : ~P) & (i & 2 ? S : ~S) & (i & 1 ? D : ~D);
+                }
+            }
+            memcpy(d, &(uint32_t){ cpu_to_le32(v) }, by);
         }
     }
     return true;

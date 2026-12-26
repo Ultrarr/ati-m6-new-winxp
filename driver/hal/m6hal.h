@@ -27,6 +27,7 @@ BOOL has_room(void);
 BOOL engine_busy(void);
 void engine_wait(void);
 void engine_init(void);
+void take_engine(void);         /* before the first packet of a call */
 
 #define PACKET0(r, n)   ((DWORD)((n) - 1) << 16 | (DWORD)(r) / 4)       /* n values from register r on */
 #define PACKET3(op, n)  (3u << 30 | (DWORD)((n) - 1) << 16 | (DWORD)(op) << 8)

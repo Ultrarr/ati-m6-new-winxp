@@ -333,14 +333,14 @@ UINT WINAPI __loadds Enable( LPVOID lpDevice, UINT style, LPSTR lpDeviceType,
                 lpInfo->dpNumPalReg   = 256;
                 lpInfo->dpPalReserved = 20;
                 lpInfo->dpColorRes    = 18;
-                lpInfo->dpRaster     |= RC_DIBTODEV + RC_PALETTE + RC_SAVEBITMAP;
+                lpInfo->dpRaster     |= RC_DEVBITS + RC_DIBTODEV + RC_PALETTE + RC_SAVEBITMAP;
             } else {
                 lpInfo->dpNumPens     = 256;    /* Pens realized by driver. */
                 lpInfo->dpNumColors   = 256;    /* Colors in color table. */
                 lpInfo->dpNumPalReg   = 0;
                 lpInfo->dpPalReserved = 0;
                 lpInfo->dpColorRes    = 0;
-                lpInfo->dpRaster     |= RC_DIBTODEV;
+                lpInfo->dpRaster     |= RC_DEVBITS | RC_DIBTODEV;
             }
             lpInfo->dpDEVICEsize += sizeof( BITMAPINFOHEADER ) + 256 * 4;
         } else if( wBpp > 8 ) {
@@ -349,7 +349,7 @@ UINT WINAPI __loadds Enable( LPVOID lpDevice, UINT style, LPSTR lpDeviceType,
             lpInfo->dpNumPalReg   = 0;
             lpInfo->dpPalReserved = 0;
             lpInfo->dpColorRes    = 0;
-            lpInfo->dpRaster     |= RC_DIBTODEV;
+            lpInfo->dpRaster     |= RC_DEVBITS | RC_DIBTODEV;
             lpInfo->dpDEVICEsize += sizeof( BITMAPINFOHEADER );
         } else if( wBpp < 8 ) {
             WORD    wCount;
@@ -360,7 +360,7 @@ UINT WINAPI __loadds Enable( LPVOID lpDevice, UINT style, LPSTR lpDeviceType,
             lpInfo->dpNumPalReg   = 0;
             lpInfo->dpPalReserved = 0;
             lpInfo->dpColorRes    = 0;
-            lpInfo->dpRaster     |= RC_DIBTODEV;
+            lpInfo->dpRaster     |= RC_DEVBITS | RC_DIBTODEV;
             wCount *= 4;
             lpInfo->dpDEVICEsize += sizeof( BITMAPINFOHEADER ) + 8 + wCount;
         }
@@ -388,6 +388,8 @@ UINT WINAPI __loadds ReEnable( LPVOID lpDevice, LPGDIINFO lpInfo )
     WORD    rc;
 
     dbg_printf( "ReEnable: lpDevice=%WP lpInfo=%WP wScreenX=%u wScreenY=%u\n", lpDevice, lpInfo, wScreenX, wScreenY );
+
+    EvictBitmaps();
 
     /* Figure out the new mode. */
     ReadDisplayConfig();
@@ -442,6 +444,10 @@ UINT WINAPI __loadds Disable( LPVOID lpDevice )
     /* Start disabling and mark the PDevice busy. */
     wEnabled = 0;
     lpEng->deFlags |= BUSY; /// @todo Does this need to be a locked op?
+
+    EvictBitmaps();
+    WaitEngine();
+    HidePointer();
 
     /* Re-enable I/O trapping before we start setting a standard VGA mode. */
     int_2Fh( START_IO_TRAP );

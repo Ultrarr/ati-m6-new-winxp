@@ -23,7 +23,7 @@ from pathlib import Path
 
 PART = "@@32256"            # the disk's only partition starts at sector 63
 DRIVER_FILES = ("atim6.drv", "atim6.vxd", "atim6dd.dll", "atim6.inf")
-BENCH_FILES = ("DDTEST.EXE", "D3DTEST.EXE", "D3BENCH.EXE")
+BENCH_FILES = ("DDTEST.EXE", "D3DTEST.EXE", "D3BENCH.EXE", "GDITEST.EXE")
 # D3BENCH's pictures as the driver and the model drew them on 26.12.2026
 PICTURES = {"tri ": "e28a63dc", "tri_tex_z": "7151b117", "small_draws": "7151b117",
             "texture_switch": "13961df2", "texture_upload": "baf73281"}
@@ -170,6 +170,10 @@ def main():
     tests = [
         ("ddtest16", [r"C:\DDTEST.EXE /B 16 /N 3000"], ["DDTEST: PASS, 16 bpp"], 300),
         ("ddtest32", [r"C:\DDTEST.EXE /B 32 /N 3000"], ["DDTEST: PASS, 32 bpp"], 300),
+        ("gditest16", [r"C:\GDITEST.EXE /B 16 /N 3000 /T 30"], ["16 bpp", "GDITEST: PASS"], 300),
+        ("gditest32", [r"C:\GDITEST.EXE /B 32 /N 3000 /T 0"], ["32 bpp", "GDITEST: PASS"], 300),
+        ("gdibitmap16", [r"C:\GDITEST.EXE /B 16 /M /N 3000 /T 0"], ["the bitmap was in video memory", "GDITEST: PASS"], 300),
+        ("gdiddraw", [r"C:\GDITEST.EXE /B 16 /D /N 8000 /T 0"], ["GDITEST: PASS"], 300),
         ("d3dtest", [r"C:\D3DTEST.EXE"], ["D3DTEST: PASS"], 420),
         ("d3dtest_32", [r"C:\D3DTEST.EXE /T"], ["D3DTEST: PASS"], 420),
         ("d3bench", [r"C:\D3BENCH.EXE /E /F 4"], ["D3BENCH: done, 0 failed"], 420),
@@ -180,7 +184,7 @@ def main():
         for name, ok, m in pool.map(lambda t: test(a, base, *t), tests):
             print(f"\n{'PASS' if ok else 'FAIL'} {name}, {m.seconds:.0f} s")
             log = m.text().splitlines()
-            show = [s for s in log if s.startswith(("RUN", "DDTEST", "HALTEST", "D3DTEST: PASS", "D3BENCH")) or "FAIL" in s or "PANIC" in s]
+            show = [s for s in log if s.startswith(("RUN", "DDTEST", "GDITEST", "HALTEST", "D3DTEST: PASS", "D3BENCH")) or "FAIL" in s or "PANIC" in s]
             print("\n".join("  " + s for s in (show[-40:] if ok or show else log[-60:])))
             failed += not ok
             m.disk.unlink()

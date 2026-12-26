@@ -33,82 +33,52 @@ THE SOFTWARE.
 #include <minivdd.h>
 
 #include "minidrv.h"
-#include "cursor.h"
 #include "m6drv.h"
 
 #pragma code_seg( _TEXT )
 
-/* A register at one go: the compiler splits a DWORD into two */
-extern DWORD ReadReg( WORD wSel, WORD wOfs );
-#pragma aux ReadReg =               \
-    ".386"                          \
-    "mov    eax, es:[bx]"           \
-    "mov    edx, eax"               \
-    "shr    edx, 16"                \
-    parm [es] [bx];
-extern void WriteReg( WORD wSel, WORD wOfs, DWORD v );
-#pragma aux WriteReg =              \
-    ".386"                          \
-    "shl    edx, 16"                \
-    "mov    dx, ax"                 \
-    "mov    es:[bx], edx"           \
-    parm [es] [bx] [dx ax] modify [dx];
-
-/* Only the 32-bit half starts the engine, and says so in m6->busy. */
+/* Whoever gives the engine work says so in m6->busy. */
 void FAR WaitEngine( void )
 {
-    WORD    sel, ofs;
+    BYTE FAR *regs;
+    DWORD   path;
     long    n;
 
     if( !m6->busy )
         return;
-    sel = (WORD)m6->regs_sel;
-    ofs = (WORD)m6->regs_lin & 0xFFF;
-    for( n = 0; n < 2000000l && ReadReg( sel, ofs + R_RBBM_STATUS ) & RBBM_ACTIVE; n++ )
+    regs = Regs();
+    for( n = 0; n < 2000000l; n++ )
+        if( (!m6->ring || Read32( regs + R_CP_RB_RPTR ) == m6->ring_at) && !(Read32( regs + R_RBBM_STATUS ) & RBBM_ACTIVE) )
+            break;
+    /* what is drawn may still be in the chip's cache, and what was there
+     * before in the buffer for the CPU's reads */
+    path = Read32( regs + R_HOST_PATH_CNTL );
+    Write32( regs + R_RB3D_DSTCACHE_CTLSTAT, DC_FLUSH_ALL );
+    for( n = 0; n < 2000000l && Read32( regs + R_RB3D_DSTCACHE_CTLSTAT ) & DC_BUSY; n++ )
         ;
-    /* what is drawn may still be in the chip's cache */
-    WriteReg( sel, ofs + R_RB3D_DSTCACHE_CTLSTAT, DC_FLUSH_ALL );
-    for( n = 0; n < 2000000l && ReadReg( sel, ofs + R_RB3D_DSTCACHE_CTLSTAT ) & DC_BUSY; n++ )
-        ;
+    Write32( regs + R_HOST_PATH_CNTL, path | HDP_INVALIDATE );
+    Write32( regs + R_HOST_PATH_CNTL, path );
     m6->busy = 0;
 }
 
 VOID WINAPI __loadds BeginAccess( LPPDEVICE dev, WORD left, WORD top, WORD right, WORD bottom, WORD flags )
 {
     WaitEngine();
-    DIB_BeginAccess( dev, left, top, right, bottom, flags );
+    if( dev == lpDriverPDevice )        /* no pointer to take off a bitmap */
+        DIB_BeginAccess( dev, left, top, right, bottom, flags );
 }
 
 VOID WINAPI __loadds EndAccess( LPPDEVICE dev, WORD flags )
 {
-    DIB_EndAccess( dev, flags );
-}
-
-void WINAPI __loadds MoveCursor( int absX, int absY )
-{
-    if( wEnabled )
-        DIB_MoveCursorExt( absX, absY, lpDriverPDevice );
-}
-
-WORD WINAPI __loadds SetCursor_driver( CURSORSHAPE __far *lpCursor )
-{
-    if( !wEnabled )
-        return( 0 );
-    DIB_SetCursorExt( lpCursor, lpDriverPDevice );
-    return( 1 );
-}
-
-/* Exported as DISPLAY.104 */
-void WINAPI __loadds CheckCursor( void )
-{
-    if( wEnabled )
-        DIB_CheckCursorExt( lpDriverPDevice );
+    if( dev == lpDriverPDevice )
+        DIB_EndAccess( dev, flags );
 }
 
 DWORD WINAPI __loadds ExtTextOut( LPDIBENGINE lpDestDev, WORD wDestXOrg, WORD wDestYOrg, LPRECT lpClipRect,
                                   LPSTR lpString, int wCount, LPFONTINFO lpFontInfo, LPDRAWMODE lpDrawMode,
                                   LPTEXTXFORM lpTextXForm, LPSHORT lpCharWidths, LPRECT lpOpaqueRect, WORD wOptions )
 {
+    WaitEngine();                       /* for a bitmap in video memory */
     return( DIB_ExtTextOut( lpDestDev, wDestXOrg, wDestYOrg, lpClipRect, lpString, wCount, lpFontInfo,
                             lpDrawMode, lpTextXForm, lpCharWidths, lpOpaqueRect, wOptions ) );
 }

@@ -48,6 +48,7 @@ DWORD place(DWORD lin, DWORD pitch, DWORD bytes, int *x)
     return pitch / M6_PITCH << 22 | (card + off) >> 10;
 }
 
+#define ROP3(r) ((r) & 0xFF0000)        /* without the bits that only GDI knows */
 static const DWORD datatype[5] = { 0, 2u << 8, 4u << 8, 0, 6u << 8 };   /* by bytes per pixel */
 
 void fill(DWORD place, DWORD bytes, DWORD color, int x, int y, int w, int h)
@@ -56,7 +57,7 @@ void fill(DWORD place, DWORD bytes, DWORD color, int x, int y, int w, int h)
         return;
     need(6);
     put(R_DP_GUI_MASTER_CNTL, GMC_PITCH_OFFSETS | GMC_WR_MSK_DIS | datatype[bytes] | GMC_BRUSH_SOLID | GMC_SRC_COLOR |
-                              GMC_CLR_CMP_DIS | PATCOPY);
+                              GMC_CLR_CMP_DIS | ROP3(PATCOPY));
     put(R_DP_BRUSH_FRGD_CLR, color);
     put(R_DP_CNTL, 3);
     put(R_DST_PITCH_OFFSET, place);
@@ -220,8 +221,7 @@ static DWORD WINAPI Blt(LPDDHAL_BLTDATA d)
     if (d->dwFlags & ~known || !(d->dwFlags & (DDBLT_COLORFILL | DDBLT_DEPTHFILL | DDBLT_ROP)) ||
         (bytes != 1 && bytes != 2 && bytes != 4))
         return NOTHANDLED;
-    if (m6->reinit)
-        engine_init();
+    take_engine();
     dop = place(dst->fpVidMem, (DWORD)dst->lPitch, bytes, &dx);
     if (!dop)
         return NOTHANDLED;
@@ -262,7 +262,7 @@ static DWORD WINAPI Blt(LPDDHAL_BLTDATA d)
         submit();
         return HANDLED;
     }
-    cntl = GMC_PITCH_OFFSETS | GMC_WR_MSK_DIS | datatype[bytes] | GMC_BRUSH_NONE | GMC_SRC_COLOR | GMC_SRC_MEMORY | SRCCOPY;
+    cntl = GMC_PITCH_OFFSETS | GMC_WR_MSK_DIS | datatype[bytes] | GMC_BRUSH_NONE | GMC_SRC_COLOR | GMC_SRC_MEMORY | ROP3(SRCCOPY);
     need(11);
     put(R_DP_GUI_MASTER_CNTL, key ? cntl : cntl | GMC_CLR_CMP_DIS);
     if (key) {

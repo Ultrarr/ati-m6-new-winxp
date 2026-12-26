@@ -6,6 +6,9 @@
  * The chip sees the ring through its own page table (the "PCI GART"), in a
  * range of its address space next to the video memory.
  *
+ * GDI's calls in the 16-bit half write into the same ring, behind what is
+ * here, and never at the same time (drv/accel.c).
+ *
  * Without memory for the ring, or when a first packet does not arrive,
  * submit() takes the packets apart and writes the registers itself.
  *
@@ -141,7 +144,10 @@ static void reset_blocks(void)
  * anything, and the command processor may be off. */
 void engine_init(void)
 {
+    for (long n = 0; n < PATIENCE && m6->ring && rd(R_CP_RB_RPTR) != m6->ring_at; n++)
+        ;
     m6->reinit = 0;
+    m6->ring = 0;
     ring = 0;
     card = (rd(R_MC_FB_LOCATION) & 0xFFFF) << 16;
     wr(R_SURFACE_CNTL, SURF_TRANSL_DIS);
@@ -163,6 +169,23 @@ void engine_init(void)
     put(R_CLR_CMP_CNTL, 0);
     put(R_CLR_CMP_MASK, 0xFFFFFFFF);
     registers_lost();
+    m6->ring = ring ? size : 0;
+    m6->owner = OWNER_HAL;
+    submit();
+}
+
+void take_engine(void)
+{
+    if (m6->reinit)
+        engine_init();
+    else if (m6->owner != OWNER_HAL) {
+        if (ring) {
+            out = sent = base + m6->ring_at;
+            out_end = out;              /* make_room() finds out */
+        }
+        in_3d = 0;                      /* the 2D engine drew the last */
+        m6->owner = OWNER_HAL;
+    }
 }
 
 /* It stood still for longer than any work takes: start it again, and the
@@ -170,6 +193,7 @@ void engine_init(void)
 static void lockup(void)
 {
     resets++;
+    m6->ring = 0;                       /* nothing to wait for */
     reset_blocks();
     engine_init();
 }
@@ -209,6 +233,7 @@ void submit(void)
         write_out();
         wr(R_CP_RB_WPTR, (DWORD)(out - base));
         sent = out;
+        m6->ring_at = (DWORD)(out - base);
     } else {
         replay();
         out = sent;
@@ -250,7 +275,7 @@ BOOL has_room(void)
     DWORD at;
     if (!ring)
         return (rd(R_RBBM_STATUS) & RBBM_FIFO_FREE) >= 16;
-    at = (DWORD)(sent - base);
+    at = m6->ring_at;
     return ((at - rd(R_CP_RB_RPTR)) & (size - 1)) < size / 2;
 }
 
@@ -272,7 +297,7 @@ BOOL engine_busy(void)
     if (!m6->busy)
         return FALSE;
     if (!m6->reinit) {
-        if ((ring && rd(R_CP_RB_RPTR) != (DWORD)(sent - base)) || rd(R_RBBM_STATUS) & RBBM_ACTIVE)
+        if ((ring && rd(R_CP_RB_RPTR) != m6->ring_at) || rd(R_RBBM_STATUS) & RBBM_ACTIVE)
             return TRUE;
         flush();
     }

@@ -9,6 +9,10 @@ file palette.obj
 file sswhook.obj
 file scrsw.obj
 file modes.obj
+file accel.obj
+file pointer.obj
+file bitmaps.obj
+file dibwait.obj
 file rt16.obj
 file u4d.obj
 name atim6.drv

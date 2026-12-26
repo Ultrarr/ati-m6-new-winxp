@@ -1,0 +1,111 @@
+name: CI
+
+# Every push: the builds, a check of the driver's files, and the driver on
+# win98rw in QEMU with the model of the Radeon from tools/qemu (docs/CI.md).
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref_name }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compilers
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq --no-install-recommends gcc-mingw-w64-i686
+          git submodule update --init --recursive --depth 1 reference/vmdisp9x
+
+      - uses: actions/cache@v4
+        with:
+          path: watcom
+          key: watcom-${{ hashFiles('ci/versions.env', 'ci/watcom.sh') }}
+
+      - name: Open Watcom
+        run: |
+          bash ci/watcom.sh watcom
+          echo "WATCOM=$PWD/watcom" >> "$GITHUB_ENV"
+          echo "$PWD/watcom/binl64" >> "$GITHUB_PATH"
+
+      - name: Driver
+        run: |
+          python3 -m py_compile ci/*.py
+          make -C driver
+          python3 ci/checkdrv.py driver/build
+
+      - name: Test programs
+        run: |
+          mkdir -p out/driver
+          i686-w64-mingw32-gcc -O2 -march=pentium -std=gnu11 -Wall -Wextra -Werror -Wno-unused-parameter \
+            -s -mwindows -Wl,--subsystem,windows:4.0 -o out/RUNNER.EXE ci/runner.c
+          make -C bench
+          cp bench/*.EXE out/
+          cp driver/build/atim6.{drv,vxd,inf} driver/build/atim6dd.dll out/driver/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: atim6
+          path: out/
+
+  emulator:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: atim6
+          path: built
+
+      - uses: actions/cache@v4
+        id: qemu
+        with:
+          path: qemu
+          key: qemu-${{ hashFiles('tools/qemu/*') }}
+
+      - name: Libraries, ROMs, win98rw
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq --no-install-recommends mtools seabios qemu-system-data libglib2.0-0t64 libpixman-1-0
+          . ci/versions.env
+          curl -fsSL --retry 3 -o win98rw.img "$W98RW_URL"
+          echo "$W98RW_SHA256  win98rw.img" | sha256sum -c -
+
+      - name: Build QEMU
+        if: steps.qemu.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get install -yq --no-install-recommends ninja-build pkg-config libglib2.0-dev libpixman-1-dev python3-venv python3-pip
+          bash tools/qemu/build.sh qemu
+
+      - name: Run on win98rw
+        shell: bash
+        run: |
+          python3 -u ci/emutest.py --qemu qemu/qemu-system-i386 --image win98rw.img --runner built/RUNNER.EXE \
+            --driver built/driver --bench built --out logs | tee result.txt
+
+      - name: Summary
+        if: always()
+        run: |
+          { echo '```'; grep -E '^(PASS|FAIL)|^  (DDTEST|HALTEST|D3DTEST|D3BENCH: done)' result.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY" || true
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: logs
+          path: |
+            logs/*/e9.log
+            logs/*/qemu.out
+            logs/*/screen.ppm
+          if-no-files-found: ignore

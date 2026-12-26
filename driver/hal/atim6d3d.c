@@ -1600,9 +1600,9 @@ static DWORD WINAPI GetDriverInfo(LPDDHAL_GETDRIVERINFODATA d)
         c.dwSize = sizeof c;
         c.dwMinTextureWidth = c.dwMinTextureHeight = 1;
         c.dwMaxTextureWidth = c.dwMaxTextureHeight = 1024;
-        /* the scissors cut off what lies outside of the viewport */
-        c.dvGuardBandLeft = c.dvGuardBandTop = -2048.0f;
-        c.dvGuardBandRight = c.dvGuardBandBottom = 2047.0f;
+        /* No guard band: with one, win98rw's Direct3D also sends the triangles
+         * that lie outside the viewport altogether. On the M1 that cost 12%
+         * in 3DMark2000's Game 2. */
         c.dwFVFCaps = 8;
         c.dwTextureOpCaps = D3DTEXOPCAPS_DISABLE | D3DTEXOPCAPS_SELECTARG1 | D3DTEXOPCAPS_SELECTARG2 |
                             D3DTEXOPCAPS_MODULATE | D3DTEXOPCAPS_MODULATE2X | D3DTEXOPCAPS_MODULATE4X | D3DTEXOPCAPS_ADD |

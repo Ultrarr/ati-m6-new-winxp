@@ -1,0 +1,183 @@
+/* ATIM6.VXD - the mini-VDD of the Mobility Radeon (M6) driver.
+ *
+ * It finds the card on the PCI bus, maps its frame buffer and registers,
+ * and hands both to the display driver through the memory of m6info.h.
+ * Modes are set by the display driver with the video BIOS.
+ *
+ * Services are called through reference/vmdisp9x's vxd_lib.c (MIT).
+ * SPDX-License-Identifier: MIT */
+#include "winhack.h"
+#include "vmm.h"
+#include "vxd.h"
+#include "vxd_lib.h"
+#include "vxd_vdd.h"
+#define IO_IN32
+#define IO_OUT32
+#include "io32.h"
+#include "m6info.h"
+#include "code32.h"
+
+void VXD_control(void);
+
+/* must be first in the segment */
+DDB VXD_DDB = {
+    NULL, DDK_VERSION, 0 /* no device ID */, 4, 0, NULL, "ATIM6VXD",
+    VDD_Init_Order, (DWORD)VXD_control, 0, 0, NULL, NULL, NULL, NULL, 0,
+    NULL, 'Prev', sizeof(DDB), 'Rsv1', 'Rsv2', 'Rsv3',
+};
+
+/* registers as PUSHAD leaves them */
+typedef struct { DWORD edi, esi, ebp, esp, ebx, edx, ecx, eax; } REGS;
+
+/* M6: Mobility Radeon LY and LZ; RV100 (Radeon 7000), the same chip for the
+ * desktop, which QEMU has */
+static const WORD ids[] = { 0x4C59, 0x4C5A, 0x5159, 0x515A, 0 };
+
+#define MAX_VRAM 0x4000000ul    /* more is not mapped */
+
+static M6INFO *info;
+static DWORD *table;
+static DWORD table_len;
+
+static DWORD pci(DWORD dev, DWORD reg)
+{
+    outpd(0xCF8, 0x80000000ul | dev << 8 | reg);
+    return inpd(0xCFC);
+}
+
+static DWORD reg(DWORD r) { return *(volatile DWORD *)(info->regs_lin + r); }
+
+/* bus, device and function of the card, -1: none */
+static DWORD find_card(void)
+{
+    DWORD d, id;
+    int i;
+    for (d = 0; d < 0x2000; d++) {
+        id = pci(d, 0);
+        if ((id & 0xFFFF) != 0x1002 || pci(d, 8) >> 24 != 3)
+            continue;
+        for (i = 0; ids[i]; i++)
+            if (ids[i] == id >> 16)
+                return d;
+    }
+    return 0xFFFFFFFFul;
+}
+
+static BOOL init_card(void)
+{
+    DWORD dev = find_card(), aux;
+    if (dev == 0xFFFFFFFFul)
+        return FALSE;
+    info = (M6INFO *)_PageAllocate(M6_PAGES, PG_SYS, 0, 0, 0, 0, NULL, PAGEFIXED);
+    if (!info)
+        return FALSE;
+    memset(info, 0, M6_PAGES * 4096ul);
+    info->version = M6_VERSION;
+    info->chip = pci(dev, 0) >> 16;
+    info->fb_phys = pci(dev, 0x10) & 0xFFFFFFF0ul;
+    aux = pci(dev, 0x18) & 0xFFFFF000ul;
+    if (!aux)
+        return FALSE;
+    info->regs_lin = _MapPhysToLinear(aux, M6_REGS, 0);
+    if (info->regs_lin == 0xFFFFFFFFul)
+        return FALSE;
+    info->vram = reg(R_CONFIG_MEMSIZE) & 0x1FF00000ul;
+    if (!info->vram)
+        info->vram = 0x800000ul;    /* the least an M6 has */
+    if (info->vram > MAX_VRAM)
+        info->vram = MAX_VRAM;
+    info->fb_lin = _MapPhysToLinear(info->fb_phys, info->vram, 0);
+    if (info->fb_lin == 0xFFFFFFFFul)
+        return FALSE;
+    return TRUE;
+}
+
+/* mini-VDD functions: each gets the VDD's registers and may change them;
+ * returning 1 sets the carry flag ("handled") */
+DWORD __stdcall register_display_driver(REGS *r)
+{
+    PCRS_32 c = (PCRS_32)r->ebp;
+    c->Client_EAX = 0x364D5441ul;       /* "ATM6": the driver checks it */
+    c->Client_ESI = (DWORD)info;
+    return 1;
+}
+
+DWORD __stdcall get_chip_id(REGS *r)
+{
+    r->eax = info->chip;
+    return 1;
+}
+
+DWORD __stdcall get_total_vram(REGS *r)
+{
+    r->ecx = info->vram;
+    return 1;
+}
+
+/* The screen goes to a DOS program: let the engine finish. The new mode
+ * loses the engine's registers. */
+DWORD __stdcall pre_hires_to_vga(REGS *r)
+{
+    long n;
+    (void)r;
+    for (n = 0; n < 2000000l && reg(R_RBBM_STATUS) & RBBM_ACTIVE; n++)
+        ;
+    info->busy = 0;
+    info->reinit = 1;
+    return 0;
+}
+
+#define ENTRY(f) void __declspec(naked) f##_entry(void) { \
+    _asm { pushad } \
+    _asm { push esp } \
+    _asm { call f } \
+    _asm { cmp eax, 1 } \
+    _asm { cmc } \
+    _asm { popad } \
+    _asm { ret } }
+ENTRY(register_display_driver)
+ENTRY(get_chip_id)
+ENTRY(get_total_vram)
+ENTRY(pre_hires_to_vga)
+
+static void get_dispatch_table(void)
+{
+    VxDCall(VDD, Get_Mini_Dispatch_Table);
+    _asm mov [table], edi
+    _asm mov [table_len], ecx
+}
+
+/* 1: go on, 0: no card of ours, do not load */
+DWORD __stdcall device_init(void)
+{
+    if (info)
+        return 1;
+    if (!init_card())
+        return 0;
+    get_dispatch_table();
+    if (table_len < NBR_MINI_VDD_FUNCTIONS_40)
+        return 0;
+    table[REGISTER_DISPLAY_DRIVER] = (DWORD)register_display_driver_entry;
+    table[GET_CHIP_ID] = (DWORD)get_chip_id_entry;
+    table[GET_TOTAL_VRAM_SIZE] = (DWORD)get_total_vram_entry;
+    table[PRE_HIRES_TO_VGA] = (DWORD)pre_hires_to_vga_entry;
+    return 1;
+}
+
+void __declspec(naked) VXD_control(void)
+{
+    _asm {
+        cmp eax, Device_Init
+        je init
+        cmp eax, Sys_Dynamic_Device_Init
+        je init
+        clc
+        ret
+    init:
+        pushad
+        call device_init
+        cmp eax, 1              ; carry: failure
+        popad
+        ret
+    }
+}

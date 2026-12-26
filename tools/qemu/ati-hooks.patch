@@ -1,0 +1,99 @@
+--- a/hw/display/ati.c
++++ b/hw/display/ati.c
+@@ -280,6 +280,10 @@
+     ATIVGAState *s = opaque;
+     uint64_t val = 0;
+ 
++    if (s->dev_id == PCI_DEVICE_ID_ATI_RADEON_QY && size == 4 && !(addr & 3) &&
++        ati_r100_read(s, addr, &val)) {
++        return val;
++    }
+     switch (addr) {
+     case MM_INDEX:
+         val = s->regs.mm_index;
+@@ -537,6 +541,10 @@
+     if (addr < CUR_OFFSET || addr > CUR_CLR1 || ATI_DEBUG_HW_CURSOR) {
+         trace_ati_mm_write(size, addr, ati_reg_name(addr & ~3ULL), data);
+     }
++    if (s->dev_id == PCI_DEVICE_ID_ATI_RADEON_QY && size == 4 && !(addr & 3) &&
++        ati_r100_write(s, addr, data)) {
++        return;
++    }
+     switch (addr) {
+     case MM_INDEX:
+         s->regs.mm_index = data & ~3;
+@@ -1017,6 +1025,7 @@
+     /* most interrupts are not yet emulated but MacOS needs at least VBlank */
+     dev->config[PCI_INTERRUPT_PIN] = 1;
+     timer_init_ns(&s->vblank_timer, QEMU_CLOCK_VIRTUAL, ati_vga_vblank_irq, s);
++    ati_r100_init(s);
+ }
+ 
+ static void ati_vga_reset(DeviceState *dev)
+@@ -1025,6 +1034,7 @@
+ 
+     timer_del(&s->vblank_timer);
+     ati_vga_update_irq(s);
++    ati_r100_reset(s);
+ 
+     /* reset vga */
+     vga_common_reset(&s->vga);
+@@ -1036,6 +1046,7 @@
+     ATIVGAState *s = ATI_VGA(dev);
+ 
+     timer_del(&s->vblank_timer);
++    timer_del(&s->flip_timer);
+     graphic_console_close(s->vga.con);
+ }
+ 
+--- a/hw/display/ati_2d.c
++++ b/hw/display/ati_2d.c
+@@ -117,6 +117,11 @@
+             return;
+         }
+ 
++        if (ati_r100_blt(s, bpp, dst_bits, dst_x, dst_y, dst_stride,
++                         src_bits, src_x, src_y, src_stride)) {
++            memory_region_set_dirty(&s->vga.vram, 0, s->vga.vram_size);
++            break;
++        }
+         src_stride /= sizeof(uint32_t);
+         dst_stride /= sizeof(uint32_t);
+         DPRINTF("pixman_blt(%p, %p, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d)\n",
+--- a/hw/display/ati_int.h
++++ b/hw/display/ati_int.h
+@@ -100,10 +100,23 @@
+     MemoryRegion io;
+     MemoryRegion mm;
+     ATIVGARegs regs;
++    /* ati_r100.c */
++    QEMUTimer flip_timer;
++    bool flip_waits;
++    int64_t flip_frame;
++    uint32_t r100[0x4000 / 4];
+ };
+ 
+ const char *ati_reg_name(int num);
+ 
+ void ati_2d_blt(ATIVGAState *s);
+ 
++bool ati_r100_read(ATIVGAState *s, hwaddr addr, uint64_t *val);
++bool ati_r100_write(ATIVGAState *s, hwaddr addr, uint32_t data);
++bool ati_r100_blt(ATIVGAState *s, int bpp, uint8_t *dst, unsigned dst_x,
++                  unsigned dst_y, int dst_stride, const uint8_t *src,
++                  unsigned src_x, unsigned src_y, int src_stride);
++void ati_r100_init(ATIVGAState *s);
++void ati_r100_reset(ATIVGAState *s);
++
+ #endif /* ATI_INT_H */
+--- a/hw/display/meson.build
++++ b/hw/display/meson.build
+@@ -62,7 +62,7 @@
+ 
+ system_ss.add(when: 'CONFIG_ARTIST', if_true: files('artist.c'))
+ 
+-system_ss.add(when: 'CONFIG_ATI_VGA', if_true: [files('ati.c', 'ati_2d.c', 'ati_dbg.c'), pixman])
++system_ss.add(when: 'CONFIG_ATI_VGA', if_true: [files('ati.c', 'ati_2d.c', 'ati_r100.c', 'ati_dbg.c'), pixman])
+ 
+ 
+ if config_all_devices.has_key('CONFIG_VIRTIO_GPU')

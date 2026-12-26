@@ -51,6 +51,7 @@ jobs:
           make -C bench
           cp bench/*.EXE out/
           cp driver/build/atim6.{drv,vxd,inf} driver/build/atim6dd.dll out/driver/
+          python3 ci/package.py out/atim6.zip
 
       - uses: actions/upload-artifact@v4
         with:

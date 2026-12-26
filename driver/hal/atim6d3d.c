@@ -1288,12 +1288,28 @@ static PARSE_UNKNOWN parse_unknown;
     }
 #define V(i) (v + (DWORD)(i) * size)
 
+/* dwVertexSize shares its place with ddrval. After DDERR_WASSTILLDRAWING a
+ * runtime that calls again with the same block has lost it (win98rw did):
+ * without this the first triangles after a flip were gone. */
+static DWORD vertex_size(const D3DHAL_DRAWPRIMITIVES2DATA *d)
+{
+    static const BYTE coords[4] = { 8, 12, 16, 4 };
+    DWORD t = d->dwVertexType, size = d->dwVertexSize;
+
+    if ((size && size < 256) || !t)
+        return size;
+    size = 16 + (t & D3DFVF_RESERVED1 ? 4 : 0) + (t & D3DFVF_DIFFUSE ? 4 : 0) + (t & D3DFVF_SPECULAR ? 4 : 0);
+    for (DWORD i = 0; i < (t >> 8 & 15); i++)
+        size += coords[t >> (16 + 2 * i) & 3];
+    return size;
+}
+
 static DWORD draw(LPD3DHAL_DRAWPRIMITIVES2DATA d)
 {
     CONTEXT3D *c = find_context(d->dwhContext);
     const BYTE *p = (const BYTE *)d->lpDDCommands->lpGbl->fpVidMem + d->dwCommandOffset, *start = p;
     const BYTE *end = p + d->dwCommandLength, *v;
-    const DWORD size = d->dwVertexSize;
+    const DWORD size = vertex_size(d);
     DWORD i, n;
 
     if (d->dwFlags & D3DHALDP2_USERMEMVERTICES)

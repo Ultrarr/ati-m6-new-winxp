@@ -5,6 +5,7 @@ DirectDraw и Direct3D работают в эмуляторе. **На ноутб
 ещё не запускался.**
 
 - [docs/DRIVER.md](docs/DRIVER.md): части драйвера, сборка, что проверено
+- [docs/CHIP.md](docs/CHIP.md): что умеет чип в DirectX 8.1 и OpenGL, штатный драйвер и наш
 - [docs/LAPTOP.md](docs/LAPTOP.md): что можно проверить только на ноутбуке
 
 Драйвер для M1 (Rage Mobility) — в `ati-m1-new-win98`; этот сделан по его

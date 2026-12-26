@@ -317,6 +317,8 @@ UINT WINAPI __loadds Enable( LPVOID lpDevice, UINT style, LPSTR lpDeviceType,
         lpInfo->dpDCManage   = DC_IgnoreDFNP;
         lpInfo->dpCaps1 |= C1_COLORCURSOR | C1_REINIT_ABLE | C1_BYTE_PACKED | C1_GLYPH_INDEX; 
         lpInfo->dpText |= TC_CP_STROKE | TC_RA_ABLE;
+        /* else GDI of Windows 98 SE draws a rectangle as its inside and four lines */
+        lpInfo->dpPolygonals |= PC_RECTANGLE | PC_INTERIORS;
 
 
         /* Grab the DIB Engine PDevice size before we add to it. */

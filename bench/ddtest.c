@@ -235,7 +235,7 @@ static void flips(LPDIRECTDRAWSURFACE front, int count, DWORD how)
             return;
         }
     }
-    DWORD ms = GetTickCount() - t0;
+    DWORD ms = max(1, GetTickCount() - t0);
     say("%d flips%s in %lu ms: %lu.%lu a second", count, (LPSTR)(how ? " at once" : ""), ms, count * 1000 / ms, count * 10000 / ms % 10);
 }
 

@@ -320,6 +320,33 @@ static void s_two_blend(void)
     ts(1, D3DTSS_TEXCOORDINDEX, 1);
     plain();
 }
+/* Two stages that come to one texture, or to none */
+static void two(DWORD c0, DWORD a0, DWORD c1, DWORD a1) { op(0, c0, a0); op(1, c1, a1); tex(0, T565); tex(1, T4444); }
+static void s_second_only(void) { two(D3DTOP_SELECTARG1, D3DTOP_SELECTARG1, D3DTOP_SELECTARG1, D3DTOP_SELECTARG1); alpha_blend(); shaded(); }
+static void s_second_modulate(void) { two(D3DTOP_SELECTARG2, D3DTOP_SELECTARG2, D3DTOP_MODULATE, D3DTOP_MODULATE); alpha_blend(); shaded(); }
+static void s_second_add(void) { two(D3DTOP_SELECTARG2, D3DTOP_SELECTARG2, D3DTOP_ADD, D3DTOP_SELECTARG2); shaded(); }
+static void s_second_decal(void) { two(D3DTOP_SELECTARG2, D3DTOP_SELECTARG2, D3DTOP_BLENDTEXTUREALPHA, D3DTOP_SELECTARG2); shaded(); }
+static void s_second_diffuse(void)
+{
+    two(D3DTOP_SELECTARG1, D3DTOP_SELECTARG1, D3DTOP_MODULATE, D3DTOP_SELECTARG2);
+    ts(1, D3DTSS_COLORARG1, D3DTA_CURRENT); ts(1, D3DTSS_COLORARG2, D3DTA_DIFFUSE);
+    shaded();
+}
+static void s_second_keeps(void) { two(D3DTOP_MODULATE, D3DTOP_SELECTARG1, D3DTOP_SELECTARG2, D3DTOP_SELECTARG2); shaded(); }
+static void s_second_own_uv(void) { ts(1, D3DTSS_TEXCOORDINDEX, 1); s_second_modulate(); }
+static void s_add_factor(void)
+{
+    rs(D3DRENDERSTATE_TEXTUREFACTOR, 0xFF402010);
+    ts(0, D3DTSS_COLORARG2, D3DTA_TFACTOR);
+    s_add();
+}
+static void s_add_complement(void) { ts(0, D3DTSS_COLORARG2, D3DTA_DIFFUSE | D3DTA_COMPLEMENT); s_add(); }
+static void s_mod2x_factor(void)
+{
+    rs(D3DRENDERSTATE_TEXTUREFACTOR, 0xFF703010);
+    ts(0, D3DTSS_COLORARG2, D3DTA_TFACTOR);
+    s_mod2x();
+}
 static void s_keyed(void) { tex(0, TKEYED); rs(D3DRENDERSTATE_COLORKEYENABLE, TRUE); plain(); }
 static void s_clamp(void)
 {
@@ -341,6 +368,13 @@ static void s_mips(void)
     tex(0, TMIPS);
     ts(0, D3DTSS_MIPFILTER, D3DTFP_POINT);
     for (int i = 0, x = 0, s = 128; s >= 8; x += s, s /= 2, i++)
+        quad((float)x, 0, (float)s, (float)s, .5f, WHITE, WHITE, NONE, NONE);
+}
+static void s_mips_near(void)           /* a little smaller than each level */
+{
+    tex(0, TMIPS);
+    ts(0, D3DTSS_MIPFILTER, D3DTFP_POINT);
+    for (int i = 0, x = 0, s = 54; s >= 6; x += s, s /= 2, i++)
         quad((float)x, 0, (float)s, (float)s, .5f, WHITE, WHITE, NONE, NONE);
 }
 static void s_z(void)
@@ -548,6 +582,9 @@ static const struct { const char *name; void (*draw)(void); int off; } scenes[] 
     S(s_fog_blend_replace, 24), S(s_fog_specular_blend, 24), S(s_blend_one_one, 18), S(s_blend_lightmap, 18),
     S(s_blend_destcolor, 18), S(s_two_modulate, 34), S(s_two_modulate_replace, 34), S(s_two_own_uv, 34), S(s_two_add, 24),
     S(s_two_add_replace, 24), S(s_two_blend, 24), S(s_keyed, 16), S(s_clamp, 16), S(s_perspective, 16), S(s_mips, 16),
+    S(s_mips_near, 16),
+    S(s_second_only, 22), S(s_second_modulate, 22), S(s_second_add, 22), S(s_second_decal, 22), S(s_second_diffuse, 16),
+    S(s_second_keeps, 16), S(s_second_own_uv, 22), S(s_add_factor, 16), S(s_add_complement, 16), S(s_mod2x_factor, 18),
     S(s_z, 10), S(s_flat, 10), S(s_fan_strip, 14), S(s_fan_strip_flat, 10), S(s_cull_ccw, 14), S(s_cull_cw, 14),
     S(s_small, 14), S(s_two_small, 20),
     S(s_indexed, 14),

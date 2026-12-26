@@ -1709,6 +1709,10 @@ void d3d_init(M6CB32 *cb)
     global.hwCaps.dwFlags = D3DDD_COLORMODEL | D3DDD_DEVCAPS | D3DDD_LINECAPS | D3DDD_TRICAPS | D3DDD_DEVICERENDERBITDEPTH |
                             D3DDD_DEVICEZBUFFERBITDEPTH;
     global.hwCaps.dcmColorModel = D3DCOLOR_RGB;
+    /* DDRAW of Windows 98 SE hands these on as they are, and 3DMark 99 computes
+     * more when they are 0 */
+    global.hwCaps.dtcTransformCaps.dwSize = sizeof(D3DTRANSFORMCAPS);
+    global.hwCaps.dlcLightingCaps.dwSize = sizeof(D3DLIGHTINGCAPS);
     global.hwCaps.dwDevCaps = D3DDEVCAPS_FLOATTLVERTEX | D3DDEVCAPS_EXECUTESYSTEMMEMORY | D3DDEVCAPS_TLVERTEXSYSTEMMEMORY |
                               D3DDEVCAPS_TEXTUREVIDEOMEMORY | D3DDEVCAPS_DRAWPRIMTLVERTEX | D3DDEVCAPS_DRAWPRIMITIVES2 |
                               D3DDEVCAPS_DRAWPRIMITIVES2EX | D3DDEVCAPS_HWRASTERIZATION;

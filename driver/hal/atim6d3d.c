@@ -34,6 +34,7 @@ struct _D3DHAL_VALIDATETEXTURESTAGESTATEDATA {
     HRESULT ddrval;
 };
 #define MISC2_CREATESURFACEEX   2
+#define MISC2_GETDRIVERSTATE    4
 #define MISC2_DESTROYDDLOCAL    8
 #define CB3_VALIDATE            4
 #define CB3_DRAWPRIMITIVES2     8
@@ -311,12 +312,21 @@ static void describe(SURF *s, LPDDRAWI_DDRAWSURFACE_LCL l)
 
 static struct context3d *owner; /* whose states the registers hold */
 
-static DWORD WINAPI CreateSurfaceEx(LPDDHAL_CREATESURFACEEXDATA d)
+/* Windows 98 calls once for a chain: what is attached has handles of its own. */
+static void remember(LPDDRAWI_DIRECTDRAW_LCL dd, DWORD pid, LPDDRAWI_DDRAWSURFACE_LCL l, int depth)
 {
-    LPDDRAWI_DDRAWSURFACE_LCL l = d->lpDDSLcl;
     DWORD h = l->lpSurfMore->dwSurfaceHandle;
     if (h)
-        describe(add_surf(d->lpDDLcl, GetCurrentProcessId(), h), l);
+        describe(add_surf(dd, pid, h), l);
+    if (depth < 16)
+        for (LPATTACHLIST a = l->lpAttachList; a; a = a->lpLink)
+            if (a->lpAttached && a->lpAttached != l)
+                remember(dd, pid, a->lpAttached, depth + 1);
+}
+
+static DWORD WINAPI CreateSurfaceEx(LPDDHAL_CREATESURFACEEXDATA d)
+{
+    remember(d->lpDDLcl, GetCurrentProcessId(), d->lpDDSLcl, 0);
     owner = NULL;
     texels_change();
     d->ddRVal = DD_OK;
@@ -770,6 +780,23 @@ static void vertices(void)
     vs.size = 5 + (vs.ospecular != 0) + 2 * (DWORD)(sets < UNITS ? sets : UNITS);
     if (vs.size * 4 != stride)
         vs.whole = FALSE;
+}
+
+/* The surface that has this handle now: on Windows 98 a flip exchanges the
+ * handles of two pages together with their memory, and tells nobody. */
+static LPDDRAWI_DDRAWSURFACE_LCL with_handle(const CONTEXT3D *c, DWORD handle)
+{
+    SURF *s = find_surf(c->dd, c->pid, handle);
+    LPDDRAWI_DDRAWSURFACE_LCL l = s ? s->lcl : NULL, n = l;
+    for (int i = 0; n && i < 16; i++) {
+        LPATTACHLIST a = n->lpAttachList;
+        if (n->lpSurfMore->dwSurfaceHandle == handle)
+            return n;
+        while (a && !(a->lpAttached && a->lpAttached->ddsCaps.dwCaps & DDSCAPS_FLIP))
+            a = a->lpLink;
+        n = a ? a->lpAttached : NULL;
+    }
+    return l;
 }
 
 /* brings the registers and vs up to the states; FALSE: no target */
@@ -1391,10 +1418,8 @@ static DWORD draw(LPD3DHAL_DRAWPRIMITIVES2DATA d)
         case D3DDP2OP_SETRENDERTARGET: {
             const D3DHAL_DP2SETRENDERTARGET *s = (const D3DHAL_DP2SETRENDERTARGET *)q;
             for (i = 0; i < n; i++, s++) {
-                SURF *t = find_surf(c->dd, c->pid, s->hRenderTarget);
-                SURF *z = s->hZBuffer ? find_surf(c->dd, c->pid, s->hZBuffer) : NULL;
-                c->rt = t ? t->lcl : NULL;
-                c->zb = z ? z->lcl : NULL;
+                c->rt = with_handle(c, s->hRenderTarget);
+                c->zb = s->hZBuffer ? with_handle(c, s->hZBuffer) : NULL;
             }
             q = (const BYTE *)s;
             stale = STALE;
@@ -1598,6 +1623,15 @@ static BOOL is(const GUID *a, const GUID *b)
     return x[0] == y[0] && x[1] == y[1] && x[2] == y[2] && x[3] == y[3];
 }
 
+/* DDRAW of Windows 98 takes no driver with D3DDEVCAPS_DRAWPRIMITIVES2EX that
+ * lacks this, and then does without all of its DirectDraw. */
+struct _DDHAL_GETDRIVERSTATEDATA { DWORD dwFlags, dwhContext, *lpdwStates, dwLength; HRESULT ddRVal; };
+static DWORD WINAPI GetDriverState(LPDDHAL_GETDRIVERSTATEDATA d)
+{
+    d->ddRVal = DDERR_UNSUPPORTED;
+    return HANDLED;
+}
+
 static DWORD WINAPI GetDriverInfo(LPDDHAL_GETDRIVERINFODATA d)
 {
     d->ddRVal = DDERR_CURRENTLYNOTAVAIL;
@@ -1606,8 +1640,8 @@ static DWORD WINAPI GetDriverInfo(LPDDHAL_GETDRIVERINFODATA d)
                                 .ValidateTextureStageState = ValidateTextureStageState, .DrawPrimitives2 = DrawPrimitives2 };
         answer(d, &c, sizeof c);
     } else if (is(&d->guidInfo, &GUID_Miscellaneous2Callbacks)) {
-        DDHAL_DDMISCELLANEOUS2CALLBACKS c = { .dwSize = sizeof c, .dwFlags = MISC2_CREATESURFACEEX | MISC2_DESTROYDDLOCAL,
-                                              .CreateSurfaceEx = CreateSurfaceEx, .DestroyDDLocal = DestroyDDLocal };
+        DDHAL_DDMISCELLANEOUS2CALLBACKS c = { .dwSize = sizeof c, .dwFlags = MISC2_CREATESURFACEEX | MISC2_GETDRIVERSTATE | MISC2_DESTROYDDLOCAL,
+                                              .CreateSurfaceEx = CreateSurfaceEx, .GetDriverState = GetDriverState, .DestroyDDLocal = DestroyDDLocal };
         answer(d, &c, sizeof c);
     } else if (is(&d->guidInfo, &GUID_D3DExtendedCaps)) {
         D3DHAL_D3DEXTENDEDCAPS c;

@@ -186,7 +186,7 @@ static HBRUSH brush(char *what)
 
 static void compare(int count)
 {
-    char what[80] = "start";
+    char what[100] = "start";
     HDC dcs[2] = { work, mdc };
     /* win98rw says where the pixels are */
     int (WINAPI *in_video)(HBITMAP) = (void *)GetProcAddress(GetModuleHandleA("GDI32"), "W98RW_GdiInVideo");

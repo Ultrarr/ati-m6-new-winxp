@@ -27,6 +27,7 @@ static IDirect3D8 *d3d;
 static IDirect3DDevice8 *dev;
 static D3DCAPS8 caps;
 static IDirect3DTexture8 *plain, *levels, *target;
+static const DWORD plain_colour[1] = { 0xC08040 };
 static const DWORD level_colour[7] = { 0xFF0000, 0x00FF00, 0x0000FF, 0xFFFF00, 0xFF00FF, 0x00FFFF, 0xFFFFFF };
 
 static void say(const char *fmt, ...)
@@ -225,6 +226,73 @@ static HRESULT s_drawn_to(void)
     return whole(0xFFFFFFFF);
 }
 
+/* textures of eight bits a channel, or fewer channels */
+static HRESULT eight(D3DFORMAT f, DWORD value)
+{
+    IDirect3DTexture8 *t;
+    D3DLOCKED_RECT r;
+    HRESULT hr;
+    TRY(IDirect3DDevice8_CreateTexture(dev, 64, 64, 1, 0, f, D3DPOOL_MANAGED, &t));
+    TRY(IDirect3DTexture8_LockRect(t, 0, &r, NULL, 0));
+    for (int y = 0; y < 64; y++)
+        for (int x = 0; x < 64; x++)
+            if (f == D3DFMT_A8L8)
+                ((WORD *)((BYTE *)r.pBits + y * r.Pitch))[x] = (WORD)value;
+            else
+                ((BYTE *)r.pBits + y * r.Pitch)[x] = (BYTE)value;
+    TRY(IDirect3DTexture8_UnlockRect(t, 0));
+    tex(t);
+    ts(D3DTSS_COLOROP, D3DTOP_ADD);
+    ts(D3DTSS_ALPHAARG1, D3DTA_TEXTURE);
+    rs(D3DRS_ALPHABLENDENABLE, TRUE);
+    rs(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);
+    rs(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
+    hr = whole(0xFF402000);
+    tex(NULL);
+    IDirect3DTexture8_Release(t);
+    return hr;
+}
+static HRESULT s_l8(void) { return eight(D3DFMT_L8, 0x60); }
+static HRESULT s_a8(void) { return eight(D3DFMT_A8, 0x80); }
+static HRESULT s_a8l8(void) { return eight(D3DFMT_A8L8, 0x8060); }
+
+static DWORD bits(float f) { union { float f; DWORD d; } x = { f }; return x.d; }
+
+/* 64 points that lie side by side */
+static HRESULT many(DWORD cull)
+{
+    struct vtx v[64];
+    for (int i = 0; i < 64; i++)
+        v[i] = (struct vtx){ (float)(i % 8 * 16 + 8) - .5f, (float)(i / 8 * 16 + 8) - .5f, .5f, 1, 0xFF20C040, 0, 0 };
+    rs(D3DRS_CULLMODE, cull);
+    rs(D3DRS_POINTSIZE, bits(16));
+    return IDirect3DDevice8_DrawPrimitiveUP(dev, D3DPT_POINTLIST, 64, v, sizeof *v);
+}
+static HRESULT s_points(void) { return many(D3DCULL_CCW); }
+static HRESULT s_points_cw(void) { return many(D3DCULL_CW); }
+
+/* The vertex gives the size, and no coordinates: only the lower right quarter
+ * of the sprite is in the square, and only there the texture is green. */
+static HRESULT s_sprite(void)
+{
+    static const struct { float x, y, z, rhw, size; DWORD c; } v = { .5f, .5f, .5f, 1, 256, 0xFFFFFFFF };
+    D3DLOCKED_RECT r;
+    HRESULT hr;
+    TRY(IDirect3DTexture8_LockRect(plain, 0, &r, NULL, 0));
+    for (int y = 0; y < 64; y++)
+        for (int x = 0; x < 64; x++)
+            ((WORD *)((BYTE *)r.pBits + y * r.Pitch))[x] = x >= 32 && y >= 32 ? 0x07E0 : 0xF800;
+    TRY(IDirect3DTexture8_UnlockRect(plain, 0));
+    tex(plain);
+    rs(D3DRS_POINTSIZE, bits(4));
+    rs(D3DRS_POINTSPRITEENABLE, TRUE);
+    TRY(IDirect3DDevice8_SetVertexShader(dev, D3DFVF_XYZRHW | D3DFVF_PSIZE | D3DFVF_DIFFUSE));
+    hr = IDirect3DDevice8_DrawPrimitiveUP(dev, D3DPT_POINTLIST, 1, &v, sizeof v);
+    tex(NULL);
+    fill(plain, plain_colour);
+    return hr;
+}
+
 static HRESULT s_depth(void)            /* the second lies behind */
 {
     struct vtx v[4];
@@ -235,7 +303,7 @@ static HRESULT s_depth(void)            /* the second lies behind */
     return IDirect3DDevice8_DrawPrimitiveUP(dev, D3DPT_TRIANGLESTRIP, 2, v, sizeof *v);
 }
 
-enum { ANY, MASKS, MULTIPLYADD, LERP };
+enum { ANY, MASKS, MULTIPLYADD, LERP, SIZES, L8, A8, A8L8 };
 static const struct { const char *name; HRESULT (*draw)(void); DWORD want; int needs; } scenes[] = {
     { "colour", s_colour, 0x804020, ANY }, { "texture", s_texture, 0xC08040, ANY }, { "buffer", s_buffer, 0x20C040, ANY },
     { "managed_buffer", s_managed_buffer, 0x20C040, ANY }, { "indices", s_indices, 0x20C040, ANY },
@@ -247,6 +315,9 @@ static const struct { const char *name; HRESULT (*draw)(void); DWORD want; int n
     { "no_colours", s_no_colours, CLEARED, MASKS },
     { "multiply_add", s_multiply_add, 0xA080C0, MULTIPLYADD },  /* the factor + the texture * the vertex */
     { "lerp", s_lerp, 0x9080A0, LERP },                         /* the factor * the texture + (1 - it) * the vertex */
+    { "points", s_points, 0x20C040, SIZES }, { "points_cw", s_points_cw, 0x20C040, SIZES },
+    { "sprite", s_sprite, 0x00FF00, SIZES },
+    { "l8", s_l8, 0xA08060, L8 }, { "a8", s_a8, 0x303030, A8 }, { "a8l8", s_a8l8, 0x606060, A8L8 },
 };
 
 static HRESULT defaults(void)
@@ -254,6 +325,8 @@ static HRESULT defaults(void)
     static const DWORD r[][2] = {
         { D3DRS_CULLMODE, D3DCULL_NONE }, { D3DRS_LIGHTING, FALSE }, { D3DRS_ZENABLE, TRUE }, { D3DRS_ZWRITEENABLE, TRUE },
         { D3DRS_ZFUNC, D3DCMP_LESSEQUAL }, { D3DRS_COLORWRITEENABLE, 15 }, { D3DRS_DITHERENABLE, FALSE },
+        { D3DRS_ALPHABLENDENABLE, FALSE }, { D3DRS_POINTSPRITEENABLE, FALSE }, { D3DRS_POINTSIZE, 0x3F800000 },
+        { D3DRS_POINTSIZE_MAX, 0x43800000 },
     };
     static const DWORD s[][2] = {
         { D3DTSS_COLOROP, D3DTOP_MODULATE }, { D3DTSS_COLORARG1, D3DTA_TEXTURE }, { D3DTSS_COLORARG2, D3DTA_DIFFUSE },
@@ -296,9 +369,13 @@ static HRESULT compare(D3DFORMAT f, DWORD want, int *bad, DWORD *got)
     return S_OK;
 }
 
+static BOOL has(D3DFORMAT f)
+{
+    return SUCCEEDED(IDirect3D8_CheckDeviceFormat(d3d, 0, D3DDEVTYPE_HAL, D3DFMT_R5G6B5, 0, D3DRTYPE_TEXTURE, f));
+}
+
 static HRESULT run(HWND w, D3DFORMAT f, int *failed, int *ran)
 {
-    static const DWORD one[1] = { 0xC08040 };
     const int bits = f == D3DFMT_R5G6B5 ? 16 : 32;
     D3DPRESENT_PARAMETERS pp;
     ZeroMemory(&pp, sizeof pp);
@@ -315,7 +392,7 @@ static HRESULT run(HWND w, D3DFORMAT f, int *failed, int *ran)
     TRY(IDirect3DDevice8_CreateTexture(dev, 64, 64, 1, 0, D3DFMT_R5G6B5, D3DPOOL_MANAGED, &plain));
     TRY(IDirect3DDevice8_CreateTexture(dev, 64, 64, 7, 0, D3DFMT_R5G6B5, D3DPOOL_MANAGED, &levels));
     TRY(IDirect3DDevice8_CreateTexture(dev, 64, 64, 1, D3DUSAGE_RENDERTARGET, f, D3DPOOL_DEFAULT, &target));
-    TRY(fill(plain, one));
+    TRY(fill(plain, plain_colour));
     TRY(fill(levels, level_colour));
     for (unsigned i = 0; i < sizeof scenes / sizeof *scenes; i++) {
         const int needs = scenes[i].needs;
@@ -324,7 +401,9 @@ static HRESULT run(HWND w, D3DFORMAT f, int *failed, int *ran)
         HRESULT hr;
         if ((needs == MASKS && !(caps.PrimitiveMiscCaps & D3DPMISCCAPS_COLORWRITEENABLE)) ||
             (needs == MULTIPLYADD && !(caps.TextureOpCaps & D3DTEXOPCAPS_MULTIPLYADD)) ||
-            (needs == LERP && !(caps.TextureOpCaps & D3DTEXOPCAPS_LERP))) {
+            (needs == LERP && !(caps.TextureOpCaps & D3DTEXOPCAPS_LERP)) ||
+            (needs == SIZES && !(caps.MaxPointSize >= 256)) || (needs == L8 && !has(D3DFMT_L8)) ||
+            (needs == A8 && !has(D3DFMT_A8)) || (needs == A8L8 && !has(D3DFMT_A8L8))) {
             say("D3D8TEST: -- %d %s: not declared", bits, scenes[i].name);
             continue;
         }
@@ -360,7 +439,7 @@ static void formats(void)
     static const struct { const char *name; D3DFORMAT f; } all[] = {
         { "R5G6B5", D3DFMT_R5G6B5 }, { "X1R5G5B5", D3DFMT_X1R5G5B5 }, { "A1R5G5B5", D3DFMT_A1R5G5B5 },
         { "A4R4G4B4", D3DFMT_A4R4G4B4 }, { "A8R8G8B8", D3DFMT_A8R8G8B8 }, { "X8R8G8B8", D3DFMT_X8R8G8B8 },
-        { "DXT1", D3DFMT_DXT1 }, { "DXT3", D3DFMT_DXT3 }, { "DXT5", D3DFMT_DXT5 },
+        { "DXT1", D3DFMT_DXT1 }, { "DXT3", D3DFMT_DXT3 }, { "DXT5", D3DFMT_DXT5 }, { "L8", D3DFMT_L8 }, { "A8", D3DFMT_A8 }, { "A8L8", D3DFMT_A8L8 },
     };
     for (unsigned i = 0; i < sizeof all / sizeof *all; i++)
         say("D3D8TEST: %s: texture %lx, cube %lx, target %lx", all[i].name,

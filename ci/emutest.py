@@ -217,6 +217,8 @@ def main():
         ("d3bench", [r"C:\D3BENCH.EXE /E /F 4"], ["D3BENCH: done, 0 failed"], 420),
         ("gltest16", [r"C:\GLTEST.EXE /B 16"], ["ATIM6GL", "16 bpp", "GLTEST: PASS"], 240),
         ("gltest32", [r"C:\GLTEST.EXE /B 32"], ["ATIM6GL", "32 bpp", "GLTEST: PASS"], 240),
+        ("gltest16s", [r"C:\GLTEST.EXE /B 16 /S"], ["ATIM6GL", "16 bpp", "GLTEST: PASS"], 240),
+        ("gltest32s", [r"C:\GLTEST.EXE /B 32 /S"], ["ATIM6GL", "32 bpp", "GLTEST: PASS"], 240),
         ("overlay16", [r"C:\OVTEST.EXE /B 16 /S 3000"], ["OVTEST: PASS"], 240),
         ("overlay32", [r"C:\OVTEST.EXE /B 32 /S 3000"], ["OVTEST: PASS"], 240),
         ("haltest", [r"C:\TESTS\HALTEST.EXE /T"], ["checks: PASS"], 600),

@@ -1,6 +1,7 @@
 /* GLTEST.EXE - checks an OpenGL driver: draws small scenes, reads the
  * pixels back and compares them with what OpenGL's rules give.
  *   /B 16|32    depth (16)         /W n  only scene n
+ *   /S          a stencil buffer (with /B 32 there may be one without)
  *   /P          a picture of each scene to C:\GLnn.BMP
  * Log: C:\GLTEST.LOG and port E9. Exit code: 1 if something failed.
  * SPDX-License-Identifier: MIT */
@@ -1527,13 +1528,641 @@ static void s_passes(void)
     ERR(0);
 }
 
+/* ------------------------------------------ what OpenGL 1.1 does not have */
+
+/* small numbers that are the same in every run */
+static DWORD dice_;
+static int dice(int n)
+{
+    dice_ = dice_ * 1103515245 + 12345;
+    return (int)((dice_ >> 16) % (DWORD)n);
+}
+typedef struct { GLenum op, source[3], operand[3]; int scale; } SIDE;
+static double clamp01(double v) { return v < 0 ? 0 : v > 1 ? 1 : v; }
+static const char *op_name(GLenum op)
+{
+    switch (op) {
+    case GL_REPLACE: return "REPLACE";
+    case GL_MODULATE: return "MODULATE";
+    case GL_ADD: return "ADD";
+    case GL_ADD_SIGNED_EXT: return "ADD_SIGNED";
+    case GL_INTERPOLATE_EXT: return "INTERPOLATE";
+    case GL_SUBTRACT_ARB: return "SUBTRACT";
+    case GL_DOT3_RGB_ARB: return "DOT3_RGB";
+    case GL_DOT3_RGBA_ARB: return "DOT3_RGBA";
+    case GL_MODULATE_ADD_ATI: return "MODULATE_ADD";
+    case GL_MODULATE_SIGNED_ADD_ATI: return "MODULATE_SIGNED_ADD";
+    default: return "MODULATE_SUBTRACT";
+    }
+}
+static double combined(GLenum op, const double *a, int scale)
+{
+    double v;
+    switch (op) {
+    case GL_REPLACE: v = a[0]; break;
+    case GL_MODULATE: v = a[0] * a[1]; break;
+    case GL_ADD: v = a[0] + a[1]; break;
+    case GL_ADD_SIGNED_EXT: v = a[0] + a[1] - 0.5; break;
+    case GL_INTERPOLATE_EXT: v = a[0] * a[2] + a[1] * (1 - a[2]); break;
+    case GL_SUBTRACT_ARB: v = a[0] - a[1]; break;
+    case GL_MODULATE_ADD_ATI: v = a[0] * a[2] + a[1]; break;
+    case GL_MODULATE_SIGNED_ADD_ATI: v = a[0] * a[2] + a[1] - 0.5; break;
+    default: v = a[0] * a[2] - a[1]; break;
+    }
+    return clamp01(v * scale);
+}
+/* random operations in every unit, each picture against OpenGL's formulas */
+static void s_combine(void)
+{
+    static const GLenum ops[] = { GL_REPLACE, GL_MODULATE, GL_ADD, GL_ADD_SIGNED_EXT, GL_INTERPOLATE_EXT, GL_SUBTRACT_ARB, GL_DOT3_RGB_ARB,
+                                  GL_DOT3_RGBA_ARB, GL_MODULATE_ADD_ATI, GL_MODULATE_SIGNED_ADD_ATI, GL_MODULATE_SUBTRACT_ATI };
+    GLint units = 1;
+    GLuint t[4];
+    double texel[4][4], constant[4][4], vertex[4], out[4];
+    BOOL dot3 = has("GL_ARB_texture_env_dot3"), crossbar = has("GL_ARB_texture_env_crossbar"), ati = has("GL_ATI_texture_env_combine3");
+    if (!has("GL_ARB_texture_env_combine") || !ActiveTexture)
+        return;
+    glGetIntegerv(GL_MAX_TEXTURE_UNITS_ARB, &units);
+    if (units > 4)
+        units = 4;
+    dice_ = 1;
+    near_ = bpp == 16 ? 12 : 9;
+    for (int k = 0; k < units; k++) {
+        int c[4];
+        for (int i = 0; i < 4; i++)
+            texel[k][i] = (c[i] = 16 + dice(224)) / 255.0;
+        ActiveTexture(GL_TEXTURE0_ARB + (GLenum)k);
+        t[k] = one_colour(GL_RGBA8, c[0], c[1], c[2], c[3]);
+        glEnable(GL_TEXTURE_2D);
+        glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_COMBINE_EXT);
+    }
+    for (int n = 0; n < 1024; n++) {
+        const int x = n % 32 * 8, y = n / 32 * 8, used = 1 + n % units;
+        SIDE how[4][2];
+        char what[200];
+        int at = 0;
+        for (int i = 0; i < 4; i++)
+            vertex[i] = dice(256) / 255.0, out[i] = vertex[i];
+        glColor4d(vertex[0], vertex[1], vertex[2], vertex[3]);
+        for (int k = 0; k < units; k++) {
+            double r[4];
+            GLfloat f[4];
+            ActiveTexture(GL_TEXTURE0_ARB + (GLenum)k);
+            if (k >= used) {
+                glDisable(GL_TEXTURE_2D);
+                continue;
+            }
+            glEnable(GL_TEXTURE_2D);
+            for (int i = 0; i < 4; i++)
+                f[i] = (GLfloat)(constant[k][i] = dice(256) / 255.0);
+            glTexEnvfv(GL_TEXTURE_ENV, GL_TEXTURE_ENV_COLOR, f);
+            for (int alpha = 0; alpha < 2; alpha++) {
+                SIDE *s = &how[k][alpha];
+                double a[3][3];
+                do
+                    s->op = ops[dice(ati ? 11 : 8)];
+                while ((s->op == GL_DOT3_RGB_ARB || s->op == GL_DOT3_RGBA_ARB) && (!dot3 || alpha));
+                s->scale = s->op == GL_DOT3_RGB_ARB || s->op == GL_DOT3_RGBA_ARB ? 1 : 1 << dice(3);
+                if (k == used - 1 && n % 8 >= 6 && !alpha)      /* the alpha of the one before */
+                    s->op = GL_REPLACE, s->scale = 1;
+                for (int i = 0; i < 3; i++) {
+                    static const GLenum from[] = { GL_TEXTURE, GL_CONSTANT_EXT, GL_PRIMARY_COLOR_EXT, GL_PREVIOUS_EXT };
+                    int w = dice(crossbar ? 4 + units : 4);
+                    const double *c;
+                    if (k == used - 1 && n % 8 >= 6 && !alpha && !i)
+                        w = 3;
+                    if (w >= 4 && w - 4 >= used)                /* a unit that is off has no colour */
+                        w = 0;
+                    s->source[i] = w < 4 ? from[w] : GL_TEXTURE0_ARB + (GLenum)(w - 4);
+                    c = w == 0 ? texel[k] : w == 1 ? constant[k] : w == 2 ? vertex : w == 3 ? out : texel[w - 4];
+                    s->operand[i] = alpha ? GL_SRC_ALPHA + (GLenum)dice(2) : GL_SRC_COLOR + (GLenum)dice(4);
+                    if (k == used - 1 && n % 8 >= 6 && !alpha && !i)
+                        s->operand[i] = GL_SRC_ALPHA;
+                    for (int m = 0; m < 3; m++) {
+                        double v = alpha || s->operand[i] >= GL_SRC_ALPHA ? c[3] : c[m];
+                        a[m][i] = s->operand[i] == GL_ONE_MINUS_SRC_COLOR || s->operand[i] == GL_ONE_MINUS_SRC_ALPHA ? 1 - v : v;
+                    }
+                    glTexEnvi(GL_TEXTURE_ENV, (alpha ? GL_SOURCE0_ALPHA_EXT : GL_SOURCE0_RGB_EXT) + (GLenum)i, (GLint)s->source[i]);
+                    glTexEnvi(GL_TEXTURE_ENV, (alpha ? GL_OPERAND0_ALPHA_EXT : GL_OPERAND0_RGB_EXT) + (GLenum)i, (GLint)s->operand[i]);
+                }
+                glTexEnvi(GL_TEXTURE_ENV, alpha ? GL_COMBINE_ALPHA_EXT : GL_COMBINE_RGB_EXT, (GLint)s->op);
+                glTexEnvi(GL_TEXTURE_ENV, alpha ? GL_ALPHA_SCALE : GL_RGB_SCALE_EXT, s->scale);
+                if (s->op == GL_DOT3_RGB_ARB || s->op == GL_DOT3_RGBA_ARB) {
+                    double d = 0;
+                    for (int m = 0; m < 3; m++)
+                        d += 4 * (a[m][0] - 0.5) * (a[m][1] - 0.5);
+                    r[0] = r[1] = r[2] = clamp01(d);
+                }
+                else if (alpha)
+                    r[3] = combined(s->op, a[0], s->scale);
+                else
+                    for (int m = 0; m < 3; m++)
+                        r[m] = combined(s->op, a[m], s->scale);
+            }
+            if (how[k][0].op == GL_DOT3_RGBA_ARB)
+                r[3] = r[0];
+            CopyMemory(out, r, sizeof out);
+            if (at < 120)
+                at += wsprintfA(what + at, "%s*%d %s*%d, ", op_name(how[k][0].op), how[k][0].scale, op_name(how[k][1].op), how[k][1].scale);
+        }
+        wsprintfA(what + at, "picture %d", n);
+        glRecti(x, y, x + 8, y + 8);
+        see(x + 4, y + 4, (int)(out[0] * 255 + 0.5), (int)(out[1] * 255 + 0.5), (int)(out[2] * 255 + 0.5), what);
+    }
+    ERR(0);
+    for (int k = units; k-- > 0;) {
+        ActiveTexture(GL_TEXTURE0_ARB + (GLenum)k);
+        glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_COMBINE_EXT);
+        glTexEnvi(GL_TEXTURE_ENV, GL_RGB_SCALE_EXT, 3);
+        is((int)glGetError(), GL_INVALID_VALUE, "a scale of 3");
+        glDisable(GL_TEXTURE_2D);
+        glDeleteTextures(1, &t[k]);
+    }
+}
+
+/* red grows with s and green with t */
+static GLuint ramp(void)
+{
+    static BYTE p[128 * 128 * 3];
+    GLuint n;
+    for (int y = 0; y < 128; y++)
+        for (int x = 0; x < 128; x++)
+            p[(y * 128 + x) * 3] = (BYTE)(2 * x + 1), p[(y * 128 + x) * 3 + 1] = (BYTE)(2 * y + 1), p[(y * 128 + x) * 3 + 2] = 0;
+    glGenTextures(1, &n);
+    glBindTexture(GL_TEXTURE_2D, n);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB8, 128, 128, 0, GL_RGB, GL_UNSIGNED_BYTE, p);
+    return n;
+}
+/* a q of its own for each texture */
+static void s_q(void)
+{
+    PFNGLMULTITEXCOORD4FARBPROC MultiTexCoord4f = (PFNGLMULTITEXCOORD4FARBPROC)wglGetProcAddress("glMultiTexCoord4fARB");
+    static const float q[2][4] = { { 1, 4, 4, 1 }, { 3, 1, 1, 3 } };    /* at the left and right */
+    static const float xy[4][2] = { { 0, 0 }, { 128, 0 }, { 128, 128 }, { 0, 128 } };
+    GLint units = 0;
+    GLuint t[2];
+    if (!MultiTexCoord4f || !ActiveTexture)
+        return;
+    glGetIntegerv(GL_MAX_TEXTURE_UNITS_ARB, &units);
+    t[0] = ramp();
+    t[1] = ramp();
+    for (int only_one = 0; only_one < 3; only_one++) {
+        for (int k = 0; k < 2; k++) {
+            ActiveTexture(GL_TEXTURE0_ARB + (GLenum)k);
+            glBindTexture(GL_TEXTURE_2D, t[k]);
+            if (only_one == 2 || only_one == k) glEnable(GL_TEXTURE_2D); else glDisable(GL_TEXTURE_2D);
+            glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, only_one == 2 && k ? GL_ADD : GL_REPLACE);
+        }
+        glClear(GL_COLOR_BUFFER_BIT);
+        glBegin(GL_QUADS);
+        for (int i = 0; i < 4; i++) {
+            for (int k = 0; k < 2; k++)
+                MultiTexCoord4f(GL_TEXTURE0_ARB + (GLenum)k, xy[i][0] / 256 * q[k][i], 0.25f * q[k][i], 0, q[k][i]);
+            glVertex2f(xy[i][0], xy[i][1]);
+        }
+        glEnd();
+        for (int x = 16; x < 128; x += 32) {
+            /* s*q and q are linear over the screen, s is their quotient */
+            double r = 0, g = 0, f = (x + 0.5) / 128;
+            for (int k = 0; k < 2; k++)
+                if (only_one == 2 || only_one == k) {
+                    double d = q[k][0] + (q[k][1] - q[k][0]) * f;
+                    r += f * q[k][1] * 0.5 / d * 255;
+                    g += 64;
+                }
+            see(x, 64, (int)r, (int)g, 0, only_one == 2 ? "two textures, each with its q" : only_one ? "the second texture's q" : "the first texture's q");
+        }
+    }
+    for (int k = 2; k-- > 0;) {
+        ActiveTexture(GL_TEXTURE0_ARB + (GLenum)k);
+        glDisable(GL_TEXTURE_2D);
+    }
+    glDeleteTextures(2, t);
+    ERR(0);
+}
+static void s_reflect(void)
+{
+    GLuint n;
+    static const float eye[3] = { 2, 1, -4 };
+    if (!has("GL_NV_texgen_reflection"))
+        return;
+    n = ramp();
+    glEnable(GL_TEXTURE_2D);
+    glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE);
+    glEnable(GL_TEXTURE_GEN_S);
+    glEnable(GL_TEXTURE_GEN_T);
+    glMatrixMode(GL_PROJECTION);
+    glLoadIdentity();
+    glFrustum(-1, 1, -1, 1, 1, 100);
+    glMatrixMode(GL_MODELVIEW);
+    for (int k = 0; k < 2; k++) {
+        glTexGeni(GL_S, GL_TEXTURE_GEN_MODE, k ? GL_NORMAL_MAP_ARB : GL_REFLECTION_MAP_ARB);
+        glTexGeni(GL_T, GL_TEXTURE_GEN_MODE, k ? GL_NORMAL_MAP_ARB : GL_REFLECTION_MAP_ARB);
+        glClear(GL_COLOR_BUFFER_BIT);
+        if (k) glNormal3f(0.6f, 0.48f, 0.64f); else glNormal3f(0, 0, 1);
+        glBegin(GL_QUADS);
+        glVertex3f(eye[0] - 0.1f, eye[1] - 0.1f, eye[2]); glVertex3f(eye[0] + 0.1f, eye[1] - 0.1f, eye[2]);
+        glVertex3f(eye[0] + 0.1f, eye[1] + 0.1f, eye[2]); glVertex3f(eye[0] - 0.1f, eye[1] + 0.1f, eye[2]);
+        glEnd();
+        if (k) see(192, 160, 153, 122, 0, "GL_NORMAL_MAP"); else see(192, 160, 111, 56, 0, "GL_REFLECTION_MAP");        /* 2, 1 and 4 / sqrt(21) */
+    }
+    glDisable(GL_TEXTURE_GEN_S);
+    glDisable(GL_TEXTURE_GEN_T);
+    glMatrixMode(GL_PROJECTION);
+    glLoadIdentity();
+    glMatrixMode(GL_MODELVIEW);
+    glDeleteTextures(1, &n);
+    ERR(0);
+}
+static void s_cube(void)
+{
+    static const BYTE colour[6][3] = { { 255, 0, 0 }, { 0, 255, 0 }, { 0, 0, 255 }, { 255, 255, 0 }, { 0, 255, 255 }, { 255, 0, 255 } };
+    static BYTE p[16 * 16 * 3];
+    GLuint n;
+    if (!has("GL_ARB_texture_cube_map")) {
+        say("no cube maps here: not tested");
+        return;
+    }
+    glGenTextures(1, &n);
+    glBindTexture(GL_TEXTURE_CUBE_MAP_ARB, n);
+    glTexParameteri(GL_TEXTURE_CUBE_MAP_ARB, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_CUBE_MAP_ARB, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE);
+    /* the corner where s and t of the face are below 1/2 is white */
+    for (int f = 0; f < 6; f++) {
+        for (int i = 0; i < 256; i++)
+            for (int c = 0; c < 3; c++)
+                p[i * 3 + c] = i % 16 < 8 && i / 16 < 8 ? 255 : colour[f][c];
+        glTexImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X_ARB + (GLenum)f, 0, GL_RGB8, 16, 16, 0, GL_RGB, GL_UNSIGNED_BYTE, p);
+    }
+    ERR(0);
+    glEnable(GL_TEXTURE_2D);
+    glEnable(GL_TEXTURE_CUBE_MAP_ARB);          /* it goes before the 2D texture */
+    for (int f = 0; f < 6; f++) {
+        /* the specification's table: the main axis, and those of s and t with their signs */
+        static const signed char main_[6][3] = { { 1, 0, 0 }, { -1, 0, 0 }, { 0, 1, 0 }, { 0, -1, 0 }, { 0, 0, 1 }, { 0, 0, -1 } };
+        static const signed char s[6][3] = { { 0, 0, -1 }, { 0, 0, 1 }, { 1, 0, 0 }, { 1, 0, 0 }, { 1, 0, 0 }, { -1, 0, 0 } };
+        static const signed char t[6][3] = { { 0, -1, 0 }, { 0, -1, 0 }, { 0, 0, 1 }, { 0, 0, -1 }, { 0, -1, 0 }, { 0, -1, 0 } };
+        static const float corner[4][2] = { { -0.9f, -0.9f }, { 0.9f, -0.9f }, { 0.9f, 0.9f }, { -0.9f, 0.9f } };
+        const int x = f % 3 * 64, y = f / 3 * 64;
+        glBegin(GL_QUADS);
+        for (int i = 0; i < 4; i++) {
+            float d[3];
+            for (int c = 0; c < 3; c++)
+                d[c] = 3 * (main_[f][c] + s[f][c] * corner[i][0] + t[f][c] * corner[i][1]);
+            glTexCoord3fv(d);
+            glVertex2i(x + (i == 1 || i == 2 ? 64 : 0), y + (i >= 2 ? 64 : 0));
+        }
+        glEnd();
+        see(x + 10, y + 10, 255, 255, 255, "a face's first corner");
+        see(x + 50, y + 10, colour[f][0], colour[f][1], colour[f][2], "a face, s");
+        see(x + 10, y + 50, colour[f][0], colour[f][1], colour[f][2], "a face, t");
+    }
+    /* the reflection of a mirror towards the eye shows what is behind the eye */
+    glEnable(GL_TEXTURE_GEN_S);
+    glEnable(GL_TEXTURE_GEN_T);
+    glEnable(GL_TEXTURE_GEN_R);
+    for (GLenum c = GL_S; c <= GL_R; c++)
+        glTexGeni(c, GL_TEXTURE_GEN_MODE, GL_REFLECTION_MAP_ARB);
+    glMatrixMode(GL_PROJECTION);
+    glLoadIdentity();
+    glFrustum(-1, 1, -1, 1, 1, 100);
+    glMatrixMode(GL_MODELVIEW);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glNormal3f(0, 0, 1);
+    glRectf(0, 0, 0, 0);
+    glBegin(GL_QUADS);
+    glVertex3f(-1, -1, -4); glVertex3f(1, -1, -4); glVertex3f(1, 1, -4); glVertex3f(-1, 1, -4);
+    glEnd();
+    see(140, 116, 0, 255, 255, "a reflection");
+    glDisable(GL_TEXTURE_GEN_S);
+    glDisable(GL_TEXTURE_GEN_T);
+    glDisable(GL_TEXTURE_GEN_R);
+    glDisable(GL_TEXTURE_CUBE_MAP_ARB);
+    glDisable(GL_TEXTURE_2D);
+    glMatrixMode(GL_PROJECTION);
+    glLoadIdentity();
+    glMatrixMode(GL_MODELVIEW);
+    glDeleteTextures(1, &n);
+    ERR(0);
+}
+static void s_dxt(void)
+{
+    PFNGLCOMPRESSEDTEXIMAGE2DARBPROC image = (PFNGLCOMPRESSEDTEXIMAGE2DARBPROC)wglGetProcAddress("glCompressedTexImage2DARB");
+    PFNGLCOMPRESSEDTEXSUBIMAGE2DARBPROC sub = (PFNGLCOMPRESSEDTEXSUBIMAGE2DARBPROC)wglGetProcAddress("glCompressedTexSubImage2DARB");
+    PFNGLGETCOMPRESSEDTEXIMAGEARBPROC get = (PFNGLGETCOMPRESSEDTEXIMAGEARBPROC)wglGetProcAddress("glGetCompressedTexImageARB");
+    static const GLenum formats[4] = { GL_COMPRESSED_RGB_S3TC_DXT1_EXT, GL_COMPRESSED_RGBA_S3TC_DXT1_EXT, GL_COMPRESSED_RGBA_S3TC_DXT3_EXT, GL_COMPRESSED_RGBA_S3TC_DXT5_EXT };
+    static const char *names[4] = { "DXT1", "DXT1 with alpha", "DXT3", "DXT5" };
+    /* red and blue; the columns of a block are red, blue and the two between */
+    static const BYTE rgb[8] = { 0x00, 0xF8, 0x1F, 0x00, 0xE4, 0xE4, 0xE4, 0xE4 };
+    static const BYTE a3[8] = { 0x40, 0xC8, 0x40, 0xC8, 0x40, 0xC8, 0x40, 0xC8 };     /* 0, 4, 8 and 12 of 15 */
+    static const BYTE a5[8] = { 255, 0, 0x88, 0x86, 0x68, 0x88, 0x86, 0x68 };         /* 0: 255, 1: 0, 2: 6/7 and 3: 5/7 */
+    static BYTE b[4 * 16], q[4 * 16];
+    GLint v;
+    GLuint n;
+    if (!has("GL_EXT_texture_compression_s3tc") || !image || !sub || !get) {
+        say("no DXT textures here: not tested");
+        return;
+    }
+    glEnable(GL_TEXTURE_2D);
+    glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE);
+    for (int f = 0; f < 4; f++) {
+        const int block = f < 2 ? 8 : 16, y = f * 40;
+        for (int i = 0; i < 4; i++) {
+            BYTE *d = b + i * block;
+            if (f >= 2)
+                CopyMemory(d, f == 2 ? a3 : a5, 8), d += 8;
+            CopyMemory(d, rgb, 8);
+        }
+        glGenTextures(1, &n);
+        glBindTexture(GL_TEXTURE_2D, n);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        image(GL_TEXTURE_2D, 0, formats[f], 8, 8, 0, 4 * block, b);
+        ERR(0);
+        image(GL_TEXTURE_2D, 0, formats[f], 8, 8, 0, 4 * block - 1, b);
+        ERR(GL_INVALID_VALUE);
+        quad(0, (float)y, 32, (float)y + 32, 0);
+        see(2, y + 2, 255, 0, 0, names[f]); see(6, y + 2, 0, 0, 255, names[f]); see(10, y + 2, 170, 0, 85, names[f]); see(14, y + 30, 85, 0, 170, names[f]);
+        see(18, y + 18, 255, 0, 0, names[f]);
+        glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_COMPRESSED_ARB, &v);
+        is(v, 1, "GL_TEXTURE_COMPRESSED");
+        glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_COMPRESSED_IMAGE_SIZE_ARB, &v);
+        is(v, 4 * block, "the size of a compressed picture");
+        ZeroMemory(q, sizeof q);
+        get(GL_TEXTURE_2D, 0, q);
+        is(memcmp(b, q, (size_t)(4 * block)), 0, "glGetCompressedTexImage");
+        if (f >= 2) {
+            glEnable(GL_BLEND);
+            glBlendFunc(GL_SRC_ALPHA, GL_ZERO);
+            quad(40, (float)y, 72, (float)y + 32, 0);
+            glDisable(GL_BLEND);
+            if (f == 2) { see(42, y + 2, 0, 0, 0, "DXT3's alpha"); see(46, y + 2, 0, 0, 68, "DXT3's alpha"); see(50, y + 2, 91, 0, 45, "DXT3's alpha"); }
+            else { see(42, y + 2, 255, 0, 0, "DXT5's alpha"); see(46, y + 2, 0, 0, 0, "DXT5's alpha"); see(50, y + 2, 146, 0, 73, "DXT5's alpha"); }
+        }
+        /* the upper right block in blue alone */
+        b[block - 4] = b[block - 3] = b[block - 2] = b[block - 1] = 0x55;
+        sub(GL_TEXTURE_2D, 0, 4, 4, 4, 4, formats[f], block, b);
+        ERR(0);
+        quad(80, (float)y, 112, (float)y + 32, 0);
+        see(98, y + 18, 0, 0, 255, "glCompressedTexSubImage2D"); see(82, y + 18, 255, 0, 0, "glCompressedTexSubImage2D");
+        glDeleteTextures(1, &n);
+    }
+    /* the driver may compress or not, but it draws the picture */
+    n = one_colour((GLint)formats[3], 200, 100, 50, 255);
+    ERR(0);
+    quad(0, 200, 20, 220, 0);
+    see(10, 210, 200, 100, 50, "a picture to be compressed");
+    glDeleteTextures(1, &n);
+}
+static void s_wrap(void)
+{
+    static const BYTE row[] = { 255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255 };       /* red, green, blue, white */
+    static const float border[4] = { 1, 1, 0, 1 };
+    static BYTE p[4 * 4 * 3];
+    GLuint n;
+    for (int i = 0; i < 4; i++)
+        CopyMemory(p + i * 12, row, 12);
+    glGenTextures(1, &n);
+    glBindTexture(GL_TEXTURE_2D, n);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB8, 4, 4, 0, GL_RGB, GL_UNSIGNED_BYTE, p);
+    glEnable(GL_TEXTURE_2D);
+    glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE);
+    for (int k = 0; k < 4; k++) {
+        static const GLenum how[4] = { GL_REPEAT, GL_CLAMP_TO_EDGE, GL_MIRRORED_REPEAT_ARB, GL_CLAMP_TO_BORDER_ARB };
+        static const char *names[4] = { "GL_REPEAT", "GL_CLAMP_TO_EDGE", "GL_MIRRORED_REPEAT", "GL_CLAMP_TO_BORDER" };
+        static const char *exts[4] = { "GL_", "GL_EXT_texture_edge_clamp", "GL_ARB_texture_mirrored_repeat", "GL_ARB_texture_border_clamp" };
+        static const BYTE right[4][3] = { { 255, 0, 0 }, { 255, 255, 255 }, { 255, 255, 255 }, { 255, 255, 0 } };
+        static const BYTE left[4][3] = { { 255, 255, 255 }, { 255, 0, 0 }, { 255, 0, 0 }, { 255, 255, 0 } };
+        const float y = (float)(k * 20);
+        if (k && !has(exts[k]))
+            continue;
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, (GLint)how[k]);
+        glTexParameterfv(GL_TEXTURE_2D, GL_TEXTURE_BORDER_COLOR, border);
+        glBegin(GL_QUADS);
+        glTexCoord2f(-1, 0); glVertex2f(0, y); glTexCoord2f(2, 0); glVertex2f(96, y);
+        glTexCoord2f(2, 1); glVertex2f(96, y + 16); glTexCoord2f(-1, 1); glVertex2f(0, y + 16);
+        glEnd();
+        see(36, k * 20 + 8, 255, 0, 0, names[k]); see(60, k * 20 + 8, 255, 255, 255, names[k]);
+        see(68, k * 20 + 8, right[k][0], right[k][1], right[k][2], names[k]);
+        see(28, k * 20 + 8, left[k][0], left[k][1], left[k][2], names[k]);
+    }
+    glDeleteTextures(1, &n);
+    ERR(0);
+}
+static void s_stencil(void)
+{
+    static BYTE q[16];
+    GLint bits;
+    glGetIntegerv(GL_STENCIL_BITS, &bits);
+    if (!bits) {
+        say("no stencil buffer here: not tested");
+        return;
+    }
+    glClearStencil(5);
+    glClear(GL_STENCIL_BUFFER_BIT);
+    glReadPixels(100, 100, 4, 4, GL_STENCIL_INDEX, GL_UNSIGNED_BYTE, q);
+    is(q[0], 5, "a cleared stencil"); is(q[15], 5, "a cleared stencil");
+    /* a hole */
+    glEnable(GL_STENCIL_TEST);
+    glStencilFunc(GL_ALWAYS, 1, 255);
+    glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
+    glColorMask(0, 0, 0, 0);
+    glRecti(20, 20, 60, 60);
+    glColorMask(1, 1, 1, 1);
+    glStencilFunc(GL_EQUAL, 1, 255);
+    glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
+    glRecti(0, 0, 80, 80);
+    see(20, 20, 255, 255, 255, "in the hole"); see(59, 59, 255, 255, 255, "in the hole"); see(19, 20, 0, 0, 0, "beside the hole"); see(60, 59, 0, 0, 0, "beside the hole");
+    /* each function: 5 is there, the reference comes first */
+    for (int k = 0; k < 8; k++) {
+        const GLenum f = GL_NEVER + (GLenum)k;
+        for (int r = 4; r <= 6; r++) {
+            const int x = 100 + k * 10, y = (r - 4) * 10;
+            const BOOL pass = (r < 5 && k & 1) || (r == 5 && k & 2) || (r > 5 && k & 4);
+            glStencilFunc(f, r, 255);
+            glRecti(x, y, x + 10, y + 10);
+            see(x + 5, y + 5, pass ? 255 : 0, pass ? 255 : 0, pass ? 255 : 0, "a function of the stencil test");
+        }
+    }
+    /* each operation on 5, and at the ends */
+    { static const GLenum ops[] = { GL_KEEP, GL_ZERO, GL_REPLACE, GL_INCR, GL_DECR, GL_INVERT, GL_INCR_WRAP_EXT, GL_DECR_WRAP_EXT };
+    static const BYTE want[3][8] = { { 5, 0, 9, 6, 4, 250, 6, 4 }, { 255, 0, 9, 255, 254, 0, 0, 254 }, { 0, 0, 9, 1, 0, 255, 1, 255 } };
+    static const BYTE from[3] = { 5, 255, 0 };
+    for (int v = 0; v < 3; v++)
+        for (int k = 0; k < (has("GL_EXT_stencil_wrap") ? 8 : 6); k++)
+            for (int when = 0; when < 3; when++) {
+                const int x = 100 + k * 10, y = 100 + v * 30 + when * 10;
+                glEnable(GL_SCISSOR_TEST);
+                glScissor(x, y, 10, 10);
+                glClearStencil(from[v]);
+                glClear(GL_STENCIL_BUFFER_BIT);
+                glDisable(GL_SCISSOR_TEST);
+                glStencilFunc(when ? GL_ALWAYS : GL_NEVER, 9, 255);
+                if (when) glEnable(GL_DEPTH_TEST);
+                glDepthFunc(when == 1 ? GL_NEVER : GL_ALWAYS);
+                glStencilOp(when == 0 ? ops[k] : GL_ZERO, when == 1 ? ops[k] : GL_ZERO, when == 2 ? ops[k] : GL_ZERO);
+                glRecti(x, y, x + 10, y + 10);
+                glDisable(GL_DEPTH_TEST);
+                glReadPixels(x + 5, y + 5, 1, 1, GL_STENCIL_INDEX, GL_UNSIGNED_BYTE, q);
+                is(q[0], want[v][k], when == 0 ? "an operation where the stencil test fails" : when == 1 ? "an operation where the depth test fails" : "an operation where both pass");
+            } }
+    /* masks */
+    glDepthFunc(GL_LESS);
+    glClearStencil(0xA5);
+    glClear(GL_STENCIL_BUFFER_BIT);
+    glStencilMask(0x0F);
+    glStencilFunc(GL_ALWAYS, 0x3C, 255);
+    glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
+    glRecti(0, 200, 10, 210);
+    glReadPixels(5, 205, 1, 1, GL_STENCIL_INDEX, GL_UNSIGNED_BYTE, q);
+    is(q[0], 0xAC, "glStencilMask");
+    glClearStencil(0);
+    glClear(GL_STENCIL_BUFFER_BIT);
+    glReadPixels(5, 205, 1, 1, GL_STENCIL_INDEX, GL_UNSIGNED_BYTE, q);
+    is(q[0], 0xA0, "glClear with glStencilMask");
+    glStencilMask(~0u);
+    glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
+    glStencilFunc(GL_EQUAL, 0x2F, 0x60);
+    glRecti(20, 200, 30, 210);
+    see(25, 205, 255, 255, 255, "the mask of the function");
+    /* the depth stays when the stencil alone is cleared, and the other way */
+    glDisable(GL_STENCIL_TEST);
+    glEnable(GL_DEPTH_TEST);
+    glColor3f(1, 0, 0);
+    glBegin(GL_QUADS); glVertex3f(0, 220, 0); glVertex3f(20, 220, 0); glVertex3f(20, 240, 0); glVertex3f(0, 240, 0); glEnd();
+    glClearStencil(3);
+    glClear(GL_STENCIL_BUFFER_BIT);
+    glColor3f(0, 1, 0);
+    glBegin(GL_QUADS); glVertex3f(0, 220, -0.5f); glVertex3f(20, 220, -0.5f); glVertex3f(20, 240, -0.5f); glVertex3f(0, 240, -0.5f); glEnd();
+    see(10, 230, 255, 0, 0, "the depth after a clear of the stencil");
+    glClear(GL_DEPTH_BUFFER_BIT);
+    glReadPixels(10, 230, 1, 1, GL_STENCIL_INDEX, GL_UNSIGNED_BYTE, q);
+    is(q[0], 3, "the stencil after a clear of the depth");
+    glDisable(GL_DEPTH_TEST);
+    glClearStencil(0);
+    ERR(0);
+}
+static void s_offset(void)
+{
+    glEnable(GL_DEPTH_TEST);
+    for (int k = 0; k < 4; k++) {
+        const float x = (float)(k * 60), far_ = k & 1 ? 60 : 0;         /* flat, and steep */
+        int holes = 0;
+        static BYTE p[40 * 40 * 3];
+        glDisable(GL_POLYGON_OFFSET_FILL);
+        glColor3f(1, 0, 0);
+        glBegin(GL_QUADS);
+        glVertex3f(x, 0, 0); glVertex3f(x + 40, 0, 0); glVertex3f(x + 40, 40, -far_); glVertex3f(x, 40, -far_);
+        glEnd();
+        /* the same plane in other triangles, nearer or farther */
+        glEnable(GL_POLYGON_OFFSET_FILL);
+        glPolygonOffset(k < 2 ? -1.0f : 1.0f, k < 2 ? -2.0f : 2.0f);
+        glDepthFunc(k < 2 ? GL_LESS : GL_LEQUAL);
+        glColor3f(0, 1, 0);
+        glBegin(GL_TRIANGLE_FAN);
+        glVertex3f(x + 13, 17, -far_ * 17 / 40); glVertex3f(x, 0, 0); glVertex3f(x + 40, 0, 0); glVertex3f(x + 40, 40, -far_); glVertex3f(x, 40, -far_); glVertex3f(x, 0, 0);
+        glEnd();
+        glReadPixels((int)x, 0, 40, 40, GL_RGB, GL_UNSIGNED_BYTE, p);
+        for (int i = 0; i < 40 * 40; i++)
+            holes += p[i * 3 + 1] < 200;
+        is(holes, k < 2 ? 0 : 1600, k < 2 ? "pixels that glPolygonOffset did not bring nearer" : "pixels that it moved away");
+    }
+    glDisable(GL_POLYGON_OFFSET_FILL);
+    glPolygonOffset(0, 0);
+    glDepthFunc(GL_LESS);
+    glDisable(GL_DEPTH_TEST);
+    ERR(0);
+}
+static void s_colour_masks(void)
+{
+    for (int m = 0; m < 8; m++) {
+        const int x = m * 20;
+        glColorMask(1, 1, 1, 1);
+        glColor3ub(40, 80, 120);
+        glRecti(x, 0, x + 20, 40);
+        glColorMask((GLboolean)(m & 1), (GLboolean)(m >> 1 & 1), (GLboolean)(m >> 2), 1);
+        glColor3ub(200, 160, 240);
+        glRecti(x, 0, x + 20, 20);
+        glEnable(GL_SCISSOR_TEST);
+        glScissor(x, 20, 20, 20);
+        glClearColor(1, 1, 1, 1);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glDisable(GL_SCISSOR_TEST);
+        see(x + 10, 10, m & 1 ? 200 : 40, m & 2 ? 160 : 80, m & 4 ? 240 : 120, "a rectangle with glColorMask");
+        see(x + 10, 30, m & 1 ? 255 : 40, m & 2 ? 255 : 80, m & 4 ? 255 : 120, "glClear with glColorMask");
+    }
+    glColorMask(1, 1, 1, 1);
+    ERR(0);
+}
+static void s_sizes(void)
+{
+    static const struct { GLenum internal; const char *name; BYTE replaced[4]; } t[] = {
+        { GL_LUMINANCE8, "GL_LUMINANCE8", { 200, 200, 200, 255 } }, { GL_ALPHA8, "GL_ALPHA8", { 255, 255, 255, 120 } },
+        { GL_INTENSITY8, "GL_INTENSITY8", { 200, 200, 200, 200 } }, { GL_LUMINANCE8_ALPHA8, "GL_LUMINANCE8_ALPHA8", { 200, 200, 200, 120 } },
+        { GL_LUMINANCE4_ALPHA4, "GL_LUMINANCE4_ALPHA4", { 204, 204, 204, 119 } }, { GL_RGBA8, "GL_RGBA8", { 200, 100, 50, 120 } },
+        { GL_RGBA4, "GL_RGBA4", { 204, 102, 51, 119 } }, { GL_RGB5_A1, "GL_RGB5_A1", { 197, 99, 49, 0 } }, { GL_RGB5, "GL_RGB5", { 197, 99, 49, 255 } },
+        { GL_RGB8, "GL_RGB8", { 200, 100, 50, 255 } } };
+    glEnable(GL_TEXTURE_2D);
+    glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE);
+    for (int i = 0; i < (int)(sizeof t / sizeof *t); i++) {
+        const BYTE *c = t[i].replaced;
+        GLuint n = one_colour((GLint)t[i].internal, 200, 100, 50, 120);
+        quad((float)(i * 20), 0, (float)(i * 20 + 16), 16, 0);
+        see(i * 20 + 8, 8, c[0], c[1], c[2], t[i].name);
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_SRC_ALPHA, GL_ZERO);
+        quad((float)(i * 20), 20, (float)(i * 20 + 16), 36, 0);
+        glDisable(GL_BLEND);
+        see(i * 20 + 8, 28, c[0] * c[3] / 255, c[1] * c[3] / 255, c[2] * c[3] / 255, t[i].name);
+        glDeleteTextures(1, &n);
+    }
+    ERR(0);
+}
+/* 8 texels to a pixel one way and one the other */
+static void s_aniso(void)
+{
+    static BYTE p[128 * 128 * 3];
+    float most = 0;
+    GLuint n;
+    if (!has("GL_EXT_texture_filter_anisotropic"))
+        return;
+    glGetFloatv(GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT, &most);
+    is(most >= 2, 1, "GL_MAX_TEXTURE_MAX_ANISOTROPY");
+    glGenTextures(1, &n);
+    glBindTexture(GL_TEXTURE_2D, n);
+    glEnable(GL_TEXTURE_2D);
+    glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_NEAREST);
+    for (int l = 0, w = 128; w; l++, w /= 2) {
+        for (int i = 0; i < w * w; i++)
+            p[i * 3] = (BYTE)(l * 50 < 255 ? l * 50 : 255), p[i * 3 + 1] = (BYTE)(l ? 0 : 255), p[i * 3 + 2] = 0;
+        glTexImage2D(GL_TEXTURE_2D, l, GL_RGB8, w, w, 0, GL_RGB, GL_UNSIGNED_BYTE, p);
+    }
+    quad(0, 0, 128, 16, 0);
+    see(64, 8, 150, 0, 0, "without anisotropic filtering: the fourth level");
+    glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY_EXT, most);
+    quad(0, 20, 128, 36, 0);
+    if (most >= 8)
+        see(64, 28, 0, 255, 0, "with it: the first level");
+    glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY_EXT, 0.5f);
+    ERR(GL_INVALID_VALUE);
+    glDeleteTextures(1, &n);
+}
+
 static const struct { const char *name; void (*f)(void); } scenes[] = {
     { "clear", s_clear }, { "edges", s_edges }, { "shade", s_shade }, { "depth", s_depth }, { "cull", s_cull }, { "blend", s_blend },
     { "alpha", s_alpha }, { "environments", s_env }, { "texture", s_texture }, { "formats", s_formats }, { "multitexture", s_multi },
     { "perspective", s_perspective }, { "near plane", s_near }, { "light", s_light }, { "fog", s_fog }, { "clip planes", s_clip }, { "lines", s_lines },
     { "arrays", s_arrays }, { "lists", s_lists }, { "pixels", s_pixels }, { "states", s_state }, { "evaluators", s_eval },
     { "selection", s_select }, { "texgen", s_texgen }, { "binding", s_binding }, { "palette", s_palette }, { "long primitives", s_long }, { "many textures", s_many },
-    { "masks", s_mask }, { "swap", s_swap }, { "floor", s_floor }, { "dark", s_dark }, { "passes", s_passes } };
+    { "masks", s_mask }, { "swap", s_swap }, { "floor", s_floor }, { "dark", s_dark }, { "passes", s_passes },
+    { "combine", s_combine }, { "q", s_q }, { "reflection", s_reflect }, { "cube maps", s_cube }, { "DXT", s_dxt }, { "wrapping", s_wrap },
+    { "stencil", s_stencil }, { "polygon offset", s_offset }, { "colour masks", s_colour_masks }, { "sizes", s_sizes }, { "anisotropy", s_aniso } };
 
 static void save(int n)
 {
@@ -1572,6 +2201,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show)
             switch (p[1] & ~32) {
             case 'B': bpp = atoi(p + 2); break;
             case 'W': only = atoi(p + 2); break;
+            case 'S': d.cStencilBits = 8; d.cDepthBits = 24; break;
             case 'P': bmp = 1; break;
             }
     f = fopen("C:\\GLTEST.LOG", "wb");

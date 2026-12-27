@@ -15,7 +15,7 @@ typedef struct {
 /* D3DTSS_COLOROP and D3DTSS_ALPHAOP of OpenGL, which has more than Direct3D's
  * operations: argument 1 is the whole of PP_TXCBLEND or PP_TXABLEND, and the
  * colour's argument 2 the constant colour, which each unit has its own of. */
-#define OP_REGISTER             0x100
+#define OP_REGISTER             0x4C474F        /* "OGL"; ATIM6DD has 0x100 for itself */
 /* Render states as DirectX 9 has them: a depth is moved by the first times
  * its slope, and by the second; floats. Triangles alone. */
 #define SLOPE_SCALE_BIAS        175

@@ -346,8 +346,12 @@ static int format_for(GLint internal, GLenum base, BOOL small)
         return F_1555;
     if (internal == GL_RGBA4 || internal == GL_RGBA2)
         return F_4444;
+    if (internal == GL_RGB5 || internal == GL_RGB4 || internal == GL_R3_G3_B2)
+        return F_565;
+    if (internal == GL_RGB8 || internal == GL_RGBA8)
+        return F_8888;                  /* a program that asks for the bits gets them */
     if (base == GL_RGB || base == GL_LUMINANCE)
-        return deep && internal != GL_RGB5 && internal != GL_RGB4 && internal != GL_R3_G3_B2 ? F_8888 : small && (internal == GL_RGB || internal == 3 || internal == GL_LUMINANCE || internal == 1) ? F_8888 : F_565;
+        return deep || (small && (internal == GL_RGB || internal == 3 || internal == GL_LUMINANCE || internal == 1)) ? F_8888 : F_565;
     return deep ? F_8888 : F_4444;
 }
 

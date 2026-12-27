@@ -697,7 +697,7 @@ static void combine(ATIVGAState *s, int n, double *cur, const double *diffuse,
         case 4:
             if (i == 0) {
                 for (k = 0; k < 3; k++) {
-                    dot += (a[0][k] - 127.5) * (a[1][k] - 127.5) / 127.5 * 2;
+                    dot += (a[0][k] - 127.5) * (a[1][k] - 127.5) / 255;
                 }
             }
             x = i < 3 ? dot : x * y / 255 + z;
@@ -707,6 +707,9 @@ static void combine(ATIVGAState *s, int n, double *cur, const double *diffuse,
         }
         x *= 1 << (ctl >> 21 & 3);
         r[i] = ctl & BIT(23) ? clampd(x, 0, 255) : x;
+    }
+    if ((cb >> 18 & 7) == 4 && !(ab & BIT(12))) {
+        r[3] = r[0];
     }
     memcpy(cur, r, sizeof(r));
 }

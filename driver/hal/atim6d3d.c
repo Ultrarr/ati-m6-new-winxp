@@ -13,6 +13,7 @@
 #include <initguid.h>
 #include "m6hal.h"
 #include <d3dhal.h>
+#include "m6glhal.h"
 
 /* missing in MinGW's headers */
 struct _DDHAL_CREATESURFACEEXDATA {
@@ -60,7 +61,6 @@ typedef struct { DWORD dwReserved, dwMagic, dwType, dwExpectedSize; } INFO2;
 #define POINT_LEAST             155
 #define POINT_SPRITES           156
 #define POINT_MOST              166
-#define COLOR_WRITES            168     /* D3DRS_COLORWRITEENABLE: red 1, green 2, blue 4, alpha 8 */
 typedef struct {
     DWORD DeviceType, AdapterOrdinal, Caps, Caps2, Caps3, PresentationIntervals, CursorCaps, DevCaps, PrimitiveMiscCaps,
           RasterCaps, ZCmpCaps, SrcBlendCaps, DestBlendCaps, AlphaCmpCaps, ShadeCaps, TextureCaps, TextureFilterCaps,
@@ -127,6 +127,7 @@ enum { FROM_ZERO = 0, FROM_CURRENT = 2, FROM_DIFFUSE = 4, FROM_SPECULAR = 6, FRO
 #define TB_SCALE(n)     ((DWORD)(n) << 21)  /* 1: twice, 2: four times */
 #define TB_CLAMP        (1u << 23)
 #define SE_ZBIAS        (7u << 16)      /* of points, lines and triangles */
+#define SE_ZBIAS_TRIANGLES (4u << 16)
 /* RB3D_CNTL */
 #define RB_BLEND        (1u << 0)
 #define RB_PLANE_MASK   (1u << 1)
@@ -154,6 +155,7 @@ enum { FROM_ZERO = 0, FROM_CURRENT = 2, FROM_DIFFUSE = 4, FROM_SPECULAR = 6, FRO
 #define SE_COLORS(m)    ((m) << 8 | (m) << 10 | (m) << 12)  /* 1 flat, 2 Gouraud: diffuse, alpha, specular */
 #define SE_FOG_GOURAUD  (2u << 14)
 #define SE_ROUND        (1u << 28 | 1u << 30)   /* to 1/8 of a pixel; the centres are Direct3D's */
+#define SE_CENTRES_GL   (1u << 27)      /* they are between the whole numbers */
 /* SE_VTX_FMT, in the order of the vertex: X Y Z W, colours, coordinates */
 #define VF_XYZW         0x80000001u
 #define VF_COLOR        0x00000008u
@@ -593,6 +595,7 @@ typedef struct context3d {
     DWORD tss[UNITS][STAGE_STATES];
     /* a program of DirectX 8: the vertices come from a buffer, not with the call */
     BOOL dx8;
+    BOOL opengl;                /* of ATIM6GL.DLL */
     DWORD fvf, stride, vertices, indices, wide;     /* the buffers' handles, and the bytes of an index */
     BOOL user;                  /* the vertices do come with the call */
     float w_near, w_far;        /* for a depth buffer that holds W */
@@ -973,7 +976,7 @@ static DWORD operation(DWORD op, DWORD arg0, DWORD arg1, DWORD arg2, int stage, 
     case D3DTOP_ADDSIGNED2X:  return unit(TB_ADDSIGNED | TB_SCALE(1), a, FROM_ONE, b, alpha);
     case D3DTOP_SUBTRACT:     return unit(TB_SUBTRACT, a, FROM_ONE, b, alpha);
     case D3DTOP_ADDSMOOTH:    return unit(TB_BLEND, b, FROM_ONE, a, alpha);
-    case D3DTOP_DOTPRODUCT3:  return unit(TB_DOT3, a, b, FROM_ZERO, alpha);
+    case D3DTOP_DOTPRODUCT3:  return unit(TB_DOT3 | TB_SCALE(2), a, b, FROM_ZERO, alpha);     /* Mesa: a quarter without */
     case D3DTOP_BLENDDIFFUSEALPHA:   by = FROM_DIFFUSE; break;
     case D3DTOP_BLENDFACTORALPHA:    by = FROM_FACTOR; break;
     case D3DTOP_BLENDCURRENTALPHA:   by = current; break;
@@ -1005,8 +1008,8 @@ static void place_operations(int n, const DWORD *s, const SURF *t)
         a[0] = s[D3DTSS_COLOROP], a[1] = s[D3DTSS_COLORARG1], a[2] = s[D3DTSS_COLORARG2];
         a[3] = s[D3DTSS_ALPHAOP], a[4] = s[D3DTSS_ALPHAARG1], a[5] = s[D3DTSS_ALPHAARG2];
         a[6] = s[COLORARG0], a[7] = s[ALPHAARG0];
-        last[n].color = operation(a[0], a[6], a[1], a[2], n, t, FALSE);
-        last[n].alpha = operation(a[3], a[7], a[4], a[5], n, t, TRUE);
+        last[n].color = a[0] == OP_REGISTER ? a[1] : operation(a[0], a[6], a[1], a[2], n, t, FALSE);
+        last[n].alpha = a[3] == OP_REGISTER ? a[4] : operation(a[3], a[7], a[4], a[5], n, t, TRUE);
     }
     set(UNIT + n * UNIT_REGS + TXCBLEND, last[n].color);
     set(UNIT + n * UNIT_REGS + TXABLEND, last[n].alpha);
@@ -1348,12 +1351,17 @@ static BOOL prepare(CONTEXT3D *c)
     vertices(c, tex);
     vs.flat = rs[D3DRENDERSTATE_SHADEMODE] == D3DSHADE_FLAT;
     vs.cull = rs[D3DRENDERSTATE_CULLMODE] == D3DCULL_CW ? 1 : rs[D3DRENDERSTATE_CULLMODE] == D3DCULL_CCW ? 2 : 0;
-    se = SE_ROUND | SE_FLAT_FIRST | SE_FOG_GOURAUD | SE_COLORS(vs.flat ? 1u : 2u);
+    se = SE_ROUND | (c->opengl ? SE_CENTRES_GL : 0) | SE_FLAT_FIRST | SE_FOG_GOURAUD | SE_COLORS(vs.flat ? 1u : 2u);
     if (rs[D3DRENDERSTATE_ZBIAS] && z) {
         const DWORD n = rs[D3DRENDERSTATE_ZBIAS] < 16 ? rs[D3DRENDERSTATE_ZBIAS] : 16;
         se |= SE_ZBIAS;                 /* nearer by n steps of the slope and of the buffer */
         set(SLOPE, bits(-(float)n));
         set(OFFSET, bits(-(float)n / (bytes_of(c->zb) == 4 ? 16777215.0f : 65535.0f)));
+    }
+    else if (z && (rs[SLOPE_SCALE_BIAS] | rs[DEPTH_BIAS]) << 1) {        /* neither is 0 or -0 */
+        se |= SE_ZBIAS_TRIANGLES;
+        set(SLOPE, rs[SLOPE_SCALE_BIAS]);
+        set(OFFSET, rs[DEPTH_BIAS]);
     }
     set(SETUP, se | (vs.cull == 1 ? 0 : SE_CW_SOLID) | (vs.cull == 2 ? 0 : SE_CCW_SOLID));
 
@@ -1380,7 +1388,7 @@ static BOOL prepare(CONTEXT3D *c)
             set(r + TXABLEND, unit(TB_ADD, FROM_ZERO, FROM_ZERO, FROM_DIFFUSE, TRUE));
         } else {
             place_operations(n, s, t);
-            set(r + TXFACTOR, rs[D3DRENDERSTATE_TEXTUREFACTOR]);
+            set(r + TXFACTOR, s[D3DTSS_COLOROP] == OP_REGISTER ? s[D3DTSS_COLORARG2] : rs[D3DRENDERSTATE_TEXTUREFACTOR]);
         }
         pp |= PP_BLEND(n);
         if (t) {
@@ -2602,4 +2610,22 @@ void d3d_init(M6CB32 *cb)
     cb->GetDriverInfo = (DWORD)GetDriverInfo;
     cb->d3d_global = (DWORD)&global;
     cb->d3d_callbacks = (DWORD)&callbacks;
+}
+
+/* ------------------------------------------------------------- OpenGL */
+
+static void WINAPI wait_for_chip(void) { engine_wait(); }
+
+static DWORD WINAPI create_for_opengl(LPD3DHAL_CONTEXTCREATEDATA d)
+{
+    DWORD r = ContextCreate(d);
+    if (d->ddrval == DD_OK)
+        find_context(d->dwhContext)->opengl = TRUE;
+    return r;
+}
+
+const M6GLHAL *WINAPI OpenGLCalls(DWORD version)
+{
+    static const M6GLHAL calls = { create_for_opengl, ContextDestroy, DrawPrimitives2, CreateSurfaceEx, wait_for_chip };
+    return version == M6GLHAL_VERSION && m6 ? &calls : NULL;
 }

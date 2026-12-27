@@ -11,6 +11,7 @@
  *   /M     compare a bitmap of the display (CreateCompatibleBitmap) instead,
  *          each time shown on the screen
  *   /D     DirectDraw fills a surface of its own between the operations
+ *   /L     only compare long lines through a small clip
  *   /T n   ms for each timed scene (400; 0: none)
  *     /O n   the first scene (0)
  * Exit code: the number of failures.
@@ -236,6 +237,42 @@ static BOOL half_way(int dx, int dy)
         b = t;
     }
     return a && !(major / a % 2);
+}
+
+/* Odd major lengths avoid half-pixel ties on ReactOS. The lines cross
+ * the clip in both directions and have both endpoints outside it. */
+static void clipped_lines(void)
+{
+    HDC dcs[2] = { work, mdc };
+    const int cx = W / 2, cy = H / 2;
+    for (int i = 0; i < 2; i++) {
+        HDC dc = dcs[i];
+        HGDIOBJ old = SelectObject(dc, GetStockObject(BLACK_BRUSH));
+        PatBlt(dc, 0, 0, W, H, PATCOPY);
+        SelectObject(dc, old);
+        old = SelectObject(dc, GetStockObject(WHITE_PEN));
+        IntersectClipRect(dc, cx - 43, cy - 31, cx + 44, cy + 32);
+        for (int j = 0; j < 8; j++) {
+            int u = j & 1 ? 307 : 2651, v = j & 1 ? 2651 : 917;
+            int sx = j & 2 ? -1 : 1, sy = j & 4 ? -1 : 1;
+            MoveToEx(dc, cx - sx * u, cy - sy * v + j - 4, NULL);
+            LineTo(dc, cx + sx * (u + 1), cy + sy * (v + 1) + j - 4);
+        }
+        SelectClipRgn(dc, NULL);
+        SelectObject(dc, old);
+    }
+    if (same(8, "clipped lines")) {
+        int n = 0;
+        for (int y = 0; y < H; y++)
+            for (int x = 0; x < W; x++)
+                n += model[y * row + x * (bpp / 8)] != 0;
+        if (n == 561)                    /* distinct pixels of the eight clipped lines */
+            say("clipped lines: %d lit pixels", n);
+        else {
+            say("FAIL clipped lines: %d lit pixels, want 561", n);
+            bad++;
+        }
+    }
 }
 
 static void compare(int count)
@@ -489,6 +526,10 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show)
     if (strstr(cmd, "/D") && !open_between()) {
         say("FAIL no DirectDraw surface");
         return 255;
+    }
+    if (strstr(cmd, "/L")) {
+        clipped_lines();
+        count = ms = 0;
     }
     if (count && bpp > 8)
         pens();

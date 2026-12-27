@@ -41,6 +41,8 @@ jobs:
       - name: Driver
         run: |
           python3 -m py_compile ci/*.py
+          gcc -O2 -Wall -Wextra -Werror ci/lines.c -o /tmp/m6-lines
+          /tmp/m6-lines
           make -C driver
           python3 ci/checkdrv.py driver/build
 

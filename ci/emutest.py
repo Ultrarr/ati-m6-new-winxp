@@ -185,6 +185,9 @@ def test(a, base, name, lines, want, timeout):
     m.put(lines, "/RUN.CMD")
     ok = m.run("RUN done", timeout)
     log = m.text()
+    if not any(s.startswith("gdi: display driver ") and "atim6.drv," in s.lower() for s in log.splitlines()):
+        print(f"{name}: win98rw did not activate ATIM6.DRV")
+        ok = False
     ran = [s for s in log.splitlines() if s.startswith("RUN exit")]
     ok = ok and ran == ["RUN exit 0"] * len(lines) and all(w in log for w in want) and "FAIL" not in log
     if name == "d3bench":
@@ -205,8 +208,10 @@ def main():
     tests = [
         ("ddtest16", [r"C:\DDTEST.EXE /B 16 /N 3000"], ["DDTEST: PASS, 16 bpp"], 300),
         ("ddtest32", [r"C:\DDTEST.EXE /B 32 /N 3000"], ["DDTEST: PASS, 32 bpp"], 300),
-        ("gditest16", [r"C:\GDITEST.EXE /B 16 /N 3000 /T 30"], ["16 bpp", "GDITEST: PASS"], 300),
-        ("gditest32", [r"C:\GDITEST.EXE /B 32 /N 3000 /T 0"], ["32 bpp", "GDITEST: PASS"], 300),
+        ("gditest16", [r"C:\GDITEST.EXE /B 16 /L", r"C:\GDITEST.EXE /B 16 /N 3000 /T 30"],
+         ["16 bpp", "clipped lines: 561", "GDITEST: PASS"], 300),
+        ("gditest32", [r"C:\GDITEST.EXE /B 32 /L", r"C:\GDITEST.EXE /B 32 /N 3000 /T 0"],
+         ["32 bpp", "clipped lines: 561", "GDITEST: PASS"], 300),
         ("gdibitmap16", [r"C:\GDITEST.EXE /B 16 /M /N 3000 /T 0"], ["the bitmap was in video memory", "GDITEST: PASS"], 300),
         ("gdiddraw", [r"C:\GDITEST.EXE /B 16 /D /N 8000 /T 0"], ["GDITEST: PASS"], 300),
         ("d3dtest", [r"C:\D3DTEST.EXE"], ["D3DTEST: PASS"], 420),

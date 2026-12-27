@@ -10,6 +10,7 @@
 static void Line( int x0, int y0, int x1, int y1 )
 {
     int     dx = x1 - x0, dy = y1 - y0, xs = 1, ys = 1, major, minor, err, left, run;
+    int     first, past, bias;
 
     if( !dy ) {
         if( dx > 0 )
@@ -38,14 +39,47 @@ static void Line( int x0, int y0, int x1, int y1 )
     }
     major = dx >= dy ? dx : dy;
     minor = dx >= dy ? dy : dx;
-    err = 2 * minor - major;            /* at 0 or above the next pixel is in the next row */
+    /* Clip in steps along the major axis. Step major (the last point)
+     * is excluded even when it is inside the clip. */
+    if( dx >= dy ) {
+        first = xs > 0 ? clip.left - x0 : x0 - clip.right + 1;
+        past = xs > 0 ? clip.right - x0 : x0 - clip.left + 1;
+    } else {
+        first = ys > 0 ? clip.top - y0 : y0 - clip.bottom + 1;
+        past = ys > 0 ? clip.bottom - y0 : y0 - clip.top + 1;
+    }
+    if( first < 0 )
+        first = 0;
+    if( past > major )
+        past = major;
+    if( first >= past )
+        return;
+
+    bias = major;
 #ifdef TIES_LEFT
     if( dx >= dy ? ys > 0 : xs > 0 )
 #else
     if( ys > 0 )
 #endif
-        err--;
-    for( left = major; left > 0; left -= run ) {
+        bias--;
+    /* Keep the original line's rounding at the new start. After k
+     * steps the minor coordinate has advanced by
+     * floor((2*k*minor + bias) / (2*major)). The remainder gives
+     * the phase for the next run. Only clipped starts need a divide. */
+    if( first ) {
+#ifdef TIES_LEFT
+        typedef unsigned long long WIDE;    /* XP accepts coordinates up to 2^20 */
+#else
+        typedef unsigned long WIDE;         /* 16-bit driver, __U4M and __U4D */
+#endif
+        WIDE phase = (WIDE)first * (2 * minor) + bias;
+        int advance = (int)(phase / (2 * major));
+        bias = (int)(phase % (2 * major));
+        x0 += xs * (dx >= dy ? first : advance);
+        y0 += ys * (dx >= dy ? advance : first);
+    }
+    err = bias - 2 * (major - minor);
+    for( left = past - first; left > 0; left -= run ) {
         run = err < 0 ? (2 * minor - 1 - err) / (2 * minor) : 0;
         err += 2 * minor * (run + 1) - 2 * major;
         if( ++run > left )

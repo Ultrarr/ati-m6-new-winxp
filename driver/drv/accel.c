@@ -421,7 +421,7 @@ static void Box( int l, int t, int r, int b )
 
 #include "line.h"
 
-#define FAR_OFF     2048                /* twice this is a line's longest side: Line's sums fit in 16 bits */
+#define FAR_OFF     4095                /* Line's sums are below 4 * major, even for opposite endpoints */
 
 /* TRUE: drawn */
 static BOOL Figure( LPDIBENGINE lpDev, WORD style, int n, PIXEL FAR *p, DIB_Pen FAR *pen, BYTE FAR *lpBrush,

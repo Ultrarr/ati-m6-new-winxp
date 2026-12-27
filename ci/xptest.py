@@ -85,9 +85,11 @@ class Machine:
             shutil.copy(f, tree / f.name)
         (tree / "RUN.CMD").write_bytes("".join(s + "\r\n" for s in lines).encode("ascii"))
         ini = (tree / "freeldr.ini").read_text()
+        # ReactOS 0.4.16 combines setup and live boot on one disc.
+        debug = "LiveImg_Debug" if "[LiveImg_Debug]" in ini else "LiveCD_Debug"
         (tree / "freeldr.ini").unlink()
         (tree / "freeldr.ini").write_text("\n".join(
-            "DefaultOS=LiveCD_Debug" if s.startswith("DefaultOS=") else "TimeOut=0" if s.startswith("TimeOut=") else s
+            "DefaultOS=" + debug if s.startswith("DefaultOS=") else "TimeOut=0" if s.startswith("TimeOut=") else s
             for s in ini.splitlines()) + "\n")
         self.iso = self.dir / "cd.iso"
         subprocess.run(["genisoimage", "-quiet", "-o", self.iso, "-iso-level", "4", "-V", "ReactOS", "-b",
@@ -188,8 +190,10 @@ def main():
 
     small, wide = (640, 480), (1024, 768)
     tests = [
-        ("xp_gdi16", (*wide, 16), [r"GDITEST.EXE /N 3000 /T 30"], ["1024x768, 16 bpp", "GDITEST: PASS"]),
-        ("xp_gdi32", (*wide, 32), [r"GDITEST.EXE /N 400 /E 1 /T 0"], ["1024x768, 32 bpp", "GDITEST: PASS"]),
+        ("xp_gdi16", (*wide, 16), ["GDITEST.EXE /L", "GDITEST.EXE /N 3000 /T 30"],
+         ["1024x768, 16 bpp", "clipped lines: 561", "GDITEST: PASS"]),
+        ("xp_gdi32", (*wide, 32), ["GDITEST.EXE /L", "GDITEST.EXE /N 400 /E 1 /T 0"],
+         ["1024x768, 32 bpp", "clipped lines: 561", "GDITEST: PASS"]),
         ("xp_rest16", (*wide, 16), ["XPTEST.EXE"], ["1024x768, 16 bpp", "LOOK color", "XPTEST: PASS"]),
         ("xp_rest32", (*small, 32), ["XPTEST.EXE"], ["640x480, 32 bpp", "LOOK alpha", "XPTEST: PASS"]),
     ]

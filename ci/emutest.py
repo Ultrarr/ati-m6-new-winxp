@@ -23,7 +23,8 @@ from pathlib import Path
 
 PART = "@@32256"            # the disk's only partition starts at sector 63
 DRIVER_FILES = ("atim6.drv", "atim6.vxd", "atim6dd.dll", "atim6.inf")
-BENCH_FILES = ("DDTEST.EXE", "D3DTEST.EXE", "D3DOLD.EXE", "D3BENCH.EXE", "GDITEST.EXE", "OVTEST.EXE")
+BENCH_FILES = ("DDTEST.EXE", "D3DTEST.EXE", "D3DOLD.EXE", "D3BENCH.EXE", "GDITEST.EXE", "OVTEST.EXE",
+               "D3D8TEST.EXE")
 # D3BENCH's pictures as the driver and the model drew them on 26. and 27.12.2026
 PICTURES = {"tri ": "e28a63dc", "tri_tex_z": "7151b117", "small_draws": "7151b117",
             "texture_switch": "13961df2", "state_switch": "bca47305", "mesh": "8492f815", "texture_upload": "baf73281"}
@@ -211,6 +212,7 @@ def main():
         ("d3dtest_32", [r"C:\D3DTEST.EXE /T"], ["D3DTEST: PASS"], 420),
         ("d3dtest_stencil", [r"C:\D3DTEST.EXE /D"], ["D3DTEST: PASS"], 420),
         ("d3dold", [r"C:\D3DOLD.EXE"], ["D3DOLD: PASS"], 240),
+        ("d3d8test", [r"C:\D3D8TEST.EXE"], ["D3D8TEST: PASS"], 240),
         ("d3bench", [r"C:\D3BENCH.EXE /E /F 4"], ["D3BENCH: done, 0 failed"], 420),
         ("overlay16", [r"C:\OVTEST.EXE /B 16 /S 3000"], ["OVTEST: PASS"], 240),
         ("overlay32", [r"C:\OVTEST.EXE /B 32 /S 3000"], ["OVTEST: PASS"], 240),
@@ -221,7 +223,7 @@ def main():
         for name, ok, m in pool.map(lambda t: test(a, base, *t), tests):
             print(f"\n{'PASS' if ok else 'FAIL'} {name}, {m.seconds:.0f} s")
             log = m.text().splitlines()
-            show = [s for s in log if s.startswith(("RUN", "DDTEST", "GDITEST", "HALTEST", "D3DTEST: PASS", "D3DOLD: PASS", "D3BENCH", "OVTEST")) or "FAIL" in s or "PANIC" in s]
+            show = [s for s in log if s.startswith(("RUN", "DDTEST", "GDITEST", "HALTEST", "D3DTEST: PASS", "D3DOLD: PASS", "D3D8TEST: PASS", "D3BENCH", "OVTEST")) or "FAIL" in s or "PANIC" in s]
             print("\n".join("  " + s for s in (show[-40:] if ok or show else log[-60:])))
             failed += not ok
             m.disk.unlink()

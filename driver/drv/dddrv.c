@@ -165,7 +165,7 @@ BOOL DDCreateDriverObject( int bReset )
 
     if( cb->GetDriverInfo ) {
         *(DWORD FAR *)&h->info.GetDriverInfo = cb->GetDriverInfo;
-        h->info.dwFlags |= DDHALINFO_GETDRIVERINFOSET;
+        h->info.dwFlags |= DDHALINFO_GETDRIVERINFOSET | 0x00000008ul;   /* GETDRIVERINFO2: also DirectX 8's questions */
     }
 
     h->dd.dwSize   = sizeof( h->dd );

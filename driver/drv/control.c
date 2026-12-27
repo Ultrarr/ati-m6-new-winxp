@@ -22,8 +22,8 @@ THE SOFTWARE.
 
 *****************************************************************************/
 
-/* Escape and ExtEscape: only what DirectDraw asks; the rest goes to the
- * DIB engine. */
+/* Escape and ExtEscape: only what DirectDraw and OPENGL32 ask; the rest
+ * goes to the DIB engine. */
 
 #include "winhack.h"
 #include <gdidefs.h>
@@ -41,14 +41,32 @@ THE SOFTWARE.
 #define DDNEWCALLBACKFNS        12
 #define DDVERSIONINFO           13
 
+/* OPENGL32 looks up the name in the registry, under OpenGLdrivers. */
+#define OPENGL_GETINFO          0x1101
+typedef struct {
+    DWORD   interface;          /* 2: a client driver of Windows 9x */
+    DWORD   version;            /* of the driver */
+    char    name[12];
+} glinfo_t;
+
 extern DWORD DDHinstance( void );
 
 #pragma code_seg( _INIT )
+
+static const glinfo_t glinfo = { 2, 1, "ATIM6GL" };
 
 LONG WINAPI __loadds Control( LPVOID lpDevice, UINT function, LPVOID lpInput, LPVOID lpOutput )
 {
     if( function == QUERYESCSUPPORT && *(LPWORD)lpInput == DCICOMMAND )
         return( DD_HAL_VERSION );
+
+    if( function == QUERYESCSUPPORT && *(LPWORD)lpInput == OPENGL_GETINFO )
+        return( 1 );
+
+    if( function == OPENGL_GETINFO && lpOutput ) {
+        *(glinfo_t FAR *)lpOutput = glinfo;
+        return( 1 );
+    }
 
     if( function == DCICOMMAND && lpInput ) {
         DCICMD_t FAR *cmd = lpInput;

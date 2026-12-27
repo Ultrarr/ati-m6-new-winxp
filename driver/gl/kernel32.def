@@ -1,0 +1,5 @@
+LIBRARY KERNEL32.DLL
+EXPORTS
+    GetpWin16Lock@4 @93 NONAME
+    _EnterSysLevel@4 @97 NONAME
+    _LeaveSysLevel@4 @98 NONAME

@@ -14,6 +14,7 @@ DefaultDestDir=11
 atim6.drv=1
 atim6.vxd=1
 atim6dd.dll=1
+atim6gl.dll=1
 
 [Manufacturer]
 %Mfg%=Models
@@ -33,6 +34,7 @@ DelReg=M6.DelReg
 atim6.drv
 atim6.vxd
 atim6dd.dll
+atim6gl.dll
 
 [M6.DelReg]
 HKR,,Ver
@@ -56,6 +58,7 @@ HKR,"MODES\16\1024,768"
 HKR,"MODES\32\640,480"
 HKR,"MODES\32\800,600"
 HKR,"MODES\32\1024,768"
+HKLM,Software\Microsoft\Windows\CurrentVersion\OpenGLdrivers,ATIM6GL,,atim6gl.dll
 
 [Strings]
 Mfg="ati-m6-new-winxp"

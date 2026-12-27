@@ -22,9 +22,9 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 PART = "@@32256"            # the disk's only partition starts at sector 63
-DRIVER_FILES = ("atim6.drv", "atim6.vxd", "atim6dd.dll", "atim6.inf")
+DRIVER_FILES = ("atim6.drv", "atim6.vxd", "atim6dd.dll", "atim6gl.dll", "atim6.inf")
 BENCH_FILES = ("DDTEST.EXE", "D3DTEST.EXE", "D3DOLD.EXE", "D3BENCH.EXE", "GDITEST.EXE", "OVTEST.EXE",
-               "D3D8TEST.EXE")
+               "D3D8TEST.EXE", "GLTEST.EXE")
 # D3BENCH's pictures as the driver and the model drew them on 26. and 27.12.2026
 PICTURES = {"tri ": "e28a63dc", "tri_tex_z": "7151b117", "small_draws": "7151b117",
             "texture_switch": "13961df2", "state_switch": "bca47305", "mesh": "8492f815", "texture_upload": "baf73281"}
@@ -135,7 +135,7 @@ def install(a):
     text = m.get("/INST.TXT").decode("latin-1") if ok else ""
     print(text)
     have = mtool("mdir", "-b", "-i", f"{m.disk}{PART}", "::/WINDOWS/SYSTEM").decode("latin-1").upper()
-    missing = [f for f in DRIVER_FILES[:3] if f"/{f.upper()}" not in have]
+    missing = [f for f in DRIVER_FILES[:4] if f"/{f.upper()}" not in have]
     if not ok or missing:
         sys.exit(f"FAIL install: not in C:\\WINDOWS\\SYSTEM: {missing}")
     print(f"PASS install, {m.seconds:.0f} s")
@@ -198,6 +198,7 @@ def main():
     p = argparse.ArgumentParser()
     for o in ("qemu", "image", "runner", "driver", "bench", "out"):
         p.add_argument("--" + o, type=Path, required=True)
+    p.add_argument("--only", help="names of tests, with commas between them")
     a = p.parse_args()
 
     base = install(a)
@@ -214,16 +215,20 @@ def main():
         ("d3dold", [r"C:\D3DOLD.EXE"], ["D3DOLD: PASS"], 240),
         ("d3d8test", [r"C:\D3D8TEST.EXE"], ["D3D8TEST: PASS"], 240),
         ("d3bench", [r"C:\D3BENCH.EXE /E /F 4"], ["D3BENCH: done, 0 failed"], 420),
+        ("gltest16", [r"C:\GLTEST.EXE /B 16"], ["ATIM6GL", "16 bpp", "GLTEST: PASS"], 240),
+        ("gltest32", [r"C:\GLTEST.EXE /B 32"], ["ATIM6GL", "32 bpp", "GLTEST: PASS"], 240),
         ("overlay16", [r"C:\OVTEST.EXE /B 16 /S 3000"], ["OVTEST: PASS"], 240),
         ("overlay32", [r"C:\OVTEST.EXE /B 32 /S 3000"], ["OVTEST: PASS"], 240),
         ("haltest", [r"C:\TESTS\HALTEST.EXE /T"], ["checks: PASS"], 600),
     ]
+    if a.only:
+        tests = [t for t in tests if t[0] in a.only.split(",")]
     failed = 0
     with ThreadPoolExecutor(min(len(tests), os.cpu_count() or 1)) as pool:
         for name, ok, m in pool.map(lambda t: test(a, base, *t), tests):
             print(f"\n{'PASS' if ok else 'FAIL'} {name}, {m.seconds:.0f} s")
             log = m.text().splitlines()
-            show = [s for s in log if s.startswith(("RUN", "DDTEST", "GDITEST", "HALTEST", "D3DTEST: PASS", "D3DOLD: PASS", "D3D8TEST: PASS", "D3BENCH", "OVTEST")) or "FAIL" in s or "PANIC" in s]
+            show = [s for s in log if s.startswith(("RUN", "DDTEST", "GDITEST", "HALTEST", "D3DTEST: PASS", "D3DOLD: PASS", "D3D8TEST: PASS", "D3BENCH", "OVTEST", "GLTEST")) or "FAIL" in s or "PANIC" in s]
             print("\n".join("  " + s for s in (show[-40:] if ok or show else log[-60:])))
             failed += not ok
             m.disk.unlink()

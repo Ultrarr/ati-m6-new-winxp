@@ -52,7 +52,7 @@ jobs:
           cp bench/*.EXE out/
           # a Pentium MMX has no CMOV
           for f in out/*.EXE; do ! i686-w64-mingw32-objdump -d $f | grep -m1 cmov; done
-          cp driver/build/atim6.{drv,vxd,inf} driver/build/atim6dd.dll out/driver/
+          cp driver/build/atim6.{drv,vxd,inf} driver/build/atim6{dd,gl}.dll out/driver/
           python3 ci/package.py out/atim6.zip
 
       - uses: actions/upload-artifact@v4
@@ -101,7 +101,7 @@ jobs:
       - name: Summary
         if: always()
         run: |
-          { echo '```'; grep -E '^(PASS|FAIL)|^  (DDTEST|GDITEST|HALTEST|D3DTEST|D3DOLD|D3D8TEST: P|OVTEST: [PF]|D3BENCH: done)' result.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY" || true
+          { echo '```'; grep -E '^(PASS|FAIL)|^  (DDTEST|GDITEST|HALTEST|D3DTEST|D3DOLD|D3D8TEST: P|GLTEST|OVTEST: [PF]|D3BENCH: done)' result.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY" || true
 
       - uses: actions/upload-artifact@v4
         if: always()

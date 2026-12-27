@@ -53,16 +53,15 @@ def vxd(b):
     check(any(o == 1 and n.endswith("_DDB") for n, o in all_names.items()), "atim6.vxd exports its DDB as 1")
 
 
-def dll(b):
+def pe(b, name):
+    """checks what both DLLs need; its base, sections, imports and exports"""
     h = u32(b, 0x3C)
     opt = h + 24
-    check(b[h:h + 4] == b"PE\0\0" and u16(b, h + 4) == 0x14C, "atim6dd.dll is a PE file for the 386")
-    check((u16(b, opt + 48), u16(b, opt + 50)) == (4, 0), "atim6dd.dll asks for subsystem 4.0")
-    check(u32(b, opt + 28) >= 0x80000000, "atim6dd.dll's base is in the shared memory above 2 GB")
+    check(b[h:h + 4] == b"PE\0\0" and u16(b, h + 4) == 0x14C, f"{name} is a PE file for the 386")
+    check((u16(b, opt + 48), u16(b, opt + 50)) == (4, 0), f"{name} asks for subsystem 4.0")
     size = u16(b, h + 20)
     sections = [(b[o:o + 8].rstrip(b"\0").decode(), b[o:o + 40])
                 for o in range(opt + size, opt + size + 40 * u16(b, h + 6), 40)]
-    check(all(u32(s, 36) & 0x10000000 for _, s in sections), "atim6dd.dll's sections are all shared")
 
     def at(rva):
         for _, s in sections:
@@ -71,16 +70,32 @@ def dll(b):
         raise ValueError(hex(rva))
 
     imports, exports, relocs = u32(b, opt + 104), u32(b, opt + 96), u32(b, opt + 136)
-    # KERNEL32 and DDRAW are at the same place in every process, other DLLs are not
     used, i = set(), at(imports) if imports else 0
     while i and u32(b, i + 12):
         used.add(b[at(u32(b, i + 12)):].split(b"\0", 1)[0].decode().upper())
         i += 20
-    check(used <= {"KERNEL32.DLL", "DDRAW.DLL"}, f"atim6dd.dll imports from KERNEL32 and DDRAW at most: {sorted(used)}")
-    check(relocs != 0, "atim6dd.dll can be relocated")
+    check(relocs != 0, f"{name} can be relocated")
     e = at(exports)
     found = [b[at(u32(b, at(u32(b, e + 32)) + 4 * i)):].split(b"\0", 1)[0].decode() for i in range(u32(b, e + 24))]
-    check("DriverInit" in found, f"atim6dd.dll exports DriverInit ({', '.join(found)})")
+    return u32(b, opt + 28), sections, used, found
+
+
+def dll(b):
+    base, sections, used, found = pe(b, "atim6dd.dll")
+    check(base >= 0x80000000, "atim6dd.dll's base is in the shared memory above 2 GB")
+    check(all(u32(s, 36) & 0x10000000 for _, s in sections), "atim6dd.dll's sections are all shared")
+    # KERNEL32 and DDRAW are at the same place in every process, other DLLs are not
+    check(used <= {"KERNEL32.DLL", "DDRAW.DLL"}, f"atim6dd.dll imports from KERNEL32 and DDRAW at most: {sorted(used)}")
+    check({"DriverInit", "OpenGLCalls"} <= set(found), f"atim6dd.dll exports DriverInit and OpenGLCalls ({', '.join(found)})")
+
+
+def gl(b):
+    base, sections, used, found = pe(b, "atim6gl.dll")
+    check(base < 0x80000000 and not any(u32(s, 36) & 0x10000000 for _, s in sections), "atim6gl.dll belongs to each process")
+    check(used <= {"KERNEL32.DLL", "USER32.DLL", "GDI32.DLL", "DDRAW.DLL"}, f"atim6gl.dll imports from Windows only: {sorted(used)}")
+    want = {"DrvCreateContext", "DrvDeleteContext", "DrvSetContext", "DrvReleaseContext", "DrvDescribePixelFormat",
+            "DrvSetPixelFormat", "DrvSwapBuffers", "DrvGetProcAddress", "DrvShareLists", "DrvValidateVersion"}
+    check(want <= set(found), f"atim6gl.dll exports what OPENGL32 asks for {sorted(want - set(found))}")
 
 
 def inf(b, build):
@@ -97,7 +112,7 @@ def inf(b, build):
 
 def main():
     build = Path(sys.argv[1])
-    for name, f in (("atim6.drv", drv), ("atim6.vxd", vxd), ("atim6dd.dll", dll)):
+    for name, f in (("atim6.drv", drv), ("atim6.vxd", vxd), ("atim6dd.dll", dll), ("atim6gl.dll", gl)):
         f((build / name).read_bytes())
     inf((build / "atim6.inf").read_bytes(), build)
     return bad > 0

@@ -1,3 +1,4 @@
 LIBRARY ATIM6DD.DLL
 EXPORTS
     DriverInit = DriverInit@4
+    OpenGLCalls = OpenGLCalls@4

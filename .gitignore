@@ -5,3 +5,4 @@
 __pycache__/
 bench/*.EXE
 /driver/build/
+bench/*.COM

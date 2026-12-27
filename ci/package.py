@@ -24,6 +24,7 @@ def main():
     for name in ("GDITEST", "DDTEST", "D3DTEST", "D3DOLD", "D3BENCH", "OVTEST", "CUBETEST", "D3D8TEST",
                  "GLTEST", "GLBENCH"):
         files["TESTS/%s.EXE" % name] = (bench / (name + ".EXE")).read_bytes()
+    files["TESTS/DOSVGA.COM"] = (bench / "DOSVGA.COM").read_bytes()
     part = sys.argv[1] + ".part"        # an error must not leave half an archive behind
     with zipfile.ZipFile(part, "w", zipfile.ZIP_DEFLATED) as z:
         for name, data in files.items():

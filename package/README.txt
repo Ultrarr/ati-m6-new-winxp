@@ -61,6 +61,8 @@ Windows не загружается: включите ноутбук, держи
      GDITEST.EXE /M          картинки в видеопамяти
      GDITEST.EXE /D          окна и DirectDraw вперемешку
      DDTEST.EXE /B 16        DirectDraw
+     DOSVGA.COM              запустить из окна DOS: не портит ли BIOS карты рабочий
+                             стол; затем DOSVGA.COM /F, полный экран
      D3DTEST.EXE             Direct3D, 87 сцен
      GLTEST.EXE              OpenGL: верны ли картинки
      GLBENCH.EXE             скорость OpenGL

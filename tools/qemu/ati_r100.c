@@ -251,6 +251,9 @@ static double as_float(uint32_t v)
 enum { TXFILTER, TXFORMAT, TXOFFSET, TXCBLEND, TXABLEND, TFACTOR };
 #define PP_BORDER_COLOR(n) (0x1d40 + (n) * 4)
 #define PP_CUBIC_FACES(n) (0x1d24 + (n) * 4)
+#define SE_W_SCALE      0x1dbc  /* in no header; see bump() for the source */
+#define PP_ROT_MATRIX_0 0x1d58
+#define PP_ROT_MATRIX_1 0x1d5c
 #define PP_CUBIC_OFFSET(n) ((n) ? 0x1dec + (n) * 0x14 : 0x1dd0)
 #define SE_ZBIAS_FACTOR 0x1db0
 #define SE_ZBIAS_CONSTANT 0x1db4
@@ -300,18 +303,23 @@ static int log2i(int n)
     return l;
 }
 
+static bool is_dxt(const Texture *t)
+{
+    return t->format >= 12 && t->format < 16;
+}
+
 /* a chain of levels, each row padded to 32 bytes */
 static bool get_texture(ATIVGAState *s, int n, Texture *t)
 {
-    static const uint8_t bits[16] = { 8, 16, 8, 16, 16, 16, 32, 32, 8,
-                                      0, 16, 16, 4, 0, 8, 8 };
+    static const uint8_t bits[32] = { 8, 16, 8, 16, 16, 16, 32, 32, 8,
+                                      0, 16, 16, 4, 0, 8, 8, 0, 0, 16 };
     uint32_t f = REG(PP_TX(n, TXFORMAT)), ofs = REG(PP_TX(n, TXOFFSET));
     int i, rows;
 
     t->format = f & 31;
     t->w = 1 << (f >> 8 & 15);
     t->h = 1 << (f >> 12 & 15);
-    t->bpp = t->format < 16 ? bits[t->format] : 0;
+    t->bpp = bits[t->format];
     if (!t->bpp || f & BIT(7) || t->w > 2048 || t->h > 2048) {
         qemu_log_mask(LOG_UNIMP, "r100: texture format %08x\n", f);
         return false;
@@ -328,7 +336,7 @@ static bool get_texture(ATIVGAState *s, int n, Texture *t)
     }
     for (i = 0; i < t->levels; i++) {
         int w = MAX(t->w >> i, 1), h = MAX(t->h >> i, 1);
-        bool dxt = t->format >= 12;
+        bool dxt = is_dxt(t);
         t->pitch[i] = dxt ? (w + 3) / 4 * (t->bpp == 4 ? 8 : 16)
                           : w * t->bpp / 8;
         t->pitch[i] = (t->pitch[i] + 31) & ~31;
@@ -343,7 +351,7 @@ static bool get_texture(ATIVGAState *s, int n, Texture *t)
     memset(t->face, 0, sizeof(t->face));
     if (f & BIT(30)) {                  /* +X -X +Y -Y +Z, and -Z in TXOFFSET */
         uint32_t size = f >> 8 & 15;
-        rows = t->format >= 12 ? (t->h + 3) / 4 : t->h;
+        rows = is_dxt(t) ? (t->h + 3) / 4 : t->h;
         if (t->w != t->h || t->levels > 1 || (f >> 16 & 255) != size * 0x11 ||
             REG(PP_CUBIC_FACES(n)) != size * 0x11111111u ||
             REG(PP_TX(n, TXFILTER)) >> 1 & 14 || REG(PP_MISC) & BIT(24)) {
@@ -414,7 +422,7 @@ static void texel(const Texture *t, int l, int x, int y, double *c,
     uint32_t v;
     int i;
 
-    if (t->format >= 12) {              /* DXT1, DXT2/3, DXT4/5 */
+    if (is_dxt(t)) {                    /* DXT1, DXT2/3, DXT4/5 */
         int size = t->bpp == 4 ? 8 : 16, k;
         uint32_t c0, c1;
         double e[4][4];
@@ -478,6 +486,11 @@ static void texel(const Texture *t, int l, int x, int y, double *c,
         for (i = 0; i < 4; i++) {
             c[i] = (v >> 4 * i & 15) * 17;
         }
+        break;
+    case 18:                            /* DUDV88: the shifts, not a colour */
+        c[0] = (int8_t)v / 128.0;
+        c[1] = (int8_t)(v >> 8) / 128.0;
+        c[2] = 0;
         break;
     default:
         for (i = 0; i < 4; i++) {
@@ -729,6 +742,56 @@ static uint32_t narrow(double v, int bits, bool dither, int x, int y)
                most);
 }
 
+/* two of the matrix's numbers: a sign, ten bits and an exponent in common */
+static void rotation(uint32_t v, double *a, double *b)
+{
+    double unit = ldexp(1.0 / 512, (int32_t)v >> 27);
+    *a = (v >> 16 & 0x3ff) * (v & BIT(26) ? -unit : unit);
+    *b = (v & 0x3ff) * (v & BIT(10) ? -unit : unit);
+}
+
+/* Unit 2 moves the coordinates of another. The encoding is what ATI's
+ * Windows driver writes; no manual describes it. */
+static bool bump(Target *t, double st[3][3], const Print *print)
+{
+    ATIVGAState *s = t->s;
+    uint32_t pp = REG(PP_CNTL);
+    int n = pp >> 27 & 3;
+    double d[4], m[4];
+
+    if (n > 1 || !(pp & BIT(6)) || !(pp >> (4 + n) & 1) ||
+        t->tex[2].format != 18 || t->tex[n].face[0]) {
+        qemu_log_mask(LOG_UNIMP, "r100: bump mapping, PP_CNTL %08x\n", pp);
+        return false;
+    }
+    sample(s, &t->tex[2], 2, st[2][0], st[2][1], &print[2], d);
+    rotation(REG(PP_ROT_MATRIX_0), &m[0], &m[1]);
+    rotation(REG(PP_ROT_MATRIX_1), &m[2], &m[3]);
+    st[n][0] += m[0] * d[0] + m[1] * d[1];
+    st[n][1] += m[2] * d[0] + m[3] * d[1];
+    return true;
+}
+
+/* The depth formats that hold W: floating point, without a sign, so that
+ * they compare as numbers. 16 bits: 4 of exponent, up to 512; 24 bits: the
+ * upper ones of a float. From how ATI's Windows driver fills them. */
+static uint32_t float_w(double w, bool deep)
+{
+    union { float f; uint32_t u; } v = { .f = MAX(w, 0) };
+    int e = (int)(v.u >> 23) - 127;
+
+    if (deep) {
+        return v.u >> 8;
+    }
+    if (e > 8) {
+        return 0xffff;
+    }
+    if (e > -7) {
+        return (e + 7) << 12 | (v.u >> 11 & 0xfff);
+    }
+    return e < -30 ? 0 : ((v.u & 0x7fffff) | 0x800000) >> (5 - e);
+}
+
 static void pixel(Target *t, int x, int y, double depth, const double *diffuse,
                   const double *specular, double st[3][3],
                   const Print *print)
@@ -745,8 +808,11 @@ static void pixel(Target *t, int x, int y, double depth, const double *diffuse,
     memcpy(cur, diffuse, sizeof(cur));
     memcpy(spec, specular, sizeof(spec));
     memset(tex, 0, sizeof(tex));
+    if (pp & BIT(26) && !bump(t, st, print)) {
+        return;
+    }
     for (n = 0; n < 3; n++) {
-        if (pp >> (4 + n) & 1) {
+        if (pp >> (4 + n) & 1 && !(n == 2 && pp & BIT(26))) {
             Texture *u = &t->tex[n];
             if (u->face[0]) {
                 to_face(u, st[n]);
@@ -813,7 +879,8 @@ static void pixel(Target *t, int x, int y, double depth, const double *diffuse,
         z = zs & zmax;
         sten = zs >> 24;
         ns = sten;
-        v = clampd(depth, 0, 1) * zmax + 0.5;
+        v = (zc & 15) > 6 ? float_w(depth, t->zbytes == 4)
+                          : (uint32_t)(clampd(depth, 0, 1) * zmax + 0.5);
         if (rb & BIT(7) && t->zbytes == 4) {
             pass = compare(zc >> 12 & 7, ref & m, sten & m);
         }
@@ -930,9 +997,10 @@ static bool target(ATIVGAState *s, Target *t)
     h = t->y1;
     t->color = video(s, REG(RB3D_COLOROFFSET), h * t->cpitch);
     t->depth = NULL;
-    t->zbytes = (REG(RB3D_ZSTENCILCNTL) & 15) == 0 ? 2 : 4;
+    n = REG(RB3D_ZSTENCILCNTL) & 15;    /* Z of 16 and 24 bits, W of the same */
+    t->zbytes = n == 0 || n == 7 ? 2 : 4;
     if (rb & (BIT(8) | BIT(7))) {
-        if ((REG(RB3D_ZSTENCILCNTL) & 13) != 0) {
+        if (n != 0 && n != 2 && n != 7 && n != 9) {
             qemu_log_mask(LOG_UNIMP, "r100: RB3D_ZSTENCILCNTL %08x\n",
                           REG(RB3D_ZSTENCILCNTL));
             return false;
@@ -1097,6 +1165,12 @@ static void triangle(Target *t, const Vertex *v0, const Vertex *v1,
                 c0 = at(&st[n][0], px, py + 1) / qy - uv[n][0];
                 c1 = at(&st[n][1], px, py + 1) / qy - uv[n][1];
                 print[n] = footprint(s, &t->tex[n], n, a, b, c0, c1);
+            }
+            if ((REG(RB3D_ZSTENCILCNTL) & 15) > 6) {
+                double far = REG(SE_COORD_FMT) & BIT(12)
+                           ? as_float(REG(SE_W_SCALE)) : 1;
+                pixel(t, px, py, 1 / at(&w, px, py) / far, dc, df, uv, print);
+                continue;
             }
             pixel(t, px, py, at(&z, px, py), dc, df, uv, print);
         }

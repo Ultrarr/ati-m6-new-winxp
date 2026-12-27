@@ -152,6 +152,7 @@ typedef struct {
 #define   DC_BUSY            0x80000000ul
 #define R_WAIT_UNTIL         0x1720
 #define   WAIT_DMA_GUI_IDLE  0x00000200ul
+#define   WAIT_3D_IDLE       0x00008000ul
 #define   WAIT_2D_IDLECLEAN  0x00010000ul
 #define   WAIT_3D_IDLECLEAN  0x00020000ul
 #define   WAIT_HOST_IDLECLEAN 0x00040000ul
@@ -175,6 +176,7 @@ typedef struct {
 #define R_PP_TXFILTER(n)     (0x1C54 + (n) * 0x18)  /* then format, offset, colour and alpha blend, factor */
 #define R_RE_LINE_PATTERN    0x1CD0
 #define R_PP_BORDER_COLOR(n) (0x1D40 + (n) * 4)
+#define R_PP_ROT_MATRIX(n)   (0x1D58 + (n) * 4)     /* of the shifts of bump mapping: for U, for V */
 #define R_PP_CUBIC_FACES(n)  (0x1D24 + (n) * 4)
 #define R_PP_CUBIC_OFFSET(n) ((n) ? 0x1DEC + (n) * 0x14 : 0x1DD0)   /* five faces */
 #define R_RB3D_STENCILREFMASK 0x1D7C
@@ -182,6 +184,7 @@ typedef struct {
 #define R_SE_ZBIAS_FACTOR    0x1DB0
 #define R_SE_ZBIAS_CONSTANT  0x1DB4
 #define R_SE_LINE_WIDTH      0x1DB8
+#define R_SE_W_SCALE         0x1DBC                 /* in no header: what W is divided by, a float */
 #define R_SE_PORT_DATA0      0x2000
 #define R_SE_VTX_FMT         0x2080
 #define R_SE_VF_CNTL         0x2084

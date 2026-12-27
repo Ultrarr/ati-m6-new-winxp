@@ -2,6 +2,7 @@
 """package.py OUT.zip: the driver, the test programs and instructions for a
 laptop, in one archive. After `make -C driver` and `make -C bench`.
 Text files get DOS line ends and code page 1251, names fit 8.3."""
+import os
 import sys
 import zipfile
 from pathlib import Path
@@ -22,10 +23,12 @@ def main():
         files["DRIVER/" + name.upper()] = (build / name).read_bytes()
     for name in ("GDITEST", "DDTEST", "D3DTEST", "D3DOLD", "D3BENCH", "OVTEST", "CUBETEST", "D3D8TEST"):
         files["TESTS/%s.EXE" % name] = (bench / (name + ".EXE")).read_bytes()
-    with zipfile.ZipFile(sys.argv[1], "w", zipfile.ZIP_DEFLATED) as z:
+    part = sys.argv[1] + ".part"        # an error must not leave half an archive behind
+    with zipfile.ZipFile(part, "w", zipfile.ZIP_DEFLATED) as z:
         for name, data in files.items():
             z.writestr(name, data)
             print("%8d  %s" % (len(data), name))
+    os.replace(part, sys.argv[1])
 
 
 main()

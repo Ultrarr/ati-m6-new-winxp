@@ -173,6 +173,8 @@ typedef struct {
 #define R_PP_BORDER_COLOR(n) (0x1D40 + (n) * 4)
 #define R_RB3D_STENCILREFMASK 0x1D7C
 #define R_RB3D_PLANEMASK     0x1D84
+#define R_SE_ZBIAS_FACTOR    0x1DB0
+#define R_SE_ZBIAS_CONSTANT  0x1DB4
 #define R_SE_LINE_WIDTH      0x1DB8
 #define R_SE_PORT_DATA0      0x2000
 #define R_SE_VTX_FMT         0x2080

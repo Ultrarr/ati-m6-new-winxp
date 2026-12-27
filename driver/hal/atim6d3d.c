@@ -55,6 +55,7 @@ typedef HRESULT (CALLBACK *PARSE_UNKNOWN)(void *command, void **next);
 #define TF_MAG_LINEAR   (1u << 0)
 #define TF_MIN(f)       ((DWORD)(f) << 1)   /* 1 linear, 2 with levels, +1 between them, +4 linear in them */
 #define TF_BIAS(b)      ((DWORD)(b) << 8)
+#define TF_ANISO(n)     ((DWORD)(n) << 5)   /* 1 << n texels in a row at most */
 #define TF_LEVELS(n)    ((DWORD)(n) << 16)
 #define TF_CLAMP_S(m)   ((DWORD)(m) << 23)
 #define TF_CLAMP_T(m)   ((DWORD)(m) << 27)
@@ -76,6 +77,7 @@ enum { FROM_ZERO = 0, FROM_CURRENT = 2, FROM_DIFFUSE = 4, FROM_SPECULAR = 6, FRO
 #define TB_DOT3         (4u << 18)
 #define TB_SCALE(n)     ((DWORD)(n) << 21)  /* 1: twice, 2: four times */
 #define TB_CLAMP        (1u << 23)
+#define SE_ZBIAS        (7u << 16)      /* of points, lines and triangles */
 /* RB3D_CNTL */
 #define RB_BLEND        (1u << 0)
 #define RB_PLANE_MASK   (1u << 1)
@@ -109,7 +111,7 @@ static const DWORD VF_ST[3] = { 0x080, 0x100, 0x400 };
 enum { POINT_LIST = 1, LINES, LINE_STRIP, TRIANGLES, FAN, STRIP };
 #define VC_INLINE       0x1B0u          /* the vertices follow; as the R100 has them; B G R A in memory */
 
-#define LEVELS 11                       /* 1024 to 1 */
+#define LEVELS 12                       /* 2048 to 1 */
 #define UNITS 3
 
 void *memset(void *d, int c, size_t n)
@@ -176,7 +178,7 @@ const DDPIXELFORMAT *format_of(LPDDRAWI_DDRAWSURFACE_LCL s)
 static DWORD target_format(const DDPIXELFORMAT *p)
 {
     const FORMAT *f = find_format(p);
-    return f && (f->chip == 4 || f->chip == 3 || f->chip == 6) ? f->chip : 0;
+    return !f || f->chip == 2 ? 0 : f->chip == 5 ? 15 : f->chip;
 }
 
 /* Depth buffers have 16 bits, or 24 and perhaps 8 of stencil on top. */
@@ -290,7 +292,7 @@ static void describe(SURF *s, LPDDRAWI_DDRAWSURFACE_LCL l)
 
     s->lcl = l;
     s->chip = s->levels = 0;
-    if (!f || !(l->ddsCaps.dwCaps & DDSCAPS_TEXTURE) || !w || !h || w > 1024 || h > 1024 || w & (w - 1) || h & (h - 1))
+    if (!f || !(l->ddsCaps.dwCaps & DDSCAPS_TEXTURE) || !w || !h || w > 2048 || h > 2048 || w & (w - 1) || h & (h - 1))
         return;
     s->lw = (BYTE)log2_of(w);
     s->lh = (BYTE)log2_of(h);
@@ -545,14 +547,14 @@ static int texels_changed;      /* the chip may still have old ones */
 
 /* the registers that triangles need, with what they hold */
 enum { MISC, FOGCOLOR, BLENDS, ZOFFSET, ZPITCH, ZSTENCIL, PPCNTL, RBCNTL, TARGET, EXTENT, TPITCH, SETUP, COORDS, KEYCLR,
-       KEYMASK, STENCILREF, PLANE_BITS, WIDTH, BYPASS, CORNER, DASHES,
+       KEYMASK, STENCILREF, PLANE_BITS, WIDTH, BYPASS, CORNER, DASHES, SLOPE, OFFSET,
        UNIT, UNIT_REGS = 7, NREGS = UNIT + UNITS * UNIT_REGS };
 enum { TXFILTER, TXFORMAT, TXOFFSET, TXCBLEND, TXABLEND, TXFACTOR, TXBORDER };  /* of a unit */
 static const WORD reg_of[NREGS] = {
     R_PP_MISC, R_PP_FOG_COLOR, R_RB3D_BLENDCNTL, R_RB3D_DEPTHOFFSET, R_RB3D_DEPTHPITCH, R_RB3D_ZSTENCILCNTL, R_PP_CNTL,
     R_RB3D_CNTL, R_RB3D_COLOROFFSET, R_RE_WIDTH_HEIGHT, R_RB3D_COLORPITCH, R_SE_CNTL, R_SE_COORD_FMT, R_CLR_CMP_CLR_3D,
     R_CLR_CMP_MASK_3D, R_RB3D_STENCILREFMASK, R_RB3D_PLANEMASK, R_SE_LINE_WIDTH, R_SE_CNTL_STATUS, R_RE_TOP_LEFT,
-    R_RE_LINE_PATTERN,
+    R_RE_LINE_PATTERN, R_SE_ZBIAS_FACTOR, R_SE_ZBIAS_CONSTANT,
 #define UNIT_AT(n) R_PP_TXFILTER(n), R_PP_TXFILTER(n) + 4, R_PP_TXFILTER(n) + 8, R_PP_TXFILTER(n) + 12, \
                    R_PP_TXFILTER(n) + 16, R_PP_TXFILTER(n) + 20, R_PP_BORDER_COLOR(n)
     UNIT_AT(0), UNIT_AT(1), UNIT_AT(2)
@@ -713,19 +715,20 @@ static DWORD clamping(DWORD address)
 static void place_texture(int n, const DWORD *s, const SURF *t, DWORD rest_of_format)
 {
     const BOOL lin = s[D3DTSS_MINFILTER] >= D3DTFN_LINEAR;
-    const DWORD mip = s[D3DTSS_MIPFILTER];
+    const DWORD mip = s[D3DTSS_MIPFILTER], most = s[D3DTSS_MAXANISOTROPY];
+    const DWORD aniso = s[D3DTSS_MINFILTER] != D3DTFN_ANISOTROPIC || most < 2 ? 0 : most < 4 ? 1 : most < 8 ? 2 : most < 16 ? 3 : 4;
     DWORD f = (s[D3DTSS_MAGFILTER] >= D3DTFG_LINEAR ? TF_MAG_LINEAR : 0) | TF_CLAMP_S(clamping(s[D3DTSS_ADDRESSU])) |
               TF_CLAMP_T(clamping(s[D3DTSS_ADDRESSV]));
 
     if (mip <= D3DTFP_NONE || t->levels < 2)
-        f |= TF_MIN(lin);
+        f |= TF_MIN(aniso ? 9 : lin);
     else {
         union { DWORD d; float f; } bias = { s[D3DTSS_MIPMAPLODBIAS] };
         int b = bias.f <= -1.0f ? -128 : bias.f < 0 ? (int)(bias.f * 128.0f) : bias.f >= 3.96f ? 127 : (int)(bias.f * 32.0f);
-        f |= TF_MIN(2 | (mip == D3DTFP_LINEAR) | (lin ? 4 : 0)) | TF_LEVELS(t->levels - 1) | TF_BIAS(b & 255);
+        f |= TF_MIN((aniso ? 10u : lin ? 6u : 2u) | (mip == D3DTFP_LINEAR)) | TF_LEVELS(t->levels - 1) | TF_BIAS(b & 255);
     }
     n = UNIT + n * UNIT_REGS;
-    set(n + TXFILTER, f);
+    set(n + TXFILTER, f | TF_ANISO(aniso));
     set(n + TXFORMAT, rest_of_format | (DWORD)t->lw << 8 | (DWORD)t->lh << 12);
     set(n + TXOFFSET, card + t->ofs);
 }
@@ -805,6 +808,12 @@ static LPDDRAWI_DDRAWSURFACE_LCL with_handle(const CONTEXT3D *c, DWORD handle)
     return l;
 }
 
+static inline DWORD bits(float f)
+{
+    union { float f; DWORD d; } u = { f };
+    return u.d;
+}
+
 /* brings the registers and vs up to the states; FALSE: no target */
 static BOOL prepare(CONTEXT3D *c)
 {
@@ -872,6 +881,12 @@ static BOOL prepare(CONTEXT3D *c)
     vs.flat = rs[D3DRENDERSTATE_SHADEMODE] == D3DSHADE_FLAT;
     vs.cull = rs[D3DRENDERSTATE_CULLMODE] == D3DCULL_CW ? 1 : rs[D3DRENDERSTATE_CULLMODE] == D3DCULL_CCW ? 2 : 0;
     se = SE_ROUND | SE_FLAT_FIRST | SE_FOG_GOURAUD | SE_COLORS(vs.flat ? 1u : 2u);
+    if (rs[D3DRENDERSTATE_ZBIAS] && z) {
+        const DWORD n = rs[D3DRENDERSTATE_ZBIAS] < 16 ? rs[D3DRENDERSTATE_ZBIAS] : 16;
+        se |= SE_ZBIAS;                 /* nearer by n steps of the slope and of the buffer */
+        set(SLOPE, bits(-(float)n));
+        set(OFFSET, bits(-(float)n / (bytes_of(c->zb) == 4 ? 16777215.0f : 65535.0f)));
+    }
     set(SETUP, se | (vs.cull == 1 ? 0 : SE_CW_SOLID) | (vs.cull == 2 ? 0 : SE_CCW_SOLID));
 
     misc = KEY_UNEQUAL | (rs[D3DRENDERSTATE_ALPHAREF] & 255) | test(rs[D3DRENDERSTATE_ALPHAFUNC]) << 8;
@@ -1133,12 +1148,6 @@ static void lines(DWORD type, const BYTE *v, const WORD *x, DWORD n)
 
 /* ----------------------------------------------------------- commands */
 
-static inline DWORD bits(float f)
-{
-    union { float f; DWORD d; } u = { f };
-    return u.d;
-}
-
 /* Fills with the 3D engine: the only one that knows where the pixels of a
  * depth buffer are, and it can do the target at the same time. rt NULL: only
  * the depth buffer. */
@@ -1244,7 +1253,8 @@ static void clear(CONTEXT3D *c, const D3DHAL_DP2CLEAR *p, DWORD n)
         return;
     }
     if (pf->dwRGBBitCount == 16)
-        color = pf->dwGBitMask == 0x7E0 ? (color >> 8 & 0xF800) | (color >> 5 & 0x7E0) | (color >> 3 & 0x1F)
+        color = pf->dwGBitMask == 0xF0 ? (color >> 16 & 0xF000) | (color >> 12 & 0xF00) | (color >> 8 & 0xF0) | (color >> 4 & 0xF)
+              : pf->dwGBitMask == 0x7E0 ? (color >> 8 & 0xF800) | (color >> 5 & 0x7E0) | (color >> 3 & 0x1F)
                                         : (color >> 16 & 0x8000) | (color >> 9 & 0x7C00) | (color >> 6 & 0x3E0) | (color >> 3 & 0x1F);
     if (in_3d)
         leave_3d();
@@ -1639,7 +1649,7 @@ static void prim_caps(D3DPRIMCAPS *p)
     p->dwSize = sizeof *p;
     p->dwMiscCaps = D3DPMISCCAPS_MASKZ | D3DPMISCCAPS_CULLNONE | D3DPMISCCAPS_CULLCW | D3DPMISCCAPS_CULLCCW;
     p->dwRasterCaps = D3DPRASTERCAPS_DITHER | D3DPRASTERCAPS_ZTEST | D3DPRASTERCAPS_SUBPIXEL | D3DPRASTERCAPS_FOGVERTEX |
-                      D3DPRASTERCAPS_FOGTABLE | D3DPRASTERCAPS_MIPMAPLODBIAS;
+                      D3DPRASTERCAPS_FOGTABLE | D3DPRASTERCAPS_MIPMAPLODBIAS | D3DPRASTERCAPS_ZBIAS | D3DPRASTERCAPS_ANISOTROPY;
     p->dwZCmpCaps = p->dwAlphaCmpCaps = 0xFF;
     p->dwSrcBlendCaps = D3DPBLENDCAPS_ZERO | D3DPBLENDCAPS_ONE | D3DPBLENDCAPS_SRCALPHA | D3DPBLENDCAPS_INVSRCALPHA |
                         D3DPBLENDCAPS_DESTALPHA | D3DPBLENDCAPS_INVDESTALPHA | D3DPBLENDCAPS_DESTCOLOR |
@@ -1656,7 +1666,7 @@ static void prim_caps(D3DPRIMCAPS *p)
         D3DPTFILTERCAPS_NEAREST | D3DPTFILTERCAPS_LINEAR | D3DPTFILTERCAPS_MIPNEAREST | D3DPTFILTERCAPS_MIPLINEAR |
         D3DPTFILTERCAPS_LINEARMIPNEAREST | D3DPTFILTERCAPS_LINEARMIPLINEAR | D3DPTFILTERCAPS_MINFPOINT |
         D3DPTFILTERCAPS_MINFLINEAR | D3DPTFILTERCAPS_MIPFPOINT | D3DPTFILTERCAPS_MIPFLINEAR | D3DPTFILTERCAPS_MAGFPOINT |
-        D3DPTFILTERCAPS_MAGFLINEAR;
+        D3DPTFILTERCAPS_MAGFLINEAR | D3DPTFILTERCAPS_MINFANISOTROPIC;
     p->dwTextureBlendCaps = D3DPTBLENDCAPS_DECAL | D3DPTBLENDCAPS_MODULATE | D3DPTBLENDCAPS_DECALALPHA |
                             D3DPTBLENDCAPS_MODULATEALPHA | D3DPTBLENDCAPS_COPY | D3DPTBLENDCAPS_ADD;
     p->dwTextureAddressCaps = D3DPTADDRESSCAPS_WRAP | D3DPTADDRESSCAPS_MIRROR | D3DPTADDRESSCAPS_CLAMP |
@@ -1701,7 +1711,8 @@ static DWORD WINAPI GetDriverInfo(LPDDHAL_GETDRIVERINFODATA d)
         memset(&c, 0, sizeof c);
         c.dwSize = sizeof c;
         c.dwMinTextureWidth = c.dwMinTextureHeight = 1;
-        c.dwMaxTextureWidth = c.dwMaxTextureHeight = 1024;
+        c.dwMaxTextureWidth = c.dwMaxTextureHeight = 2048;
+        c.dwMaxAnisotropy = 16;
         /* No guard band: with one, win98rw's Direct3D also sends the triangles
          * that lie outside the viewport altogether. On the M1 that cost 12%
          * in 3DMark2000's Game 2. */

@@ -34,10 +34,10 @@ static IDirect3D7 *d3d;
 static int verbose, deep, true_color;
 
 /* one of the two devices, with its own surfaces */
-enum { T565, T1555, T4444, T8888, TLIGHT, TMIPS, TKEYED, TSMALL, NTEX };
+enum { T565, T1555, T4444, T8888, TLIGHT, TMIPS, TKEYED, TSMALL, TSTRIPES, TWIDE, NTEX };
 static struct dev {
     IDirect3DDevice7 *d;
-    IDirectDrawSurface7 *rt, *zb, *tex[NTEX];
+    IDirectDrawSurface7 *rt, *zb, *tex[NTEX], *drawn;
 } hw, sw;
 static IDirect3DDevice7 *dev;
 static struct dev *on;
@@ -103,6 +103,12 @@ static DWORD texel(int kind, int level, DWORD x, DWORD y)
         DWORD g = 255 - bx * 32;
         return ((bx ^ by) & 1 ? 0x80000000 : 0xFF000000) | g << 16 | g << 8 | g;
     }
+    if (kind == TSTRIPES) {                     /* two texels wide: grey in the smaller levels */
+        DWORD g = level > 1 ? 0x80 : x << level & 2 ? 0xF0 : 0x10;
+        return 0xFF000000 | g << 16 | g << 8 | g;
+    }
+    if (kind == TWIDE)                          /* the level is how much smaller the texture is */
+        return 0xFF000000 | (x << level >> 3 & 0xF8) << 16 | (x << level >> 6 & 1) * 0xF000 | (y & 8 ? 0xC0 : 0);
     if (kind == TSMALL)
         return x ^ y ? 0xFFF08040 : 0xFF40C0F0;
     if (kind == TKEYED && k % 3 == 0)
@@ -128,7 +134,9 @@ static HRESULT make_texture(int kind, DWORD caps, DWORD caps2, IDirectDrawSurfac
 {
     const DDPIXELFORMAT *f = &formats[kind < 4 ? kind : kind == TLIGHT ? T4444 : T565];
     IDirectDrawSurface7 *s, *next;
-    DWORD size = kind == TSMALL ? 2 : 64;
+    const DWORD h = kind == TSMALL ? 2 : kind == TWIDE ? 16 : 64;
+    const DWORD w = kind == TWIDE ? caps & DDSCAPS_SYSTEMMEMORY ? 1024 : 2048 : h;
+    const BOOL mips = kind == TMIPS || kind == TSTRIPES;
     static IDirectDrawSurface7 *room[128];
     HRESULT hr;
     int n;
@@ -137,7 +145,7 @@ static HRESULT make_texture(int kind, DWORD caps, DWORD caps2, IDirectDrawSurfac
         caps2 = 0;
     }
     n = caps & DDSCAPS_NONLOCALVIDMEM ? fill_up(room, sizeof room / sizeof *room) : 0;
-    hr = surface(DDSCAPS_TEXTURE | caps, caps2, size, size, f, kind == TMIPS ? 7 : 1, out);
+    hr = surface(DDSCAPS_TEXTURE | caps, caps2, w, h, f, mips ? 7 : 1, out);
     for (int i = 0; i < n; i++)
         IDirectDrawSurface7_Release(room[i]);
     TRY(hr);
@@ -157,7 +165,7 @@ static HRESULT make_texture(int kind, DWORD caps, DWORD caps2, IDirectDrawSurfac
         TRY(IDirectDrawSurface7_Lock(s, NULL, &d, DDLOCK_WAIT, NULL));
         for (DWORD y = 0; y < d.dwHeight; y++)
             for (DWORD x = 0; x < d.dwWidth; x++) {
-                DWORD c = texel(kind, level, x, y);
+                DWORD c = texel(kind, kind == TWIDE ? w == 1024 : level, x, y);
                 DWORD v = field(c >> 16 & 255, f->dwRBitMask) | field(c >> 8 & 255, f->dwGBitMask) | field(c & 255, f->dwBBitMask);
                 BYTE *p = (BYTE *)d.lpSurface + (LONG)y * d.lPitch;
                 if (f->dwRGBAlphaBitMask)
@@ -168,7 +176,7 @@ static HRESULT make_texture(int kind, DWORD caps, DWORD caps2, IDirectDrawSurfac
                     ((DWORD *)p)[x] = v;
             }
         IDirectDrawSurface7_Unlock(s, NULL);
-        if (kind != TMIPS || FAILED(IDirectDrawSurface7_GetAttachedSurface(s, &mip, &next)))
+        if (!mips || FAILED(IDirectDrawSurface7_GetAttachedSurface(s, &mip, &next)))
             next = NULL;
         IDirectDrawSurface7_Release(s);
         s = next;
@@ -200,6 +208,8 @@ static HRESULT open_dev(struct dev *v, const GUID *id, DWORD memory)
     for (int i = 0; i < NTEX; i++)
         TRY(make_texture(i, memory == DDSCAPS_SYSTEMMEMORY ? memory : 0,
                          memory == DDSCAPS_SYSTEMMEMORY ? 0 : DDSCAPS2_TEXTUREMANAGE, &v->tex[i]));
+    if (memory == DDSCAPS_VIDEOMEMORY)
+        TRY(surface(DDSCAPS_TEXTURE | DDSCAPS_3DDEVICE | memory, 0, 128, 64, &formats[T4444], 1, &v->drawn));
     D3DVIEWPORT7 vp = { 0, 0, W, H, 0, 1 };
     return IDirect3DDevice7_SetViewport(v->d, &vp);
 }
@@ -554,6 +564,58 @@ static void s_trilinear(void)
     for (int i = 0, x = 0, s = 100; s >= 8; x += s, s = s * 5 / 8, i++)
         quad((float)x, 0, (float)s, (float)s, .5f, WHITE, WHITE, NONE, NONE);
 }
+static void s_wide(void) { tex(0, TWIDE); plain(); }
+/* pressed together eight times from top to bottom: the stripes must stay.
+ * The software device knows no such filter and draws the largest level. */
+static void s_anisotropic(void)
+{
+    tex(0, TSTRIPES);
+    if (on == &hw) {
+        ts(0, D3DTSS_MINFILTER, D3DTFN_ANISOTROPIC);
+        ts(0, D3DTSS_MAXANISOTROPY, 16);
+        ts(0, D3DTSS_MIPFILTER, D3DTFP_POINT);
+    }
+    for (int y = 0; y < H; y += 8)
+        quad(0, (float)y, 64, 8, .5f, WHITE, WHITE, NONE, NONE);
+}
+/* signs on a slanted wall, cut into other triangles than the wall */
+static void s_zbias(void)
+{
+    const struct vtx wall[4] = { at(0, 0, .1f, 1, 0xFF4060A0, NONE, 0, 0), at(W, 0, .7f, 1, 0xFF4060A0, NONE, 0, 0),
+                                 at(0, H, .3f, 1, 0xFF4060A0, NONE, 0, 0), at(W, H, .9f, 1, 0xFF4060A0, NONE, 0, 0) };
+    draw(D3DPT_TRIANGLESTRIP, wall, 4);
+    rs(D3DRENDERSTATE_ZFUNC, on == &hw ? D3DCMP_LESS : D3DCMP_ALWAYS);
+    rs(D3DRENDERSTATE_ZBIAS, 2);
+    for (int i = 0; i < 6; i++) {
+        const float x = 10 + 40 * (float)i, y = 20 + 10 * (float)(i & 1);
+#define ON_WALL(px, py) at(px, py, .1f + .6f * (px) / W + .2f * (py) / H, 1, 0xFFFFC020, NONE, 0, 0)
+        const struct vtx sign[3] = { ON_WALL(x, y), ON_WALL(x + 33, y + 7), ON_WALL(x + 5, y + 71) };
+        draw(D3DPT_TRIANGLELIST, sign, 3);
+    }
+}
+/* a picture drawn into a texture with 4 bits of alpha, then shown */
+static void s_into_4444(void)
+{
+    if (on == &hw) {
+        D3DVIEWPORT7 small = { 0, 0, 128, 64, 0, 1 }, all = { 0, 0, W, H, 0, 1 };
+        rs(D3DRENDERSTATE_ZENABLE, FALSE);
+        if (FAILED(IDirect3DDevice7_SetRenderTarget(dev, on->drawn, 0)))
+            return;
+        IDirect3DDevice7_SetViewport(dev, &small);
+        IDirect3DDevice7_Clear(dev, 0, NULL, D3DCLEAR_TARGET, 0x80FF8040, 1, 0);
+        quad(32, 0, 64, 64, .5f, 0xFF2040FF, 0xFF2040FF, NONE, NONE);
+        IDirect3DDevice7_SetRenderTarget(dev, on->rt, 0);
+        IDirect3DDevice7_SetViewport(dev, &all);
+        rs(D3DRENDERSTATE_ZENABLE, TRUE);
+        alpha_blend();
+        IDirect3DDevice7_SetTexture(dev, 0, on->drawn);
+        plain();
+    } else {
+        alpha_blend();
+        quad(0, 0, W, H, .5f, 0x88FF8844, 0x88FF8844, NONE, NONE);
+        quad(64, 0, 128, H, .5f, 0xFF2244FF, 0xFF2244FF, NONE, NONE);
+    }
+}
 /* The driver fogs by the depth of the vertices, as the software device of
  * win98rw does; pixel by pixel it would only be the same where the depth
  * does not change. */
@@ -610,7 +672,8 @@ static const struct { const char *name; void (*draw)(void); int off; } scenes[] 
     S(s_specular_argument, 18), S(s_two_add_signed, 24), S(s_three_stages, 30), S(s_stage_without_texture, 18),
     S(s_mirror, 16), S(s_border, 16), S(s_lod_bias, 16), S(s_linear, 18), S(s_trilinear, 24), S(s_stencil, 10),
     S(s_table_linear, 18), S(s_table_exp, 18), S(s_table_exp2, 18), S(s_table_blend, 24),
-    S(s_wire, 40), S(s_lines, 40), S(s_points, 14), S(s_viewport, 14), S(s_affine, 16), S(s_after_blit, 16),
+    S(s_wire, 40), S(s_lines, 40), S(s_points, 14), S(s_viewport, 14), S(s_affine, 16),
+    S(s_wide, 16), S(s_anisotropic, 16), S(s_zbias, 10), S(s_into_4444, 18), S(s_after_blit, 16),
 };
 
 static void defaults(void)
@@ -620,7 +683,7 @@ static void defaults(void)
         { D3DRENDERSTATE_ZWRITEENABLE, TRUE }, { D3DRENDERSTATE_ZFUNC, D3DCMP_LESSEQUAL },
         { D3DRENDERSTATE_ALPHABLENDENABLE, FALSE }, { D3DRENDERSTATE_ALPHATESTENABLE, FALSE },
         { D3DRENDERSTATE_FOGENABLE, FALSE }, { D3DRENDERSTATE_FOGTABLEMODE, D3DFOG_NONE }, { D3DRENDERSTATE_SPECULARENABLE, FALSE }, { D3DRENDERSTATE_COLORKEYENABLE, FALSE },
-        { D3DRENDERSTATE_DITHERENABLE, FALSE }, { D3DRENDERSTATE_SHADEMODE, D3DSHADE_GOURAUD },
+        { D3DRENDERSTATE_DITHERENABLE, FALSE }, { D3DRENDERSTATE_ZBIAS, 0 }, { D3DRENDERSTATE_SHADEMODE, D3DSHADE_GOURAUD },
         { D3DRENDERSTATE_FILLMODE, D3DFILL_SOLID }, { D3DRENDERSTATE_TEXTUREPERSPECTIVE, TRUE },
         { D3DRENDERSTATE_STENCILENABLE, FALSE }, { D3DRENDERSTATE_STENCILREF, 0 }, { D3DRENDERSTATE_STENCILWRITEMASK, 0xFFFFFFFF },
         { D3DRENDERSTATE_STENCILFAIL, D3DSTENCILOP_KEEP }, { D3DRENDERSTATE_TEXTUREFACTOR, 0xFFFFFFFF },
@@ -634,7 +697,7 @@ static void defaults(void)
         ts(n, D3DTSS_ALPHAARG1, D3DTA_TEXTURE); ts(n, D3DTSS_ALPHAARG2, D3DTA_CURRENT);
         ts(n, D3DTSS_ADDRESS, D3DTADDRESS_WRAP); ts(n, D3DTSS_TEXCOORDINDEX, 0);
         ts(n, D3DTSS_MAGFILTER, D3DTFG_POINT); ts(n, D3DTSS_MINFILTER, D3DTFN_POINT); ts(n, D3DTSS_MIPFILTER, D3DTFP_NONE);
-        ts(n, D3DTSS_MIPMAPLODBIAS, 0);
+        ts(n, D3DTSS_MIPMAPLODBIAS, 0); ts(n, D3DTSS_MAXANISOTROPY, 1);
     }
 }
 

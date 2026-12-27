@@ -879,15 +879,29 @@ static int third(const SURF *t, const DWORD *stage, int n)
  * with up to three pairs of coordinates; any others are put together one by
  * one. The units take their sets as the stages say, unless there are third
  * coordinates or more than three sets: then each unit has a set of its own. */
-static void vertices(const CONTEXT3D *c)
+static void vertices(const CONTEXT3D *c, SURF *const *t)
 {
     static const BYTE dwords[4] = { 2, 3, 4, 1 };
+    static DWORD last_fvf, last_stride;         /* what vs was made for, if it depends on them alone */
+    static BOOL last_fog;
     const DWORD *rs = c->rs;
+    const BOOL fog = rs[D3DRENDERSTATE_FOGENABLE] && rs[D3DRENDERSTATE_FOGTABLEMODE] != D3DFOG_NONE;
     const int sets = (int)(fvf >> 8 & 15) < 8 ? (int)(fvf >> 8 & 15) : 8;
-    const SURF *t[UNITS] = { NULL };
     int at = 4, set_at[8] = { 0 }, size[8], given = sets < UNITS ? sets : UNITS, used = 0;
+    const BOOL pairs = !(fvf >> 16) && sets <= UNITS;   /* nearly always */
     BOOL own = FALSE;
 
+    if (pairs) {
+        for (int n = 0; n < UNITS; n++) {
+            const DWORD from = c->tss[n][D3DTSS_TEXCOORDINDEX] & 0xFFFF;
+            vs.route[n] = (BYTE)(from < (DWORD)sets ? from : 0);
+        }
+        if (last_fvf == fvf && last_stride == stride && last_fog == fog)
+            return;
+    }
+    last_fvf = pairs ? fvf : 0;
+    last_stride = stride;
+    last_fog = fog;
     vs.format = VF_XYZW;
     vs.whole = !(fvf & D3DFVF_RESERVED1);
     if (fvf & D3DFVF_RESERVED1)
@@ -907,11 +921,10 @@ static void vertices(const CONTEXT3D *c)
         size[i] = dwords[fvf >> (16 + 2 * i) & 3];
         at += size[i];
     }
-    for (int n = 0; n < UNITS && c->tss[n][D3DTSS_COLOROP] != D3DTOP_DISABLE; n++) {
+    for (int n = 0; !pairs && n < UNITS && c->tss[n][D3DTSS_COLOROP] != D3DTOP_DISABLE; n++) {
         const DWORD from = c->tss[n][D3DTSS_TEXCOORDINDEX] & 0xFFFF;
         const int i = from < (DWORD)sets ? (int)from : 0;
         used = n + 1;
-        t[n] = sets ? texture(c, n) : NULL;
         vs.route[n] = (BYTE)i;
         if (t[n] && (i >= UNITS || third(t[n], c->tss[n], size[i])))
             own = TRUE;
@@ -919,7 +932,8 @@ static void vertices(const CONTEXT3D *c)
     if (own)
         given = used;
     vs.size = 5;
-    memset(vs.st, 0, sizeof vs.st);
+    for (int n = given; n < UNITS; n++)
+        vs.st[n][0] = 0;
     for (int n = 0, next = set_at[0]; n < given; n++) {
         const int i = own ? vs.route[n] : n, q = own && t[n] ? third(t[n], c->tss[n], size[i]) : 0;
         vs.st[n][0] = (BYTE)set_at[i];
@@ -934,7 +948,7 @@ static void vertices(const CONTEXT3D *c)
             vs.route[n] = (BYTE)n;
     }
     vs.format |= VF_COLOR;
-    vs.table_fog = rs[D3DRENDERSTATE_FOGENABLE] && rs[D3DRENDERSTATE_FOGTABLEMODE] != D3DFOG_NONE;
+    vs.table_fog = fog;
     if (vs.table_fog) {
         vs.format |= VF_SPECULAR;
         vs.whole = FALSE;
@@ -977,7 +991,7 @@ static BOOL prepare(CONTEXT3D *c)
     DWORD pp = PP_SCISSOR, rb = RB_ZBLOCK16 | RB_PLANE_MASK, misc, zs = 0, se;
     int x0, y0, x1, y1, used = 0;
     const int sets = (int)(fvf >> 8 & 15);
-    SURF *only = NULL;
+    SURF *only = NULL, *tex[UNITS] = { NULL };
 
     if (!drawable(c->rt))
         return FALSE;
@@ -1031,7 +1045,9 @@ static BOOL prepare(CONTEXT3D *c)
         }
     }
 
-    vertices(c);
+    for (int n = 0; n < UNITS && c->tss[n][D3DTSS_COLOROP] != D3DTOP_DISABLE; n++)
+        tex[n] = sets ? texture(c, n) : NULL;
+    vertices(c, tex);
     vs.flat = rs[D3DRENDERSTATE_SHADEMODE] == D3DSHADE_FLAT;
     vs.cull = rs[D3DRENDERSTATE_CULLMODE] == D3DCULL_CW ? 1 : rs[D3DRENDERSTATE_CULLMODE] == D3DCULL_CCW ? 2 : 0;
     se = SE_ROUND | SE_FLAT_FIRST | SE_FOG_GOURAUD | SE_COLORS(vs.flat ? 1u : 2u);
@@ -1057,7 +1073,7 @@ static BOOL prepare(CONTEXT3D *c)
     for (int n = 0; n < UNITS; n++) {
         const DWORD *s = c->tss[n];
         const int r = UNIT + n * UNIT_REGS;
-        SURF *t = sets ? texture(c, n) : NULL;
+        SURF *t = tex[n];
         if (s[D3DTSS_COLOROP] == D3DTOP_DISABLE) {
             if (n)
                 break;
@@ -1180,7 +1196,16 @@ ALWAYS DWORD *copy_one(DWORD *o, const BYTE *v)
 static DWORD *copy(DWORD *o, const BYTE *v, const WORD *x, DWORD n)
 {
     const DWORD size = stride;
-    if (x) {
+    if (x && vs.whole) {
+        const DWORD dwords = vs.size;
+        for (; n; n--, x++) {
+            const DWORD *p = (const DWORD *)(v + *x * size);
+            o[0] = p[0]; o[1] = p[1]; o[2] = p[2]; o[3] = p[3]; o[4] = p[4];
+            for (DWORD i = 5; i < dwords; i++)
+                o[i] = p[i];
+            o += dwords;
+        }
+    } else if (x) {
         for (; n; n--, x++)
             o = copy_one(o, v + *x * size);
     } else if (vs.whole) {

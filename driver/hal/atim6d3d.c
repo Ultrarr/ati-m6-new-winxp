@@ -55,6 +55,11 @@ typedef struct { DWORD dwReserved, dwMagic, dwType, dwExpectedSize; } INFO2;
 #define FOR_TARGETS             0x018   /* with a screen of another format, or the same */
 #define FOR_DEPTH               0x0C0   /* with a target of any size of pixels */
 #define FOR_SCREENS             0xC00   /* and accelerated there */
+#define MAX_POINT               256
+#define POINT_SIZE              154     /* D3DRS_POINTSIZE and its neighbours; floats but the third */
+#define POINT_LEAST             155
+#define POINT_SPRITES           156
+#define POINT_MOST              166
 #define COLOR_WRITES            168     /* D3DRS_COLORWRITEENABLE: red 1, green 2, blue 4, alpha 8 */
 typedef struct {
     DWORD DeviceType, AdapterOrdinal, Caps, Caps2, Caps3, PresentationIntervals, CursorCaps, DevCaps, PrimitiveMiscCaps,
@@ -176,6 +181,8 @@ void *memcpy(void *d, const void *s, size_t n)
 
 /* bits of a texel; the compressed ones have blocks of 4 x 4 */
 typedef struct { DWORD bits, a, r, g, b, chip, fourcc, d3d8; } FORMAT;
+#define GREY    32              /* one number for all three colours; not for the chip */
+#define CHIP_I8 16              /* the chip's 0, which stands for no texture here */
 static const FORMAT texture_formats[] = {
     { 16, 0,          0xF800,   0x07E0, 0x001F, 4, 0, 23 },
     { 16, 0,          0x7C00,   0x03E0, 0x001F, 3, 0, 24 },
@@ -189,8 +196,14 @@ static const FORMAT texture_formats[] = {
     { 8, 1, 0, 0, 0, 14, MAKEFOURCC('D', 'X', 'T', '3'), 0 },
     { 8, 1, 0, 0, 0, 15, MAKEFOURCC('D', 'X', 'T', '4'), 0 },
     { 8, 1, 0, 0, 0, 15, MAKEFOURCC('D', 'X', 'T', '5'), 0 },
+    /* These only DirectX 8 is told of: DDRAW of Windows 98 creates such
+     * textures, but does not copy to them from system memory. */
+    { 8,  0,          0xFF, 0, 0, CHIP_I8 | GREY, 0, 50 },
+    { 8,  0xFF,       0,    0, 0, CHIP_I8 | GREY, 0, 28 },
+    { 16, 0xFF00,     0xFF, 0, 0, 1 | GREY, 0, 51 },
 };
 #define NFORMATS (sizeof texture_formats / sizeof *texture_formats)
+#define NOLD (NFORMATS - 3)             /* those of the older interfaces */
 
 /* the depth formats, by D3DFORMAT: D16, D24S8, D24X8 */
 static const struct { DWORD d3d8, bits, mask, stencil; } depth_formats[] = {
@@ -207,8 +220,12 @@ static void describe_format(DDPIXELFORMAT *p, const FORMAT *f)
         p->dwFourCC = f->fourcc;
         return;
     }
-    p->dwFlags = DDPF_RGB | (f->a ? DDPF_ALPHAPIXELS : 0);
     p->dwRGBBitCount = f->bits;
+    if (f->chip & GREY && !f->r) {
+        p->dwFlags = DDPF_ALPHA;        /* its depth is where the others have their bits */
+        return;
+    }
+    p->dwFlags = (f->chip & GREY ? DDPF_LUMINANCE : DDPF_RGB) | (f->a ? DDPF_ALPHAPIXELS : 0);
     p->dwRBitMask = f->r;
     p->dwGBitMask = f->g;
     p->dwBBitMask = f->b;
@@ -254,10 +271,16 @@ static const FORMAT *find_format(const DDPIXELFORMAT *p)
                 return &texture_formats[i];
         return NULL;
     }
-    if (!(p->dwFlags & DDPF_RGB) || p->dwFlags & (DDPF_FOURCC | DDPF_PALETTEINDEXED8 | DDPF_ZBUFFER))
+    if (p->dwFlags & (DDPF_PALETTEINDEXED8 | DDPF_ZBUFFER))
+        return NULL;
+    if (p->dwFlags & DDPF_ALPHA)
+        return p->dwAlphaBitDepth == 8 ? &texture_formats[NOLD + 1] : NULL;
+    if (!(p->dwFlags & (DDPF_RGB | DDPF_LUMINANCE)))
         return NULL;
     for (DWORD i = 0; i < NFORMATS; i++) {
         const FORMAT *f = &texture_formats[i];
+        if (!(p->dwFlags & DDPF_LUMINANCE) != !(f->chip & GREY))
+            continue;
         if (f->bits == p->dwRGBBitCount && f->r == p->dwRBitMask && f->g == p->dwGBitMask && f->b == p->dwBBitMask &&
             f->a == (p->dwFlags & DDPF_ALPHAPIXELS ? p->dwRGBAlphaBitMask : 0))
             return f;
@@ -286,7 +309,7 @@ const DDPIXELFORMAT *format_of(LPDDRAWI_DDRAWSURFACE_LCL s)
 static DWORD target_format(const DDPIXELFORMAT *p)
 {
     const FORMAT *f = find_format(p);
-    return !f || f->chip == 2 || f->fourcc ? 0 : f->chip == 5 ? 15 : f->chip;
+    return !f || f->chip == 2 || f->chip & GREY || f->fourcc ? 0 : f->chip == 5 ? 15 : f->chip;
 }
 
 /* Depth buffers have 16 bits, or 24 and perhaps 8 of stencil on top. */
@@ -337,6 +360,7 @@ typedef struct {
     LPDDRAWI_DDRAWSURFACE_LCL lcl;
     BYTE chip;                  /* the texture format; 0: no texture for the chip */
     BYTE alpha;                 /* the format has alpha */
+    BYTE black;                 /* and nothing else */
     BYTE lw, lh;                /* log2 of width and height */
     BYTE levels;                /* that the chip can use */
     BYTE cube;                  /* it has faces: only their largest levels are used */
@@ -450,6 +474,7 @@ static void describe(SURF *s, LPDDRAWI_DDRAWSURFACE_LCL l)
     s->lw = (BYTE)log2_of(w);
     s->lh = (BYTE)log2_of(h);
     s->alpha = f->a != 0;
+    s->black = s->alpha && !f->r && !f->fourcc;
     s->ofs = end = l->lpGbl->fpVidMem - m6->fb_lin;
     if (end & 31)
         return;
@@ -464,7 +489,7 @@ static void describe(SURF *s, LPDDRAWI_DDRAWSURFACE_LCL l)
     if (s->cube && w != h)
         return;
     if (s->levels)
-        s->chip = (BYTE)f->chip;
+        s->chip = (BYTE)(f->chip & ~GREY);
 }
 
 static struct context3d *owner; /* whose states the registers hold */
@@ -613,6 +638,7 @@ static DWORD WINAPI ContextCreate(LPD3DHAL_CONTEXTCREATEDATA d)
     c->rs[D3DRENDERSTATE_STENCILFAIL] = c->rs[D3DRENDERSTATE_STENCILZFAIL] = c->rs[D3DRENDERSTATE_STENCILPASS] = D3DSTENCILOP_KEEP;
     c->rs[D3DRENDERSTATE_STENCILFUNC] = D3DCMP_ALWAYS;
     c->rs[COLOR_WRITES] = 15;
+    c->rs[POINT_SIZE] = 0x3F800000;
     c->dx8 = d->dwhContext == 4;        /* the runtime's version comes where the handle goes */
     c->rs[D3DRENDERSTATE_STENCILMASK] = c->rs[D3DRENDERSTATE_STENCILWRITEMASK] = 0xFFFFFFFF;
     for (int s = 0; s < UNITS; s++) {
@@ -884,6 +910,12 @@ static DWORD source(DWORD arg, int stage)
     return s;
 }
 
+/* an argument of a colour, when the stage's texture has none: black */
+static DWORD no_colour(DWORD s, int stage)
+{
+    return (s & 31) == FROM_TEXTURE + 2 * (DWORD)stage ? FROM_ZERO | (s & FROM_INVERTED) : s;
+}
+
 static DWORD unit(DWORD how, DWORD a, DWORD b, DWORD c, BOOL alpha)
 {
     DWORD r = how | TB_CLAMP | (a & FROM_INVERTED ? 1u << 15 : 0) | (b & FROM_INVERTED ? 1u << 16 : 0) |
@@ -897,7 +929,11 @@ static DWORD unit(DWORD how, DWORD a, DWORD b, DWORD c, BOOL alpha)
 static DWORD operation(DWORD op, DWORD arg0, DWORD arg1, DWORD arg2, int stage, const SURF *t, BOOL alpha)
 {
     const DWORD current = stage ? FROM_CURRENT : FROM_DIFFUSE;
-    DWORD a = source(arg1, stage), b = source(arg2, stage), by;
+    const DWORD one = source(arg1, stage), two = source(arg2, stage), third = source(arg0, stage);
+    const BOOL black = !alpha && t && t->black;         /* the chip gives the alpha for the colours too */
+    const DWORD a = black ? no_colour(one, stage) : one, b = black ? no_colour(two, stage) : two,
+                c = black ? no_colour(third, stage) : third;
+    DWORD by;
     const BOOL uses1 = (arg1 & D3DTA_SELECTMASK) == D3DTA_TEXTURE, uses2 = (arg2 & D3DTA_SELECTMASK) == D3DTA_TEXTURE;
 
     if (op == ALPHA_OLD)
@@ -922,12 +958,12 @@ static DWORD operation(DWORD op, DWORD arg0, DWORD arg1, DWORD arg2, int stage, 
     case D3DTOP_BLENDTEXTUREALPHA:   by = FROM_TEXTURE + 2 * (DWORD)stage; break;
     case D3DTOP_BLENDTEXTUREALPHAPM:
         return unit(TB_ADD, b, (FROM_TEXTURE + 2 * (DWORD)stage) | FROM_ALPHA | FROM_INVERTED, a, alpha);
-    case D3DTOP_MODULATEALPHA_ADDCOLOR:    return unit(TB_ADD, a | FROM_ALPHA, b, a, alpha);
-    case D3DTOP_MODULATECOLOR_ADDALPHA:    return unit(TB_ADD, a, b, a | FROM_ALPHA, alpha);
-    case D3DTOP_MODULATEINVALPHA_ADDCOLOR: return unit(TB_ADD, (a | FROM_ALPHA) ^ FROM_INVERTED, b, a, alpha);
-    case D3DTOP_MODULATEINVCOLOR_ADDALPHA: return unit(TB_ADD, a ^ FROM_INVERTED, b, a | FROM_ALPHA, alpha);
-    case OP_MULTIPLYADD:      return unit(TB_ADD, a, b, source(arg0, stage), alpha);
-    case OP_LERP:             return unit(TB_BLEND, b, a, source(arg0, stage), alpha);
+    case D3DTOP_MODULATEALPHA_ADDCOLOR:    return unit(TB_ADD, one | FROM_ALPHA, b, a, alpha);
+    case D3DTOP_MODULATECOLOR_ADDALPHA:    return unit(TB_ADD, a, b, one | FROM_ALPHA, alpha);
+    case D3DTOP_MODULATEINVALPHA_ADDCOLOR: return unit(TB_ADD, (one | FROM_ALPHA) ^ FROM_INVERTED, b, a, alpha);
+    case D3DTOP_MODULATEINVCOLOR_ADDALPHA: return unit(TB_ADD, a ^ FROM_INVERTED, b, one | FROM_ALPHA, alpha);
+    case OP_MULTIPLYADD:      return unit(TB_ADD, a, b, c, alpha);
+    case OP_LERP:             return unit(TB_BLEND, b, a, c, alpha);
     default:                  return unit(TB_ADD, a, b, FROM_ZERO, alpha);
     }
     return unit(TB_BLEND, b, a, by | FROM_ALPHA, alpha);
@@ -987,7 +1023,7 @@ static BOOL retexture(const CONTEXT3D *c)
 {
     const SURF *old = bound;
     SURF *t;
-    if (!old || texels_changed || !(t = texture(c, 0)) || t->chip != old->chip || t->alpha != old->alpha || t->cube)
+    if (!old || texels_changed || !(t = texture(c, 0)) || t->chip != old->chip || t->alpha != old->alpha || t->black != old->black || t->cube)
         return FALSE;
     place_texture(0, c, t, held[UNIT + TXFORMAT] & ~SIZE_BITS);
     bound = t;
@@ -1012,10 +1048,11 @@ static void vertices(const CONTEXT3D *c, SURF *const *t)
 {
     static const BYTE dwords[4] = { 2, 3, 4, 1 };
     static DWORD last_fvf, last_stride;         /* what vs was made for, if it depends on them alone */
-    static BOOL last_fog;
+    static BOOL last_fog, last_sprites;
     const DWORD *rs = c->rs;
     const BOOL fog = rs[D3DRENDERSTATE_FOGENABLE] && rs[D3DRENDERSTATE_FOGTABLEMODE] != D3DFOG_NONE;
     const int sets = (int)(fvf >> 8 & 15) < 8 ? (int)(fvf >> 8 & 15) : 8;
+    const BOOL sprites = rs[POINT_SPRITES] && !sets;    /* points() gives them coordinates */
     int at = 4, set_at[8] = { 0 }, size[8], given = sets < UNITS ? sets : UNITS, used = 0;
     const BOOL pairs = !(fvf >> 16) && sets <= UNITS;   /* nearly always */
     BOOL own = FALSE;
@@ -1025,12 +1062,13 @@ static void vertices(const CONTEXT3D *c, SURF *const *t)
             const DWORD from = c->tss[n][D3DTSS_TEXCOORDINDEX] & 0xFFFF;
             vs.route[n] = (BYTE)(from < (DWORD)sets ? from : 0);
         }
-        if (last_fvf == fvf && last_stride == stride && last_fog == fog)
+        if (last_fvf == fvf && last_stride == stride && last_fog == fog && last_sprites == sprites)
             return;
     }
     last_fvf = pairs ? fvf : 0;
     last_stride = stride;
     last_fog = fog;
+    last_sprites = sprites;
     vs.format = VF_XYZW;
     vs.whole = !(fvf & D3DFVF_RESERVED1);
     if (fvf & D3DFVF_RESERVED1)
@@ -1075,6 +1113,13 @@ static void vertices(const CONTEXT3D *c, SURF *const *t)
         next += q ? 3 : 2;
         if (own)
             vs.route[n] = (BYTE)n;
+    }
+    if (sprites) {
+        vs.st[0][0] = vs.st[0][1] = 1;
+        vs.st[0][2] = 0;
+        vs.format |= VF_ST[0];
+        vs.size += 2;
+        vs.whole = FALSE;
     }
     vs.format |= VF_COLOR;
     vs.table_fog = fog;
@@ -1187,7 +1232,7 @@ static BOOL prepare(CONTEXT3D *c)
     }
 
     for (int n = 0; n < UNITS && c->tss[n][D3DTSS_COLOROP] != D3DTOP_DISABLE; n++)
-        tex[n] = sets ? texture(c, n) : NULL;
+        tex[n] = sets || rs[POINT_SPRITES] ? texture(c, n) : NULL;
     vertices(c, tex);
     vs.flat = rs[D3DRENDERSTATE_SHADEMODE] == D3DSHADE_FLAT;
     vs.cull = rs[D3DRENDERSTATE_CULLMODE] == D3DCULL_CW ? 1 : rs[D3DRENDERSTATE_CULLMODE] == D3DCULL_CCW ? 2 : 0;
@@ -1228,13 +1273,13 @@ static BOOL prepare(CONTEXT3D *c)
         }
         pp |= PP_BLEND(n);
         if (t) {
-            DWORD f = t->chip | (t->alpha ? TX_ALPHA : 0) | TX_ROUTE(vs.route[n]) |
+            DWORD f = (t->chip & 15) | (t->alpha ? TX_ALPHA : 0) | TX_ROUTE(vs.route[n]) |
                       (rs[D3DRENDERSTATE_TEXTUREPERSPECTIVE] ? TX_PERSPECTIVE : 0);
             pp |= PP_TEX(n);
             if (!n && rs[D3DRENDERSTATE_COLORKEYENABLE] && t->lcl && t->lcl->dwFlags & DDRAWISURF_HASCKEYSRCBLT) {
                 f |= TX_KEY;
                 set(KEYCLR, t->lcl->ddckCKSrcBlt.dwColorSpaceLowValue);
-                set(KEYMASK, t->chip == 6 ? 0xFFFFFF : t->chip == 2 ? 0xFF : 0xFFFF);
+                set(KEYMASK, t->chip == 6 ? 0xFFFFFF : t->chip == 2 || t->chip == CHIP_I8 ? 0xFF : 0xFFFF);
             }
             if (s[D3DTSS_ADDRESSU] == D3DTADDRESS_BORDER || s[D3DTSS_ADDRESSV] == D3DTADDRESS_BORDER)
                 set(r + TXBORDER, s[D3DTSS_BORDERCOLOR]);
@@ -1391,6 +1436,55 @@ static void emit(DWORD type, const BYTE *v, const WORD *x, DWORD n)
         if (at >= n)
             return;
         at -= again;
+    }
+}
+
+static float number(DWORD v) { union { DWORD d; float f; } x = { v }; return x.f; }
+
+/* n points. Those of one pixel the chip draws; of the others it knows
+ * nothing, so they are squares of two triangles, which no culling hides. */
+static void points(const BYTE *v, const WORD *x, DWORD n)
+{
+    static const BYTE order[2][6] = { { 0, 1, 2, 1, 3, 2 }, { 0, 2, 1, 1, 2, 3 } };     /* clockwise, and not */
+    const DWORD *rs = owner->rs;
+    const float least = number(rs[POINT_LEAST]), most = number(rs[POINT_MOST]);
+    const BOOL own_size = owner->dx8 && fvf & D3DFVF_RESERVED1, sprites = rs[POINT_SPRITES] != 0;
+    const BYTE *turn = order[vs.cull == 2 ? 0 : vs.cull];
+
+    if (!own_size && !sprites && number(rs[POINT_SIZE]) <= 1) {
+        emit(POINT_LIST, v, x, n);
+        return;
+    }
+    for (DWORD i = 0; i < n; i++) {
+        const BYTE *p = v + (x ? x[i] : i) * stride;
+        float size = number(own_size ? ((const DWORD *)p)[4] : rs[POINT_SIZE]);
+        DWORD corner[4][5 + 1 + 3 * UNITS], *o;
+        if (size < least)
+            size = least;
+        if (most > 0 && size > most)
+            size = most;
+        if (!(size > 0))
+            continue;
+        if (size > MAX_POINT)
+            size = MAX_POINT;
+        for (int k = 0; k < 4; k++) {
+            DWORD *d = corner[k];
+            const float right = (float)(k & 1), down = (float)(k >> 1);
+            copy_one(d, p);
+            d[0] = bits(((const TLV *)p)->x + (right - .5f) * size);
+            d[1] = bits(((const TLV *)p)->y + (down - .5f) * size);
+            d += vs.format & VF_SPECULAR ? 6 : 5;
+            for (int u = 0; sprites && u < UNITS && vs.st[u][0]; u++) {
+                *d++ = bits(right);
+                *d++ = bits(down);
+                if (vs.st[u][2])
+                    *d++ = bits(1);
+            }
+        }
+        o = begin(TRIANGLES, 6);
+        for (int k = 0; k < 6; k++, o += vs.size)
+            memcpy(o, corner[turn[k]], vs.size * 4);
+        out = o;
     }
 }
 
@@ -1786,7 +1880,7 @@ static void primitives(DWORD type, const BYTE *v, const WORD *x, DWORD n)
     if (vs.nothing || !n)
         return;
     switch (type) {
-    case D3DPT_POINTLIST:     emit(POINT_LIST, v, x, n); break;
+    case D3DPT_POINTLIST:     points(v, x, n); break;
     case D3DPT_LINELIST:      lines(LINES, v, x, n); break;
     case D3DPT_LINESTRIP:     lines(LINE_STRIP, v, x, n); break;
     case D3DPT_TRIANGLELIST:  surface(TRIANGLES, v, x, n); break;
@@ -1937,7 +2031,7 @@ static DWORD draw(LPD3DHAL_DRAWPRIMITIVES2DATA d)
             READY()
             for (i = 0; i < n; i++, q += 4)
                 if (!vs.nothing && ((const WORD *)q)[0])
-                    emit(POINT_LIST, V(((const WORD *)q)[1]), NULL, ((const WORD *)q)[0]);
+                    points(V(((const WORD *)q)[1]), NULL, ((const WORD *)q)[0]);
             break;
         case D3DDP2OP_LINELIST:
             READY()
@@ -2141,7 +2235,7 @@ static DWORD WINAPI ValidateTextureStageState(LPD3DHAL_VALIDATETEXTURESTAGESTATE
 
 /* --------------------------------------------------------------- caps */
 
-static DDSURFACEDESC formats[NFORMATS];
+static DDSURFACEDESC formats[NOLD];
 static D3DHAL_GLOBALDRIVERDATA global;
 static D3DHAL_CALLBACKS callbacks;
 
@@ -2212,10 +2306,10 @@ static void caps8(CAPS8 *c)
     c->MaxAnisotropy = 16;
     c->MaxVertexW = 1e10f;
     c->StencilCaps = 0xFF;
-    c->FVFCaps = 8;
+    c->FVFCaps = 8 | 0x100000;          /* PSIZE */
     c->TextureOpCaps = OPERATIONS | 0x3000000;                  /* MULTIPLYADD, LERP */
     c->MaxTextureBlendStages = c->MaxSimultaneousTextures = UNITS;
-    c->MaxPointSize = 1;
+    c->MaxPointSize = MAX_POINT;
     c->MaxPrimitiveCount = c->MaxVertexIndex = 0xFFFF;
     c->MaxStreams = 1;
     c->MaxStreamStride = 255;
@@ -2232,7 +2326,7 @@ static BOOL format8(DWORD i, DDPIXELFORMAT *p)
         DDPIXELFORMAT old;
         describe_format(&old, f);
         p->dwFourCC = f->fourcc ? f->fourcc : f->d3d8;
-        p->dwRBitMask = FOR_TEXTURES | (f->fourcc ? 0 : FOR_CUBES) | (target_format(&old) ? FOR_TARGETS : 0) |
+        p->dwRBitMask = FOR_TEXTURES | (f->fourcc || f->chip & GREY ? 0 : FOR_CUBES) | (target_format(&old) ? FOR_TARGETS : 0) |
                         (p->dwFourCC == 22 || p->dwFourCC == 23 ? FOR_SCREENS : 0);
         return TRUE;
     }
@@ -2338,7 +2432,7 @@ void d3d_init(M6CB32 *cb)
     in_3d = 0;
     owner = NULL;
     texels_change();
-    for (DWORD i = 0; i < NFORMATS; i++) {
+    for (DWORD i = 0; i < NOLD; i++) {
         const FORMAT *f = &texture_formats[i];
         DDSURFACEDESC *s = &formats[i];
         s->dwSize = sizeof *s;
@@ -2370,7 +2464,7 @@ void d3d_init(M6CB32 *cb)
     prim_caps(&global.hwCaps.dpcTriCaps);
     global.hwCaps.dwDeviceRenderBitDepth = DDBD_16 | DDBD_32;
     global.hwCaps.dwDeviceZBufferBitDepth = DDBD_16 | DDBD_32;
-    global.dwNumTextureFormats = NFORMATS;
+    global.dwNumTextureFormats = NOLD;
     global.lpTextureFormats = formats;
     callbacks.dwSize = sizeof callbacks;
     callbacks.ContextCreate = ContextCreate;

@@ -901,7 +901,7 @@ static SURF *texture(const CONTEXT3D *c, int stage)
     return t && t->chip ? t : NULL;
 }
 
-static BYTE unit_of[UNITS];     /* the stages' textures; the arithmetic stays in the unit of the stage's number */
+static BYTE unit_of[UNITS] = { 0, 1, 2 };   /* the stages' textures; the arithmetic stays in the unit of the stage's number */
 
 /* where the unit takes an argument of a stage from */
 static DWORD source(DWORD arg, int stage)
@@ -946,9 +946,12 @@ static DWORD unit(DWORD how, DWORD a, DWORD b, DWORD c, BOOL alpha)
 static DWORD operation(DWORD op, DWORD arg0, DWORD arg1, DWORD arg2, int stage, const SURF *t, BOOL alpha)
 {
     const DWORD current = stage ? FROM_CURRENT : FROM_DIFFUSE;
-    const BOOL shifts = t && t->chip == DUDV;
-    const DWORD one = shifts ? no_alpha(source(arg1, stage), stage) : source(arg1, stage),
-                two = shifts ? no_alpha(source(arg2, stage), stage) : source(arg2, stage), third = source(arg0, stage);
+    DWORD one = source(arg1, stage), two = source(arg2, stage);
+    const DWORD third = source(arg0, stage);
+    if (t && t->chip == DUDV) {
+        one = no_alpha(one, stage);
+        two = no_alpha(two, stage);
+    }
     const BOOL black = !alpha && t && t->black;         /* the chip gives the alpha for the colours too */
     const DWORD a = black ? no_colour(one, stage) : one, b = black ? no_colour(two, stage) : two,
                 c = black ? no_colour(third, stage) : third;
@@ -986,6 +989,27 @@ static DWORD operation(DWORD op, DWORD arg0, DWORD arg1, DWORD arg2, int stage, 
     default:                  return unit(TB_ADD, a, b, FROM_ZERO, alpha);
     }
     return unit(TB_BLEND, b, a, by | FROM_ALPHA, alpha);
+}
+
+/* Both operations of a stage. Most often they are those of the last time. */
+static void place_operations(int n, const DWORD *s, const SURF *t)
+{
+    static struct { DWORD kind, args[8], color, alpha; } last[UNITS];
+    const DWORD kind = 16u | (t ? 1u | (DWORD)t->alpha << 1 | (DWORD)t->black << 2 | (t->chip == DUDV ? 8u : 0) : 0) |
+                       (DWORD)unit_of[n] << 8;
+    DWORD *a = last[n].args;
+    if (last[n].kind != kind || a[0] != s[D3DTSS_COLOROP] || a[1] != s[D3DTSS_COLORARG1] || a[2] != s[D3DTSS_COLORARG2] ||
+        a[3] != s[D3DTSS_ALPHAOP] || a[4] != s[D3DTSS_ALPHAARG1] || a[5] != s[D3DTSS_ALPHAARG2] || a[6] != s[COLORARG0] ||
+        a[7] != s[ALPHAARG0]) {
+        last[n].kind = kind;
+        a[0] = s[D3DTSS_COLOROP], a[1] = s[D3DTSS_COLORARG1], a[2] = s[D3DTSS_COLORARG2];
+        a[3] = s[D3DTSS_ALPHAOP], a[4] = s[D3DTSS_ALPHAARG1], a[5] = s[D3DTSS_ALPHAARG2];
+        a[6] = s[COLORARG0], a[7] = s[ALPHAARG0];
+        last[n].color = operation(a[0], a[6], a[1], a[2], n, t, FALSE);
+        last[n].alpha = operation(a[3], a[7], a[4], a[5], n, t, TRUE);
+    }
+    set(UNIT + n * UNIT_REGS + TXCBLEND, last[n].color);
+    set(UNIT + n * UNIT_REGS + TXABLEND, last[n].alpha);
 }
 
 static DWORD clamping(DWORD address)
@@ -1251,9 +1275,10 @@ static BOOL prepare(CONTEXT3D *c)
     LPDDRAWI_DDRAWSURFACE_GBL g, z = c->zb ? c->zb->lpGbl : NULL;
     const DDPIXELFORMAT *pf;
     DWORD pp = PP_SCISSOR, rb = RB_ZBLOCK16 | RB_PLANE_MASK, misc, zs = 0, se;
-    int x0, y0, x1, y1, used = 0, bump;
+    int x0, y0, x1, y1, used = 0, bump = -1;
+    BOOL shifts = unit_of[0] != 0 || unit_of[1] != 1;
     const int sets = (int)(fvf >> 8 & 15);
-    SURF *only = NULL, *tex[UNITS] = { NULL };
+    SURF *only = NULL, *tex[UNITS];
 
     if (!drawable(c->rt))
         return FALSE;
@@ -1313,9 +1338,13 @@ static BOOL prepare(CONTEXT3D *c)
         }
     }
 
-    for (int n = 0; n < UNITS && c->tss[n][D3DTSS_COLOROP] != D3DTOP_DISABLE; n++)
+    tex[0] = tex[1] = tex[2] = NULL;
+    for (int n = 0; n < UNITS && c->tss[n][D3DTSS_COLOROP] != D3DTOP_DISABLE; n++) {
         tex[n] = sets || rs[POINT_SPRITES] ? texture(c, n) : NULL;
-    bump = bump_stage(c, tex);
+        shifts |= tex[n] && tex[n]->chip == DUDV;
+    }
+    if (shifts)
+        bump = bump_stage(c, tex);
     vertices(c, tex);
     vs.flat = rs[D3DRENDERSTATE_SHADEMODE] == D3DSHADE_FLAT;
     vs.cull = rs[D3DRENDERSTATE_CULLMODE] == D3DCULL_CW ? 1 : rs[D3DRENDERSTATE_CULLMODE] == D3DCULL_CCW ? 2 : 0;
@@ -1350,8 +1379,7 @@ static BOOL prepare(CONTEXT3D *c)
             set(r + TXCBLEND, unit(TB_ADD, FROM_ZERO, FROM_ZERO, FROM_DIFFUSE, FALSE));
             set(r + TXABLEND, unit(TB_ADD, FROM_ZERO, FROM_ZERO, FROM_DIFFUSE, TRUE));
         } else {
-            set(r + TXCBLEND, operation(s[D3DTSS_COLOROP], s[COLORARG0], s[D3DTSS_COLORARG1], s[D3DTSS_COLORARG2], n, t, FALSE));
-            set(r + TXABLEND, operation(s[D3DTSS_ALPHAOP], s[ALPHAARG0], s[D3DTSS_ALPHAARG1], s[D3DTSS_ALPHAARG2], n, t, TRUE));
+            place_operations(n, s, t);
             set(r + TXFACTOR, rs[D3DRENDERSTATE_TEXTUREFACTOR]);
         }
         pp |= PP_BLEND(n);

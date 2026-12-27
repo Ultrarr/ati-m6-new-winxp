@@ -661,6 +661,36 @@ static void s_zbias(void)
         draw(D3DPT_TRIANGLELIST, sign, 3);
     }
 }
+/* Depth by W. The planes cross where their W are equal; by Z the last one
+ * would lie before all. Then a depth in between is cleared to. */
+static void by_w(float far_w)
+{
+    const float n = 1, q = far_w / (far_w - n);
+    D3DMATRIX m;
+    ZeroMemory(&m, sizeof m);
+    m._11 = m._22 = m._34 = 1;
+    m._33 = q;
+    m._43 = -q * n;
+    IDirect3DDevice7_SetTransform(dev, D3DTRANSFORMSTATE_PROJECTION, &m);
+    rs(D3DRENDERSTATE_ZENABLE, D3DZB_USEW);
+    for (int i = 0; i < 3; i++) {
+        static const DWORD c[3] = { 0xFFC04020, 0xFF40C020, 0xFF2040C0 };
+        const float l = far_w * (i ? i == 1 ? .1f : .4f : .7f), r = far_w * (i ? i == 1 ? .9f : .3f : .05f), z = .6f - .2f * (float)i;
+        const struct vtx p[4] = { at(0, 0, z, 1 / l, c[i], NONE, 0, 0), at(W, 0, z, 1 / r, c[i], NONE, 0, 0),
+                                  at(0, H, z, 1 / l, c[i], NONE, 0, 0), at(W, H, z, 1 / r, c[i], NONE, 0, 0) };
+        draw(D3DPT_TRIANGLESTRIP, p, 4);
+    }
+    {
+        D3DRECT lower = { { 0 }, { H / 2 }, { W }, { H } };
+        const struct vtx p[4] = { at(0, H / 2, .5f, 1 / (far_w * .3f), 0xFFE0E040, NONE, 0, 0), at(W, H / 2, .5f, 1 / (far_w * .7f), 0xFFE0E040, NONE, 0, 0),
+                                  at(0, H, .5f, 1 / (far_w * .3f), 0xFFE0E040, NONE, 0, 0), at(W, H, .5f, 1 / (far_w * .7f), 0xFFE0E040, NONE, 0, 0) };
+        IDirect3DDevice7_Clear(dev, 1, &lower, D3DCLEAR_ZBUFFER, 0, .5f, 0);
+        draw(D3DPT_TRIANGLESTRIP, p, 4);
+    }
+}
+static void s_w_near(void) { by_w(50); }
+static void s_w_far(void) { by_w(20000); }
+
 /* a picture drawn into a texture with 4 bits of alpha, then shown */
 static void s_into_4444(void)
 {
@@ -758,6 +788,7 @@ static const struct { const char *name; void (*draw)(void); int off; } scenes[] 
     S(s_wire, 40), S(s_lines, 40), S(s_points, 14), S(s_viewport, 14), S(s_affine, 16),
     S(s_wide, 16), S(s_anisotropic, 16), S(s_zbias, 10), S(s_into_4444, 18),
     S(s_dxt1, 18), S(s_dxt3, 18), S(s_dxt5, 18), S(s_after_blit, 16),
+    S(s_w_near, 10), S(s_w_far, 10),
 };
 
 static void defaults(void)

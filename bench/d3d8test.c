@@ -53,6 +53,8 @@ static void rs(DWORD s, DWORD v) { IDirect3DDevice8_SetRenderState(dev, (D3DREND
 static void ts(DWORD s, DWORD v) { IDirect3DDevice8_SetTextureStageState(dev, 0, (D3DTEXTURESTAGESTATETYPE)s, v); }
 static void tex(IDirect3DTexture8 *t) { IDirect3DDevice8_SetTexture(dev, 0, (IDirect3DBaseTexture8 *)t); }
 
+static DWORD bits(float f) { union { float f; DWORD d; } x = { f }; return x.d; }
+
 static void square(struct vtx *v, float x, float y, float w, float h, DWORD c)
 {
     for (int i = 0; i < 4; i++) {
@@ -252,11 +254,77 @@ static HRESULT eight(D3DFORMAT f, DWORD value)
     IDirect3DTexture8_Release(t);
     return hr;
 }
+/* Bump mapping: a texture shifts where the next stage reads its own, which
+ * is red but for one green square of a quarter by a quarter. All coordinates
+ * are the same, so one number of the matrix each, or two, must hit it. */
+static const float *matrix;     /* 00 01 10 11 */
+static int du, dv, bump_at;
+
+static HRESULT bumped(void)
+{
+    IDirect3DTexture8 *shifts, *map;
+    D3DLOCKED_RECT r;
+    struct { float x, y, z, rhw; DWORD c; float u, v; } p[4];
+    HRESULT hr;
+    TRY(IDirect3DDevice8_CreateTexture(dev, 64, 64, 1, 0, D3DFMT_V8U8, D3DPOOL_MANAGED, &shifts));
+    TRY(IDirect3DTexture8_LockRect(shifts, 0, &r, NULL, 0));
+    for (int y = 0; y < 64; y++)
+        for (int x = 0; x < 64; x++)
+            ((WORD *)((BYTE *)r.pBits + y * r.Pitch))[x] = (WORD)((du & 255) | (dv & 255) << 8);
+    TRY(IDirect3DTexture8_UnlockRect(shifts, 0));
+    TRY(IDirect3DDevice8_CreateTexture(dev, 64, 64, 1, 0, D3DFMT_R5G6B5, D3DPOOL_MANAGED, &map));
+    TRY(IDirect3DTexture8_LockRect(map, 0, &r, NULL, 0));
+    for (int y = 0; y < 64; y++)
+        for (int x = 0; x < 64; x++)
+            ((WORD *)((BYTE *)r.pBits + y * r.Pitch))[x] = x / 16 == 3 && y / 16 == 1 ? 0x07E0 : 0xF800;
+    TRY(IDirect3DTexture8_UnlockRect(map, 0));
+    if (bump_at)                        /* a stage before it, whose colour must get through */
+        tex(plain);
+    IDirect3DDevice8_SetTexture(dev, (DWORD)bump_at, (IDirect3DBaseTexture8 *)shifts);
+    IDirect3DDevice8_SetTexture(dev, (DWORD)bump_at + 1, (IDirect3DBaseTexture8 *)map);
+    for (int s = bump_at; s < bump_at + 2; s++) {
+        const D3DTEXTURESTAGESTATETYPE t[] = { D3DTSS_BUMPENVMAT00, D3DTSS_BUMPENVMAT01, D3DTSS_BUMPENVMAT10, D3DTSS_BUMPENVMAT11 };
+        IDirect3DDevice8_SetTextureStageState(dev, (DWORD)s, D3DTSS_COLOROP, s == bump_at ? D3DTOP_BUMPENVMAP : D3DTOP_ADD);
+        IDirect3DDevice8_SetTextureStageState(dev, (DWORD)s, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+        IDirect3DDevice8_SetTextureStageState(dev, (DWORD)s, D3DTSS_COLORARG2, D3DTA_CURRENT);
+        IDirect3DDevice8_SetTextureStageState(dev, (DWORD)s, D3DTSS_ALPHAOP, D3DTOP_SELECTARG2);
+        IDirect3DDevice8_SetTextureStageState(dev, (DWORD)s, D3DTSS_ALPHAARG2, D3DTA_CURRENT);
+        IDirect3DDevice8_SetTextureStageState(dev, (DWORD)s, D3DTSS_TEXCOORDINDEX, 0);
+        for (int i = 0; i < 4; i++)
+            IDirect3DDevice8_SetTextureStageState(dev, (DWORD)s, t[i], bits(matrix[i]));
+    }
+    IDirect3DDevice8_SetTextureStageState(dev, (DWORD)bump_at + 2, D3DTSS_COLOROP, D3DTOP_DISABLE);
+    square((struct vtx *)p, 0, 0, 128, 128, bump_at ? 0xFFFFFFFF : 0xFF000040);
+    for (int i = 0; i < 4; i++)
+        p[i].u = p[i].v = .375f;        /* a red square, two to the left of the green one */
+    hr = IDirect3DDevice8_DrawPrimitiveUP(dev, D3DPT_TRIANGLESTRIP, 2, p, sizeof *p);
+    for (int s = 0; s < 3; s++)
+        IDirect3DDevice8_SetTexture(dev, (DWORD)s, NULL);
+    IDirect3DDevice8_SetTextureStageState(dev, 1, D3DTSS_COLOROP, D3DTOP_DISABLE);
+    IDirect3DTexture8_Release(shifts);
+    IDirect3DTexture8_Release(map);
+    return hr;
+}
+static HRESULT bump(int at, int u, int v, float m00, float m01, float m10, float m11)
+{
+    const float m[4] = { m00, m01, m10, m11 };
+    matrix = m;
+    du = u;
+    dv = v;
+    bump_at = at;
+    return bumped();
+}
+static HRESULT s_bump_none(void) { return bump(0, 0, 0, 1, 1, 1, 1); }
+static HRESULT s_bump_u(void) { return bump(0, 64, 0, 1, 0, 0, 0); }
+static HRESULT s_bump_u_of_v(void) { return bump(0, 0, -64, 0, 0, -1, 0); }
+static HRESULT s_bump_both(void) { return bump(0, 64, -128, .25f, -.5f, -.375f, -.25f); }  /* u + 1/2, v + 0 */
+static HRESULT s_bump_small(void) { return bump(0, 2, 0, 32, 0, 0, 0); }
+static HRESULT s_bump_v(void) { return bump(0, 64, 64, 1, .5f, 0, 0); }                     /* v + 1/4: below */
+static HRESULT s_bump_second(void) { return bump(1, 64, 0, 1, 0, 0, 0); }
+
 static HRESULT s_l8(void) { return eight(D3DFMT_L8, 0x60); }
 static HRESULT s_a8(void) { return eight(D3DFMT_A8, 0x80); }
 static HRESULT s_a8l8(void) { return eight(D3DFMT_A8L8, 0x8060); }
-
-static DWORD bits(float f) { union { float f; DWORD d; } x = { f }; return x.d; }
 
 /* 64 points that lie side by side */
 static HRESULT many(DWORD cull)
@@ -303,7 +371,7 @@ static HRESULT s_depth(void)            /* the second lies behind */
     return IDirect3DDevice8_DrawPrimitiveUP(dev, D3DPT_TRIANGLESTRIP, 2, v, sizeof *v);
 }
 
-enum { ANY, MASKS, MULTIPLYADD, LERP, SIZES, L8, A8, A8L8 };
+enum { ANY, MASKS, MULTIPLYADD, LERP, SIZES, L8, A8, A8L8, BUMP };
 static const struct { const char *name; HRESULT (*draw)(void); DWORD want; int needs; } scenes[] = {
     { "colour", s_colour, 0x804020, ANY }, { "texture", s_texture, 0xC08040, ANY }, { "buffer", s_buffer, 0x20C040, ANY },
     { "managed_buffer", s_managed_buffer, 0x20C040, ANY }, { "indices", s_indices, 0x20C040, ANY },
@@ -318,6 +386,10 @@ static const struct { const char *name; HRESULT (*draw)(void); DWORD want; int n
     { "points", s_points, 0x20C040, SIZES }, { "points_cw", s_points_cw, 0x20C040, SIZES },
     { "sprite", s_sprite, 0x00FF00, SIZES },
     { "l8", s_l8, 0xA08060, L8 }, { "a8", s_a8, 0x303030, A8 }, { "a8l8", s_a8l8, 0x606060, A8L8 },
+    { "bump_none", s_bump_none, 0xFF0040, BUMP }, { "bump_u", s_bump_u, 0x00FF40, BUMP },
+    { "bump_u_of_v", s_bump_u_of_v, 0x00FF40, BUMP }, { "bump_both", s_bump_both, 0x00FF40, BUMP },
+    { "bump_small", s_bump_small, 0x00FF40, BUMP }, { "bump_v", s_bump_v, 0xFF0040, BUMP },
+    { "bump_second", s_bump_second, 0xC0FF40, BUMP },
 };
 
 static HRESULT defaults(void)
@@ -403,7 +475,8 @@ static HRESULT run(HWND w, D3DFORMAT f, int *failed, int *ran)
             (needs == MULTIPLYADD && !(caps.TextureOpCaps & D3DTEXOPCAPS_MULTIPLYADD)) ||
             (needs == LERP && !(caps.TextureOpCaps & D3DTEXOPCAPS_LERP)) ||
             (needs == SIZES && !(caps.MaxPointSize >= 256)) || (needs == L8 && !has(D3DFMT_L8)) ||
-            (needs == A8 && !has(D3DFMT_A8)) || (needs == A8L8 && !has(D3DFMT_A8L8))) {
+            (needs == A8 && !has(D3DFMT_A8)) || (needs == A8L8 && !has(D3DFMT_A8L8)) ||
+            (needs == BUMP && !(caps.TextureOpCaps & D3DTEXOPCAPS_BUMPENVMAP && has(D3DFMT_V8U8)))) {
             say("D3D8TEST: -- %d %s: not declared", bits, scenes[i].name);
             continue;
         }
@@ -440,6 +513,7 @@ static void formats(void)
         { "R5G6B5", D3DFMT_R5G6B5 }, { "X1R5G5B5", D3DFMT_X1R5G5B5 }, { "A1R5G5B5", D3DFMT_A1R5G5B5 },
         { "A4R4G4B4", D3DFMT_A4R4G4B4 }, { "A8R8G8B8", D3DFMT_A8R8G8B8 }, { "X8R8G8B8", D3DFMT_X8R8G8B8 },
         { "DXT1", D3DFMT_DXT1 }, { "DXT3", D3DFMT_DXT3 }, { "DXT5", D3DFMT_DXT5 }, { "L8", D3DFMT_L8 }, { "A8", D3DFMT_A8 }, { "A8L8", D3DFMT_A8L8 },
+        { "V8U8", D3DFMT_V8U8 },
     };
     for (unsigned i = 0; i < sizeof all / sizeof *all; i++)
         say("D3D8TEST: %s: texture %lx, cube %lx, target %lx", all[i].name,

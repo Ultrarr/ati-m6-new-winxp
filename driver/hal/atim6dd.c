@@ -197,10 +197,20 @@ static DWORD WINAPI Lock(LPDDHAL_LOCKDATA d)
         d->ddRVal = DDERR_WASSTILLDRAWING;
         return HANDLED;
     }
-    if (d->lpDDSurface->ddsCaps.dwCaps & DDSCAPS_TEXTURE)
+    if (d->lpDDSurface->ddsCaps.dwCaps & DDSCAPS_TEXTURE) {
         texels_change();
+        blocks_for_lock(d->lpDDSurface, TRUE);
+    }
     d->ddRVal = DD_OK;
     return NOTHANDLED;              /* DDRAW computes the address */
+}
+
+static DWORD WINAPI Unlock(LPDDHAL_UNLOCKDATA d)
+{
+    if (d->lpDDSurface->ddsCaps.dwCaps & DDSCAPS_TEXTURE)
+        blocks_for_lock(d->lpDDSurface, FALSE);
+    d->ddRVal = DD_OK;
+    return NOTHANDLED;
 }
 
 static DWORD WINAPI GetBltStatus(STATUSDATA *d)
@@ -229,6 +239,11 @@ static DWORD WINAPI Blt(LPDDHAL_BLTDATA d)
     /* also when DDRAW has to do it */
     if (d->lpDDDestSurface->ddsCaps.dwCaps & DDSCAPS_TEXTURE)
         texels_change();
+    if (!bytes && d->dwFlags & DDBLT_ROP && !(d->dwFlags & ~known) && d->bltFX.dwROP == SRCCOPY && d->lpDDSrcSurface &&
+        copy_blocks(d->lpDDDestSurface, &d->rDest, d->lpDDSrcSurface, &d->rSrc)) {
+        d->ddRVal = DD_OK;
+        return HANDLED;
+    }
     if (d->dwFlags & ~known || !(d->dwFlags & (DDBLT_COLORFILL | DDBLT_DEPTHFILL | DDBLT_ROP)) ||
         (bytes != 1 && bytes != 2 && bytes != 4))
         return NOTHANDLED;
@@ -313,6 +328,7 @@ __declspec(dllexport) DWORD WINAPI DriverInit(M6INFO *info)
     info->cb.CreateSurface        = (DWORD)CreateSurface;
     info->cb.DestroySurface       = (DWORD)DestroySurface;
     info->cb.Lock                 = (DWORD)Lock;
+    info->cb.Unlock               = (DWORD)Unlock;
     info->cb.Blt                  = (DWORD)Blt;
     info->cb.GetBltStatus         = (DWORD)GetBltStatus;
     info->cb.Flip                 = (DWORD)Flip;

@@ -34,7 +34,7 @@ static IDirect3D7 *d3d;
 static int verbose, deep, true_color;
 
 /* one of the two devices, with its own surfaces */
-enum { T565, T1555, T4444, T8888, TLIGHT, TMIPS, TKEYED, TSMALL, TSTRIPES, TWIDE, NTEX };
+enum { T565, T1555, T4444, T8888, TLIGHT, TMIPS, TKEYED, TSMALL, TSTRIPES, TWIDE, TDXT1, TDXT3, TDXT5, NTEX };
 static struct dev {
     IDirect3DDevice7 *d;
     IDirectDrawSurface7 *rt, *zb, *tex[NTEX], *drawn;
@@ -130,18 +130,81 @@ static int fill_up(IDirectDrawSurface7 **s, int most)
     return n;
 }
 
+/* A block of the compressed textures, and what it stands for: the software
+ * device gets that. Some of DXT1's are the ones with see-through texels. */
+static void block(int kind, int level, DWORD bx, DWORD by, BYTE *out)
+{
+    DWORD n = (bx * 7 + by * 13 + (DWORD)level * 5) * 0x9E3779B1u;
+    WORD c0 = (WORD)(n >> 16 | 0x8000), c1 = (WORD)(n & 0x7FFF);
+    if (kind == TDXT5)
+        for (int i = 0; i < 8; i++)
+            out[i] = (BYTE)(i ? i > 1 ? 0x1B * i : bx & 1 ? 0x20 : 0xF0 : 0x80);
+    else if (kind == TDXT3)
+        for (int i = 0; i < 8; i++)
+            out[i] = (BYTE)(0x1F * i + bx);
+    if (kind != TDXT1)
+        out += 8;
+    else if ((bx ^ by) & 1) {
+        WORD t = c0;
+        c0 = c1;
+        c1 = t;
+    }
+    out[0] = (BYTE)c0; out[1] = (BYTE)(c0 >> 8);
+    out[2] = (BYTE)c1; out[3] = (BYTE)(c1 >> 8);
+    for (int i = 0; i < 4; i++)
+        out[4 + i] = (BYTE)(0xE4 >> (i * 2) | 0xE4 << (8 - i * 2));
+}
+
+static DWORD block_texel(int kind, int level, DWORD x, DWORD y)
+{
+    BYTE b[16], *p = b;
+    DWORD k = (y & 3) * 4 + (x & 3), a = 255, c[2], i, r = 0;
+    block(kind, level, x / 4, y / 4, b);
+    if (kind == TDXT3)
+        a = (b[k / 2] >> (k & 1) * 4 & 15) * 17;
+    else if (kind == TDXT5) {
+        DWORD bit = 16 + 3 * k, n = ((DWORD)b[bit / 8] | (bit / 8 < 7 ? (DWORD)b[bit / 8 + 1] << 8 : 0)) >> (bit & 7) & 7;
+        a = n < 2 ? b[n] : b[0] > b[1] ? ((8 - n) * b[0] + (n - 1) * b[1]) / 7 :
+            n == 6 ? 0 : n == 7 ? 255 : ((6 - n) * b[0] + (n - 1) * b[1]) / 5;
+    }
+    if (kind != TDXT1)
+        p += 8;
+    c[0] = p[0] | (DWORD)p[1] << 8;
+    c[1] = p[2] | (DWORD)p[3] << 8;
+    i = p[4 + k / 4] >> (k & 3) * 2 & 3;
+    if (kind == TDXT1 && c[0] <= c[1] && i == 3)
+        return 0;
+    for (int f = 0; f < 3; f++) {
+        static const BYTE low[3] = { 11, 5, 0 }, most[3] = { 31, 63, 31 };
+        DWORD u = (c[0] >> low[f] & most[f]) * 255 / most[f], v = (c[1] >> low[f] & most[f]) * 255 / most[f];
+        DWORD w = i == 0 ? u : i == 1 ? v : kind == TDXT1 && c[0] <= c[1] ? (u + v) / 2 : i == 2 ? (2 * u + v) / 3 : (u + 2 * v) / 3;
+        r = r << 8 | w;
+    }
+    return a << 24 | r;
+}
+
 static HRESULT make_texture(int kind, DWORD caps, DWORD caps2, IDirectDrawSurface7 **out)
 {
-    const DDPIXELFORMAT *f = &formats[kind < 4 ? kind : kind == TLIGHT ? T4444 : T565];
+    static const DDPIXELFORMAT dxt[] = {
+        { sizeof(DDPIXELFORMAT), DDPF_FOURCC, MAKEFOURCC('D', 'X', 'T', '1'), { 0 }, { 0 }, { 0 }, { 0 }, { 0 } },
+        { sizeof(DDPIXELFORMAT), DDPF_FOURCC, MAKEFOURCC('D', 'X', 'T', '3'), { 0 }, { 0 }, { 0 }, { 0 }, { 0 } },
+        { sizeof(DDPIXELFORMAT), DDPF_FOURCC, MAKEFOURCC('D', 'X', 'T', '5'), { 0 }, { 0 }, { 0 }, { 0 }, { 0 } },
+    };
+    const BOOL blocks = kind >= TDXT1, packed = blocks && !(caps & DDSCAPS_SYSTEMMEMORY);
+    const DDPIXELFORMAT *f = packed ? &dxt[kind - TDXT1] : blocks ? &formats[T8888] : &formats[kind < 4 ? kind : kind == TLIGHT ? T4444 : T565];
     IDirectDrawSurface7 *s, *next;
     const DWORD h = kind == TSMALL ? 2 : kind == TWIDE ? 16 : 64;
     const DWORD w = kind == TWIDE ? caps & DDSCAPS_SYSTEMMEMORY ? 1024 : 2048 : h;
-    const BOOL mips = kind == TMIPS || kind == TSTRIPES;
+    const BOOL mips = kind == TMIPS || kind == TSTRIPES || blocks;
     static IDirectDrawSurface7 *room[128];
     HRESULT hr;
     int n;
     if (!(caps & DDSCAPS_SYSTEMMEMORY) && (agp == 'a' || (agp == 'm' && kind & 1) || (agp == 'n' && !(kind & 1)))) {
         caps = DDSCAPS_VIDEOMEMORY | DDSCAPS_NONLOCALVIDMEM;
+        caps2 = 0;
+    }
+    if (packed && kind == TDXT5) {              /* one that the program writes itself */
+        caps = DDSCAPS_VIDEOMEMORY;
         caps2 = 0;
     }
     n = caps & DDSCAPS_NONLOCALVIDMEM ? fill_up(room, sizeof room / sizeof *room) : 0;
@@ -163,9 +226,14 @@ static HRESULT make_texture(int kind, DWORD caps, DWORD caps2, IDirectDrawSurfac
         ZeroMemory(&d, sizeof d);
         d.dwSize = sizeof d;
         TRY(IDirectDrawSurface7_Lock(s, NULL, &d, DDLOCK_WAIT, NULL));
-        for (DWORD y = 0; y < d.dwHeight; y++)
+        if (packed) {
+            const DWORD bw = (d.dwWidth + 3) / 4, bh = (d.dwHeight + 3) / 4, size = kind == TDXT1 ? 8 : 16;
+            for (DWORD i = 0; i < bw * bh; i++)
+                block(kind, level, i % bw, i / bw, (BYTE *)d.lpSurface + i * size);
+        }
+        for (DWORD y = 0; y < d.dwHeight && !packed; y++)
             for (DWORD x = 0; x < d.dwWidth; x++) {
-                DWORD c = texel(kind, kind == TWIDE ? w == 1024 : level, x, y);
+                DWORD c = blocks ? block_texel(kind, level, x, y) : texel(kind, kind == TWIDE ? w == 1024 : level, x, y);
                 DWORD v = field(c >> 16 & 255, f->dwRBitMask) | field(c >> 8 & 255, f->dwGBitMask) | field(c & 255, f->dwBBitMask);
                 BYTE *p = (BYTE *)d.lpSurface + (LONG)y * d.lPitch;
                 if (f->dwRGBAlphaBitMask)
@@ -616,6 +684,21 @@ static void s_into_4444(void)
         quad(64, 0, 128, H, .5f, 0xFF2244FF, 0xFF2244FF, NONE, NONE);
     }
 }
+/* the largest level beside squares of the smaller ones */
+static void compressed(int kind)
+{
+    tex(0, kind);
+    alpha_blend();
+    op(0, D3DTOP_SELECTARG1, D3DTOP_SELECTARG1);
+    quad(0, 0, 128, 128, .5f, WHITE, WHITE, NONE, NONE);
+    ts(0, D3DTSS_MIPFILTER, D3DTFP_POINT);
+    for (int i = 1, x = 128; i < 7; x += 64 >> i, i++)
+        for (int y = 0; y < H; y += 64 >> i)
+            quad((float)x, (float)y, (float)(64 >> i), (float)(64 >> i), .5f, WHITE, WHITE, NONE, NONE);
+}
+static void s_dxt1(void) { compressed(TDXT1); }
+static void s_dxt3(void) { compressed(TDXT3); }
+static void s_dxt5(void) { compressed(TDXT5); }
 /* The driver fogs by the depth of the vertices, as the software device of
  * win98rw does; pixel by pixel it would only be the same where the depth
  * does not change. */
@@ -673,7 +756,8 @@ static const struct { const char *name; void (*draw)(void); int off; } scenes[] 
     S(s_mirror, 16), S(s_border, 16), S(s_lod_bias, 16), S(s_linear, 18), S(s_trilinear, 24), S(s_stencil, 10),
     S(s_table_linear, 18), S(s_table_exp, 18), S(s_table_exp2, 18), S(s_table_blend, 24),
     S(s_wire, 40), S(s_lines, 40), S(s_points, 14), S(s_viewport, 14), S(s_affine, 16),
-    S(s_wide, 16), S(s_anisotropic, 16), S(s_zbias, 10), S(s_into_4444, 18), S(s_after_blit, 16),
+    S(s_wide, 16), S(s_anisotropic, 16), S(s_zbias, 10), S(s_into_4444, 18),
+    S(s_dxt1, 18), S(s_dxt3, 18), S(s_dxt5, 18), S(s_after_blit, 16),
 };
 
 static void defaults(void)

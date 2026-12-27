@@ -951,6 +951,15 @@ static int distance(WORD a, WORD b)
     return r > g ? r > l ? r : l : g > l ? g : l;
 }
 
+static DWORD sum(void)                  /* of the driver's picture, to compare systems and drivers */
+{
+    DWORD c = 0;
+    for (int y = 0; y < H; y++)
+        for (int x = 0; x < W; x++)
+            c = c * 31 + picture[0][y][x];
+    return c;
+}
+
 static HRESULT run(void)
 {
     int failed = 0;
@@ -971,7 +980,7 @@ static HRESULT run(void)
                 bad++;
             }
         failed += bad > limit;
-        say("D3DTEST: %s %s: %d pixels off, by up to %d", bad > limit ? "FAIL" : "ok", scenes[s].name + 2, bad, most);
+        say("D3DTEST: %s %s: %d pixels off, by up to %d, sum %08lx", bad > limit ? "FAIL" : "ok", scenes[s].name + 2, bad, most, sum());
     }
     say("D3DTEST: %s, %d of %d scenes failed", failed ? "FAIL" : "PASS", failed, (int)(sizeof scenes / sizeof *scenes));
     return S_OK;

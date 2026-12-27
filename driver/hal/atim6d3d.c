@@ -335,12 +335,6 @@ static DWORD WINAPI CreateSurfaceEx(LPDDHAL_CREATESURFACEEXDATA d)
     return HANDLED;
 }
 
-/* DDRAW's heap manager (dmemmgr.h) */
-typedef struct { DWORD start, pitch, reserved[2]; } ALIGNMENT;
-DECLSPEC_IMPORT FLATPTR WINAPI HeapVidMemAllocAligned(LPVIDMEM heap, DWORD w, DWORD h, ALIGNMENT *a, LPLONG pitch);
-DECLSPEC_IMPORT FLATPTR WINAPI HeapVidMemAllocAligned(LPVIDMEM heap, DWORD w, DWORD h, ALIGNMENT *a, LPLONG pitch);
-DECLSPEC_IMPORT void WINAPI VidMemFree(LPVMEMHEAP heap, FLATPTR p);
-
 /* Textures are placed here and not by DDRAW: see describe(). So are depth
  * buffers: the chip arranges their pixels in tiles, which needs whole pages
  * and a multiple of 64 pixels by 16 rows.
@@ -357,6 +351,10 @@ DWORD WINAPI CreateSurface(LPDDHAL_CREATESURFACEDATA d)
     FLATPTR p;
 
     d->ddRVal = DD_OK;
+    if (!(caps & (DDSCAPS_TEXTURE | DDSCAPS_SYSTEMMEMORY)) && yuv_format(format_of(l))) {
+        yuv_place(d, heap);
+        return HANDLED;
+    }
     if (!(caps & (DDSCAPS_TEXTURE | DDSCAPS_ZBUFFER)) ||
         caps & (DDSCAPS_SYSTEMMEMORY | DDSCAPS_PRIMARYSURFACE | DDSCAPS_FLIP) || !bytes)
         return NOTHANDLED;
@@ -498,6 +496,7 @@ DWORD WINAPI DestroySurface(LPDDHAL_DESTROYSURFACEDATA d)
     LPDDRAWI_DDRAWSURFACE_LCL l = d->lpDDSurface;
     DWORD pid = GetCurrentProcessId();
 
+    overlay_hide(l);
     for (int i = 0; i < CONTEXTS; i++) {
         CONTEXT3D *c = &contexts[i];
         if (c->id && c->pid == pid && (c->rt == l || c->zb == l)) {

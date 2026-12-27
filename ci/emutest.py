@@ -23,10 +23,17 @@ from pathlib import Path
 
 PART = "@@32256"            # the disk's only partition starts at sector 63
 DRIVER_FILES = ("atim6.drv", "atim6.vxd", "atim6dd.dll", "atim6.inf")
-BENCH_FILES = ("DDTEST.EXE", "D3DTEST.EXE", "D3DOLD.EXE", "D3BENCH.EXE", "GDITEST.EXE")
+BENCH_FILES = ("DDTEST.EXE", "D3DTEST.EXE", "D3DOLD.EXE", "D3BENCH.EXE", "GDITEST.EXE", "OVTEST.EXE")
 # D3BENCH's pictures as the driver and the model drew them on 26. and 27.12.2026
 PICTURES = {"tri ": "e28a63dc", "tri_tex_z": "7151b117", "small_draws": "7151b117",
             "texture_switch": "13961df2", "state_switch": "bca47305", "mesh": "8492f815", "texture_upload": "baf73281"}
+
+# What OVTEST shows: colours (red 1, green 2, blue 4) in the middle of the
+# quarters of the middle, then of those of the upper left and lower right part
+RGBW, YBRG, KEY, GREEN, NO = (1, 2, 4, 7), (3, 4, 1, 2), (5,) * 4, (2,) * 4, (0,) * 4
+SHOWN = {"key": (RGBW, NO, NO), "flip": (YBRG, NO, NO), "corner": (KEY, YBRG, NO), "moved": (KEY, NO, YBRG),
+         "part": (GREEN, NO, NO), "hidden": (KEY, NO, NO), "UYVY": (RGBW, NO, NO), "YV12": (RGBW, NO, NO),
+         "IYUV": (RGBW, NO, NO), "released": (KEY, NO, NO)}
 
 # SAY.COM: its command line and a line feed go to port E9h
 SAY = bytes.fromhex("be8200 ac 3c0d 7404 e6e9 ebf7 b00a e6e9 c3")
@@ -64,13 +71,13 @@ class Machine:
     def text(self):
         return self.log.read_bytes().decode("latin-1") if self.log.exists() else ""
 
-    def screen(self):
+    def screen(self, name="screen"):
         """a picture of the screen, by QEMU's monitor"""
         try:
             with socket.socket(socket.AF_UNIX) as m:
                 m.settimeout(10)
                 m.connect(str(self.dir / "mon"))
-                m.sendall(f"screendump {self.dir}/screen.ppm\n".encode())
+                m.sendall(f"screendump {self.dir}/{name}.ppm\n".encode())
                 time.sleep(2)
         except OSError as e:
             print(f"{self.name}: no picture: {e}")
@@ -85,11 +92,15 @@ class Machine:
                  "-monitor", f"unix:{self.dir}/mon,server,nowait",
                  "-drive", f"file={self.disk},format=raw,if=ide,cache=writeback", "-boot", "c"],
                 stdout=out, stderr=out, stdin=subprocess.DEVNULL, start_new_session=True)
-        t0, ok = time.time(), False
+        t0, ok, looks = time.time(), False, 0
         try:
             while time.time() - t0 < timeout and self.proc.poll() is None:
                 time.sleep(0.5)
                 log = self.text()
+                shown = [s.split()[-1] for s in log.splitlines() if s.startswith("OVTEST: look ")]
+                if len(shown) > looks:      # it stays for 3 seconds
+                    looks = len(shown)
+                    self.screen(shown[-1])
                 if "PANIC" in log:
                     break
                 if end in log:
@@ -145,6 +156,27 @@ def pictures(log):
     return ok
 
 
+def overlays(m):
+    """the pictures of the screen have the overlay's where it should be"""
+    ok = True
+    for name, want in SHOWN.items():
+        file = m.dir / f"{name}.ppm"
+        if not file.exists():
+            print(f"{m.name}: no picture of {name}")
+            ok = False
+            continue
+        kind, size, most, data = file.read_bytes().split(b"\n", 3)
+        w, h = map(int, size.split())
+        got = []
+        for x0, y0, part in ((w // 4, h // 4, 2), (0, 0, 4), (w * 3 // 4, h * 3 // 4, 4)):
+            at = [3 * (x0 + w * i // (part * 4) + w * (y0 + h * j // (part * 4))) for j in (1, 3) for i in (1, 3)]
+            got.append(tuple((data[n] > 127) + 2 * (data[n + 1] > 127) + 4 * (data[n + 2] > 127) for n in at))
+        if tuple(got) != want:
+            print(f"{m.name}: {name} shows {got}, should be {want}")
+            ok = False
+    return ok
+
+
 def test(a, base, name, lines, want, timeout):
     m = Machine(a, name, base.disk)
     for f in BENCH_FILES:
@@ -156,6 +188,8 @@ def test(a, base, name, lines, want, timeout):
     ok = ok and ran == ["RUN exit 0"] * len(lines) and all(w in log for w in want) and "FAIL" not in log
     if name == "d3bench":
         ok = pictures(log) and ok
+    if name.startswith("overlay"):
+        ok = overlays(m) and ok
     return name, ok, m
 
 
@@ -178,6 +212,8 @@ def main():
         ("d3dtest_stencil", [r"C:\D3DTEST.EXE /D"], ["D3DTEST: PASS"], 420),
         ("d3dold", [r"C:\D3DOLD.EXE"], ["D3DOLD: PASS"], 240),
         ("d3bench", [r"C:\D3BENCH.EXE /E /F 4"], ["D3BENCH: done, 0 failed"], 420),
+        ("overlay16", [r"C:\OVTEST.EXE /B 16 /S 3000"], ["OVTEST: PASS"], 240),
+        ("overlay32", [r"C:\OVTEST.EXE /B 32 /S 3000"], ["OVTEST: PASS"], 240),
         ("haltest", [r"C:\TESTS\HALTEST.EXE /T"], ["checks: PASS"], 600),
     ]
     failed = 0
@@ -185,7 +221,7 @@ def main():
         for name, ok, m in pool.map(lambda t: test(a, base, *t), tests):
             print(f"\n{'PASS' if ok else 'FAIL'} {name}, {m.seconds:.0f} s")
             log = m.text().splitlines()
-            show = [s for s in log if s.startswith(("RUN", "DDTEST", "GDITEST", "HALTEST", "D3DTEST: PASS", "D3DOLD: PASS", "D3BENCH")) or "FAIL" in s or "PANIC" in s]
+            show = [s for s in log if s.startswith(("RUN", "DDTEST", "GDITEST", "HALTEST", "D3DTEST: PASS", "D3DOLD: PASS", "D3BENCH", "OVTEST")) or "FAIL" in s or "PANIC" in s]
             print("\n".join("  " + s for s in (show[-40:] if ok or show else log[-60:])))
             failed += not ok
             m.disk.unlink()

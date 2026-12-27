@@ -4,12 +4,14 @@
 #ifndef M6INFO_H
 #define M6INFO_H
 
-#define M6_VERSION   3
+#define M6_VERSION   4
 #define M6_MODES     48         /* the most modes taken from the BIOS */
 #define M6_HAL_OFS   4096       /* the DirectDraw part (drv/dddrv.c) starts here */
 #define M6_PAGES     4          /* 4 KiB pages allocated in all */
 #define M6_REGS      0x4000     /* bytes of registers that are mapped */
 #define M6_PITCH     64         /* the engine's pitches are multiples of this, bytes */
+#define OV_WIDTH     2048       /* the largest picture for the overlay */
+#define OV_HEIGHT    1152
 #define M6_BM_PAGES  64         /* pages of the command ring, a power of 2 */
 
 /* M6INFO.owner */
@@ -32,6 +34,7 @@ typedef struct {
     DWORD Lock, Unlock, Blt, GetBltStatus, Flip, GetFlipStatus;
     DWORD WaitForVerticalBlank, FlipToGDISurface, SetExclusiveMode;
     DWORD GetDriverInfo;
+    DWORD UpdateOverlay, SetOverlayPosition, SetColorKey;
     DWORD d3d_global, d3d_callbacks;    /* Direct3D's structures; 0: none */
 } M6CB32;
 
@@ -94,6 +97,7 @@ typedef struct {
 #define R_CUR_HORZ_VERT_OFF  0x0268
 #define R_CUR_CLR0           0x026C
 #define R_CUR_CLR1           0x0270
+#define R_OV0_SCALE_CNTL     0x0420     /* the video overlay; 0: none */
 #define R_CP_RB_BASE         0x0700     /* the command processor's ring */
 #define R_CP_RB_CNTL         0x0704
 #define   RB_NO_UPDATE       0x08000000ul

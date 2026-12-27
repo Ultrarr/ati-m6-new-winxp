@@ -45,7 +45,8 @@ static void say(const char *fmt, ...)
             __asm__ volatile("outb %0, $0xe9" : : "a"(*p));
 }
 
-#define TRY(x) do { HRESULT hr_ = (x); if (FAILED(hr_)) { say("D3D8TEST: %s = %lx", #x, hr_); return hr_; } } while (0)
+/* a line before the call too: a crash inside the runtime leaves no other trace */
+#define TRY(x) do { HRESULT hr_; say("D3D8TEST: %s", #x); hr_ = (x); if (FAILED(hr_)) { say("D3D8TEST: %s = %lx", #x, hr_); return hr_; } } while (0)
 
 static void rs(DWORD s, DWORD v) { IDirect3DDevice8_SetRenderState(dev, (D3DRENDERSTATETYPE)s, v); }
 static void ts(DWORD s, DWORD v) { IDirect3DDevice8_SetTextureStageState(dev, 0, (D3DTEXTURESTAGESTATETYPE)s, v); }
@@ -368,6 +369,23 @@ static void formats(void)
             IDirect3D8_CheckDeviceFormat(d3d, 0, D3DDEVTYPE_HAL, D3DFMT_R5G6B5, D3DUSAGE_RENDERTARGET, D3DRTYPE_TEXTURE, all[i].f));
 }
 
+static LONG WINAPI crashed(EXCEPTION_POINTERS *e)
+{
+    const CONTEXT *c = e->ContextRecord;
+    const DWORD *sp = (const DWORD *)c->Esp;
+    MEMORY_BASIC_INFORMATION m;
+    char name[MAX_PATH] = "?";
+    if (VirtualQuery((void *)c->Eip, &m, sizeof m))
+        GetModuleFileNameA((HMODULE)m.AllocationBase, name, sizeof name);
+    say("D3D8TEST: FAIL, exception %lx at %lx, %s + %lx", e->ExceptionRecord->ExceptionCode, c->Eip, name,
+        c->Eip - (DWORD)m.AllocationBase);
+    say("D3D8TEST: eax %lx ebx %lx ecx %lx edx %lx esi %lx edi %lx ebp %lx", c->Eax, c->Ebx, c->Ecx, c->Edx, c->Esi, c->Edi, c->Ebp);
+    for (int i = 0; i < 32 && !IsBadReadPtr(sp + i, 16); i += 4)
+        say("D3D8TEST: stack %lx %lx %lx %lx", sp[i], sp[i + 1], sp[i + 2], sp[i + 3]);
+    ExitProcess(3);
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+
 int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show)
 {
     IDirect3D8 *(WINAPI *create)(UINT);
@@ -376,6 +394,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show)
     HWND w;
     HRESULT hr = S_OK;
     int failed = 0, ran = 0;
+    SetUnhandledExceptionFilter(crashed);
     log_file = CreateFileA("C:\\D3D8TEST.LOG", GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, 0, NULL);
     ZeroMemory(&c, sizeof c);
     c.lpfnWndProc = DefWindowProcA;

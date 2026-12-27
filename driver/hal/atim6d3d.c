@@ -340,9 +340,17 @@ typedef struct {
     BYTE lw, lh;                /* log2 of width and height */
     BYTE levels;                /* that the chip can use */
     BYTE cube;                  /* it has faces: only their largest levels are used */
-    BYTE spare[2];
+    BYTE face;                  /* of a cube map: its number + 1 */
+    BYTE format;                /* in texture_formats, + 1 */
     DWORD ofs;                  /* from the start of the video memory */
-} SURF;                         /* 16 bytes */
+    /* What DirectX 8 needs of surfaces in system memory: on Windows 98 their
+     * LCLs are gone when CreateSurfaceEx returns. */
+    const BYTE *at;
+    LONG pitch;
+    WORD w, h;
+    DWORD below;                /* the handle of the next smaller level */
+    DWORD cube_of;              /* of a face: the handle of the cube map */
+} SURF;
 #define PAGES 32
 static struct { LPDDRAWI_DIRECTDRAW_LCL dd; DWORD pid, first, used; } pages[PAGES];
 static SURF surfs[PAGES][256];
@@ -419,6 +427,8 @@ static DWORD tight_row(DWORD w, const FORMAT *f) { return f->fourcc ? (w + 3) / 
 static DWORD row_of(DWORD w, const FORMAT *f) { return (tight_row(w, f) + 31) & ~31u; }
 static DWORD rows_of(DWORD h, const FORMAT *f) { return f->fourcc ? (h + 3) / 4 : h; }
 
+static DWORD handle_of(LPDDRAWI_DDRAWSURFACE_LCL l) { return l && l->lpSurfMore ? l->lpSurfMore->dwSurfaceHandle : 0; }
+
 /* The chip gets the address of the largest level alone: the others must
  * follow one behind the other, their rows filled up to 32 bytes. */
 static void describe(SURF *s, LPDDRAWI_DDRAWSURFACE_LCL l)
@@ -428,6 +438,12 @@ static void describe(SURF *s, LPDDRAWI_DDRAWSURFACE_LCL l)
 
     s->lcl = l;
     s->chip = s->levels = 0;
+    s->at = (const BYTE *)l->lpGbl->fpVidMem;
+    s->pitch = l->lpGbl->lPitch;
+    s->w = l->lpGbl->wWidth;
+    s->h = l->lpGbl->wHeight;
+    s->format = f ? (BYTE)(f - texture_formats + 1) : 0;
+    s->below = handle_of(next_level(l));
     s->cube = (caps2_of(l) & DDSCAPS2_CUBEMAP) != 0;
     if (!f || !(l->ddsCaps.dwCaps & DDSCAPS_TEXTURE) || !w || !h || w > 2048 || h > 2048 || w & (w - 1) || h & (h - 1))
         return;
@@ -454,20 +470,27 @@ static void describe(SURF *s, LPDDRAWI_DDRAWSURFACE_LCL l)
 static struct context3d *owner; /* whose states the registers hold */
 
 /* Windows 98 calls once for a chain: what is attached has handles of its own. */
-static void remember(LPDDRAWI_DIRECTDRAW_LCL dd, DWORD pid, LPDDRAWI_DDRAWSURFACE_LCL l, int depth)
+static void remember(LPDDRAWI_DIRECTDRAW_LCL dd, DWORD pid, LPDDRAWI_DDRAWSURFACE_LCL l, DWORD first, int depth)
 {
     DWORD h = l->lpSurfMore->dwSurfaceHandle;
-    if (h)
-        describe(add_surf(dd, pid, h), l);
+    if (h) {
+        SURF *s = add_surf(dd, pid, h);
+        describe(s, l);
+        s->cube_of = first;
+        s->face = 0;
+        for (int i = 0; s->cube && i < FACES; i++)
+            if ((caps2_of(l) & DDSCAPS2_CUBEMAP_ALLFACES) == (DWORD)DDSCAPS2_CUBEMAP_POSITIVEX << i)
+                s->face = (BYTE)(i + 1);
+    }
     if (depth < 16)
         for (LPATTACHLIST a = l->lpAttachList; a; a = a->lpLink)
             if (a->lpAttached && a->lpAttached != l)
-                remember(dd, pid, a->lpAttached, depth + 1);
+                remember(dd, pid, a->lpAttached, first, depth + 1);
 }
 
 static DWORD WINAPI CreateSurfaceEx(LPDDHAL_CREATESURFACEEXDATA d)
 {
-    remember(d->lpDDLcl, GetCurrentProcessId(), d->lpDDSLcl, 0);
+    remember(d->lpDDLcl, GetCurrentProcessId(), d->lpDDSLcl, handle_of(d->lpDDSLcl), 0);
     owner = NULL;
     texels_change();
     d->ddRVal = DD_OK;
@@ -1566,38 +1589,82 @@ static void clear(CONTEXT3D *c, const D3DHAL_DP2CLEAR *p, DWORD n)
     }
 }
 
-/* the rectangle of a texture, or of one face, with the levels below */
-static void load_levels(LPDDRAWI_DDRAWSURFACE_LCL dl, LPDDRAWI_DDRAWSURFACE_LCL sl, RECTL r, int x, int y)
+/* A level that texels are read from: by its LCL, or in DirectX 8 by what
+ * CreateSurfaceEx saw. */
+typedef struct {
+    LPDDRAWI_DDRAWSURFACE_LCL lcl;
+    const SURF *copy;
+    const BYTE *at;
+    LONG pitch;
+    DWORD w, bytes;
+    const FORMAT *f;            /* of compressed ones */
+} SOURCE;
+
+static BOOL from_surface(SOURCE *s)
 {
-    while (dl && sl && sl->lpGbl->wWidth > dl->lpGbl->wWidth)         /* the largest levels may stay behind */
-        sl = next_level(sl);
-    for (; dl && sl; dl = next_level(dl), sl = next_level(sl)) {
-        LPDDRAWI_DDRAWSURFACE_GBL dg = dl->lpGbl, sg = sl->lpGbl;
+    if (s->copy) {
+        const FORMAT *f = s->copy->format ? &texture_formats[s->copy->format - 1] : NULL;
+        if (!f || !s->copy->at)
+            return FALSE;
+        s->at = s->copy->at;
+        s->pitch = s->copy->pitch;
+        s->w = s->copy->w;
+        s->f = f->fourcc ? f : NULL;
+        s->bytes = f->fourcc ? 0 : f->bits / 8;
+        return TRUE;
+    }
+    if (!s->lcl)
+        return FALSE;
+    s->at = (const BYTE *)s->lcl->lpGbl->fpVidMem;
+    s->pitch = s->lcl->lpGbl->lPitch;
+    s->w = s->lcl->lpGbl->wWidth;
+    s->f = compressed(s->lcl);
+    s->bytes = format_of(s->lcl)->dwRGBBitCount / 8;
+    return TRUE;
+}
+
+static BOOL lower(const CONTEXT3D *c, SOURCE *s)
+{
+    if (s->copy)
+        s->copy = s->copy->below ? find_surf(c->dd, c->pid, s->copy->below) : NULL;
+    else
+        s->lcl = next_level(s->lcl);
+    return (s->copy || s->lcl) && from_surface(s);
+}
+
+/* the rectangle of a texture, or of one face, with the levels below */
+static void load_levels(const CONTEXT3D *c, LPDDRAWI_DDRAWSURFACE_LCL dl, SOURCE s, RECTL r, int x, int y)
+{
+    BOOL more = dl && from_surface(&s);
+    while (more && s.w > dl->lpGbl->wWidth)         /* the largest levels may stay behind */
+        more = lower(c, &s);
+    for (; dl && more; dl = next_level(dl), more = lower(c, &s)) {
+        LPDDRAWI_DDRAWSURFACE_GBL dg = dl->lpGbl;
         const FORMAT *f = compressed(dl);
         DWORD bytes = format_of(dl)->dwRGBBitCount / 8;
         int w = r.right - r.left, h = r.bottom - r.top;
         BYTE *to;
         const BYTE *from;
-        if (f ? compressed(sl) != f : compressed(sl) || format_of(sl)->dwRGBBitCount / 8 != bytes)
+        if (s.f != f || (!f && s.bytes != bytes))
             break;
         if (x + w > dg->wWidth)
             w = dg->wWidth - x;
         if (y + h > dg->wHeight)
             h = dg->wHeight - y;
         if (w > 0 && h > 0 && f) {          /* whole blocks, in system memory one behind the other */
-            const DWORD block = f->bits * 2, tight = tight_row(sg->wWidth, f), row = row_of(dg->wWidth, f);
+            const DWORD block = f->bits * 2, tight = tight_row(s.w, f), row = row_of(dg->wWidth, f);
             const DWORD part = tight_row((DWORD)w + (x & 3), f);
             to = (BYTE *)dg->fpVidMem + (DWORD)y / 4 * row + (DWORD)x / 4 * block;
-            from = (const BYTE *)sg->fpVidMem + (DWORD)r.top / 4 * tight + (DWORD)r.left / 4 * block;
+            from = s.at + (DWORD)r.top / 4 * tight + (DWORD)r.left / 4 * block;
             for (DWORD n = rows_of((DWORD)h + (y & 3), f); n; n--, to += row, from += tight)
                 memcpy(to, from, part);
         } else if (w > 0 && h > 0) {
             to = (BYTE *)dg->fpVidMem + y * dg->lPitch + x * (int)bytes;
-            from = (const BYTE *)sg->fpVidMem + r.top * sg->lPitch + r.left * (int)bytes;
-            if (dg->lPitch == sg->lPitch && w * (int)bytes == dg->lPitch)
+            from = s.at + r.top * s.pitch + r.left * (int)bytes;
+            if (dg->lPitch == s.pitch && w * (int)bytes == dg->lPitch)
                 memcpy(to, from, (DWORD)(h * dg->lPitch));
             else
-                for (; h; h--, to += dg->lPitch, from += sg->lPitch)
+                for (; h; h--, to += dg->lPitch, from += s.pitch)
                     memcpy(to, from, (DWORD)w * bytes);
         }
         x >>= 1;
@@ -1609,23 +1676,35 @@ static void load_levels(LPDDRAWI_DDRAWSURFACE_LCL dl, LPDDRAWI_DDRAWSURFACE_LCL 
     }
 }
 
+/* face n of a cube map whose sides have w texels; its smaller levels have the same number */
+static SURF *face_copy(const CONTEXT3D *c, DWORD cube, DWORD w, int n)
+{
+    for (int i = 0; i < PAGES; i++)
+        if (pages[i].dd == c->dd && pages[i].pid == c->pid)
+            for (int k = 0; k < 256; k++)
+                if (surfs[i][k].cube_of == cube && surfs[i][k].face == n + 1 && surfs[i][k].w == w)
+                    return &surfs[i][k];
+    return NULL;
+}
+
 static void load_texture(CONTEXT3D *c, const D3DHAL_DP2TEXBLT *p)
 {
     SURF *d = p->dwDDDestSurface ? find_surf(c->dd, c->pid, p->dwDDDestSurface) : NULL;
     SURF *s = d ? find_surf(c->dd, c->pid, p->dwDDSrcSurface) : NULL;
 
-    if (!d || !s || !d->lcl || !s->lcl)
+    if (!d || !s || !d->lcl || (!s->lcl && !c->dx8))
         return;
     submit();
     engine_wait();                      /* it may still draw with the old texels */
     texels_changed = 1;
     if (!d->cube || !(p->dwFlags & DDSCAPS2_CUBEMAP_ALLFACES)) {
-        load_levels(d->lcl, s->lcl, p->rSrc, p->pDest.x, p->pDest.y);
+        load_levels(c, d->lcl, c->dx8 ? (SOURCE){ .copy = s } : (SOURCE){ .lcl = s->lcl }, p->rSrc, p->pDest.x, p->pDest.y);
         return;
     }
     for (int i = 0; i < FACES; i++)
         if (p->dwFlags & DDSCAPS2_CUBEMAP_POSITIVEX << i)
-            load_levels(face_of(d->lcl, i), face_of(s->lcl, i), p->rSrc, p->pDest.x, p->pDest.y);
+            load_levels(c, face_of(d->lcl, i), c->dx8 ? (SOURCE){ .copy = face_copy(c, p->dwDDSrcSurface, s->w, i) }
+                                                      : (SOURCE){ .lcl = face_of(s->lcl, i) }, p->rSrc, p->pDest.x, p->pDest.y);
 }
 
 /* The texture states of the interfaces before DirectX 7, as the stages'. */
@@ -1698,7 +1777,7 @@ static PARSE_UNKNOWN parse_unknown;
 static const BYTE *buffer(const CONTEXT3D *c, DWORD handle)
 {
     const SURF *s = handle ? find_surf(c->dd, c->pid, handle) : NULL;
-    return s && s->lcl ? (const BYTE *)s->lcl->lpGbl->fpVidMem : NULL;
+    return s ? s->at : NULL;
 }
 
 /* by D3DPRIMITIVETYPE */

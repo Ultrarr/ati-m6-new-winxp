@@ -12,6 +12,7 @@ screen stay in --out.
 """
 import argparse
 import os
+import re
 import shutil
 import signal
 import socket
@@ -178,6 +179,17 @@ def overlays(m):
     return ok
 
 
+def scene_sums(m, log):
+    """Keep the HAL pictures comparable even when software rasterizers differ."""
+    rows = re.findall(r"^D3DTEST: (?:ok|FAIL) (\w+): [^\r\n]*, sum ([\da-fA-F]{8})\r?$", log, re.M)
+    sums = dict(rows)
+    (m.dir / "sums.txt").write_text("".join(f"{scene} {value.lower()}\n" for scene, value in sorted(sums.items())))
+    if len(rows) != 92 or len(sums) != len(rows):
+        print(f"{m.name}: got {len(rows)} picture sums for {len(sums)} distinct scenes, expected 92 of each")
+        return False
+    return True
+
+
 def test(a, base, name, lines, want, timeout):
     m = Machine(a, name, base.disk)
     for f in BENCH_FILES:
@@ -190,6 +202,8 @@ def test(a, base, name, lines, want, timeout):
         ok = False
     ran = [s for s in log.splitlines() if s.startswith("RUN exit")]
     ok = ok and ran == ["RUN exit 0"] * len(lines) and all(w in log for w in want) and "FAIL" not in log
+    if name.startswith("d3dtest"):
+        ok = scene_sums(m, log) and ok
     if name == "d3bench":
         ok = pictures(log) and ok
     if name.startswith("overlay"):

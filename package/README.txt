@@ -62,6 +62,8 @@ Windows не загружается: включите ноутбук, держи
      GDITEST.EXE /D          окна и DirectDraw вперемешку
      DDTEST.EXE /B 16        DirectDraw
      D3DTEST.EXE             Direct3D, 85 сцен
+     GLTEST.EXE              OpenGL: верны ли картинки
+     GLBENCH.EXE             скорость OpenGL
      D3DOLD.EXE              Direct3D для игр времён DirectX 3 и 5
      OVTEST.EXE              видео поверх экрана: 10 картинок из красной, зелёной,
                              синей и белой четвертей, смотреть глазами

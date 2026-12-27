@@ -1,0 +1,63 @@
+/* A line one pixel wide, for ATIM6.DRV and ATIM6XP.DLL. The file that
+ * includes this has clip, a RECT or RECTL, and Box( left, top, right, bottom ),
+ * and defines TIES_LEFT for the rule of Windows XP.
+ * SPDX-License-Identifier: MIT */
+
+/* A line without its last point. Half way between two pixels GDI takes the
+ * upper one, on a steep line Windows 98 the one on the side of the upper end
+ * and Windows XP the left one. How the chip's own lines decide that is not known, so a slanted one is drawn as
+ * boxes, one for each run of pixels in a row or column. */
+static void Line( int x0, int y0, int x1, int y1 )
+{
+    int     dx = x1 - x0, dy = y1 - y0, xs = 1, ys = 1, major, minor, err, left, run;
+
+    if( !dy ) {
+        if( dx > 0 )
+            Box( x0, y0, x1, y0 + 1 );
+        else
+            Box( x1 + 1, y0, x0 + 1, y0 + 1 );
+        return;
+    }
+    if( !dx ) {
+        if( dy > 0 )
+            Box( x0, y0, x0 + 1, y1 );
+        else
+            Box( x0, y1 + 1, x0 + 1, y0 + 1 );
+        return;
+    }
+    if( (x0 < clip.left && x1 < clip.left) || (x0 >= clip.right && x1 >= clip.right) ||
+        (y0 < clip.top && y1 < clip.top) || (y0 >= clip.bottom && y1 >= clip.bottom) )
+        return;
+    if( dx < 0 ) {
+        dx = -dx;
+        xs = -1;
+    }
+    if( dy < 0 ) {
+        dy = -dy;
+        ys = -1;
+    }
+    major = dx >= dy ? dx : dy;
+    minor = dx >= dy ? dy : dx;
+    err = 2 * minor - major;            /* at 0 or above the next pixel is in the next row */
+#ifdef TIES_LEFT
+    if( dx >= dy ? ys > 0 : xs > 0 )
+#else
+    if( ys > 0 )
+#endif
+        err--;
+    for( left = major; left > 0; left -= run ) {
+        run = err < 0 ? (2 * minor - 1 - err) / (2 * minor) : 0;
+        err += 2 * minor * (run + 1) - 2 * major;
+        if( ++run > left )
+            run = left;
+        if( dx >= dy ) {
+            Box( xs > 0 ? x0 : x0 - run + 1, y0, xs > 0 ? x0 + run : x0 + 1, y0 + 1 );
+            x0 += xs * run;
+            y0 += ys;
+        } else {
+            Box( x0, ys > 0 ? y0 : y0 - run + 1, x0 + 1, ys > 0 ? y0 + run : y0 + 1 );
+            y0 += ys * run;
+            x0 += xs;
+        }
+    }
+}

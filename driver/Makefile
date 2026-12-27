@@ -14,9 +14,11 @@ CDLL  = -O2 -march=pentium -mtune=pentium-mmx -std=gnu11 -Wall -Wextra -Wno-unus
 DRV = enable init modes scrsw dibcall palette control dddrv rt16 accel pointer bitmaps
 OBJ = $(DRV:%=$(B)/%.obj) $(B)/u4d.obj $(B)/dibwait.obj $(B)/dibthunk.obj $(B)/sswhook.obj
 
-all: $(B)/atim6.drv $(B)/atim6.vxd $(B)/atim6dd.dll $(B)/atim6gl.dll $(B)/atim6.inf
+all: $(B)/atim6.drv $(B)/atim6.vxd $(B)/atim6dd.dll $(B)/atim6gl.dll $(B)/atim6.inf xp
+# Windows XP; MinGW-w64 alone builds it
+xp: $(B)/atim6mp.sys $(B)/atim6xp.dll $(B)/atim6xp.inf
 
-$(B)/%.obj: drv/%.c m6info.h drv/m6drv.h | $(B)
+$(B)/%.obj: drv/%.c m6info.h line.h drv/m6drv.h | $(B)
 	$(C16) -fo=$@ $<
 $(B)/u4d.obj $(B)/dibwait.obj: $(B)/%.obj: drv/%.asm | $(B)
 	wasm -q -fo=$@ $<
@@ -49,7 +51,7 @@ $(B)/atim6.vxd: $(B)/atim6vxd.obj $(B)/vxd_lib.obj $(B)/fixlink vxd/atim6vxd.lnk
 	cd $(B) && wlink op quiet @../vxd/atim6vxd.lnk
 	$(B)/fixlink -vxd32 $@
 
-$(B)/atim6dd.dll: hal/atim6dd.c hal/atim6cp.c hal/atim6d3d.c hal/atim6ov.c hal/m6hal.h hal/m6ucode.h hal/atim6dd.def hal/ddraw.def m6glhal.h m6info.h $(B)/fixlink
+$(B)/atim6dd.dll: hal/atim6dd.c hal/atim6cp.c hal/atim6d3d.c hal/atim6ov.c hal/m6hal.h hal/m6eng.h hal/m6ucode.h hal/atim6dd.def hal/ddraw.def m6glhal.h m6info.h $(B)/fixlink
 	i686-w64-mingw32-dlltool -k -d hal/ddraw.def -l $(B)/libheap.a
 	$(MCC) $(CDLL) -I. -s -shared -nostdlib -o $@ hal/atim6dd.c hal/atim6cp.c hal/atim6d3d.c hal/atim6ov.c hal/atim6dd.def $(B)/libheap.a -lkernel32 -lgcc \
 	  -Wl,-e,_DllMain@12,--image-base,0xB0060000,--disable-dynamicbase,--disable-nxcompat,--subsystem,windows:4.0
@@ -62,10 +64,23 @@ $(B)/atim6gl.dll: $(GLC) $(wildcard gl/*.h) gl/atim6gl.def gl/kernel32.def m6glh
 	  -lkernel32 -luser32 -lgdi32 -lddraw -lgcc \
 	  -Wl,-e,_DllMain@12,--image-base,0x69D00000,--disable-dynamicbase,--disable-nxcompat,--subsystem,windows:4.0
 
-$(B)/atim6.inf: atim6.inf | $(B)
+$(B)/%.inf: %.inf | $(B)
 	sed 's/$$/\r/' $< > $@
+$(B)/%.inf: xp/%.inf | $(B)
+	sed 's/$$/\r/' $< > $@
+
+# in the kernel: no FPU, no library but GCC's own
+CXP = -O2 -march=pentium -mtune=pentium-mmx -std=gnu11 -Wall -Wextra -Wno-unused-parameter -Wno-cast-function-type -ffreestanding \
+  -fno-asynchronous-unwind-tables -mno-80387 -msoft-float -I. -Ihal -Ixp
+LXP = -s -shared -nostdlib -Wl,--subsystem,native:5.1,--major-os-version,5,--minor-os-version,1,--disable-dynamicbase,--disable-nxcompat,--exclude-all-symbols
+DDK = $(shell $(MCC) -print-sysroot)/usr/i686-w64-mingw32/include/ddk
+$(B)/atim6mp.sys: xp/atim6mp.c xp/atim6xp.h m6info.h | $(B)
+	$(MCC) $(CXP) -I$(DDK) $(LXP) -o $@ xp/atim6mp.c -lvideoprt -lgcc -Wl,-e,_DriverEntry@8,--image-base,0x10000
+XPC = xp/disp.c xp/draw.c xp/text.c xp/pointer.c hal/atim6cp.c
+$(B)/atim6xp.dll: $(XPC) xp/xpdrv.h xp/atim6xp.h xp/ddrawint.h hal/m6eng.h hal/m6ucode.h m6info.h line.h | $(B)
+	$(MCC) $(CXP) $(LXP) -o $@ $(XPC) -lwin32k -lgcc -Wl,-e,_DrvEnableDriver@12,--image-base,0x10000
 $(B):
 	mkdir -p $@
 clean:
 	rm -rf $(B)
-.PHONY: all clean
+.PHONY: all xp clean

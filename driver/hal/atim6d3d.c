@@ -905,8 +905,16 @@ static struct {
 } vs;
 
 static DWORD fvf, stride;       /* of the vertices at hand */
-static enum { FRESH, NEW_TEXTURE, STALE } stale;    /* what changed since the registers were set */
-static SURF *bound;             /* the only texture, when another like it can take its place */
+/* What changed since the registers were set: nothing, the texture of a stage,
+ * states that say what becomes of a finished pixel, or anything else. */
+#define FRESH       0
+#define NEW_TEXTURE(stage) (1u << (stage))
+#define NEW_TEXTURES 7u
+#define NEW_PIXELS  8u
+#define STALE       16u
+static DWORD stale;
+static SURF *bound[UNITS];      /* the stages' textures; NULL: another cannot simply take its place */
+static DWORD stages;            /* a bit for each stage that is on */
 static DWORD at_target, at_depth;       /* where the surfaces drawn to were */
 
 static const BYTE test_of[9] = { 7, 0, 1, 3, 2, 5, 6, 4, 7 };   /* by D3DCMP */
@@ -1054,7 +1062,7 @@ static void place_cube(int unit, const SURF *t)
 static BOOL is_yuv(const SURF *t) { return t->chip == CHIP_YUY2 || t->chip == CHIP_UYVY; }
 
 /* what depends on the texture alone: its place, size and levels */
-static void place_texture(int n, const CONTEXT3D *c, const DWORD *s, const SURF *t, DWORD rest_of_format)
+static inline __attribute__((always_inline)) void place_texture(int n, const CONTEXT3D *c, const DWORD *s, const SURF *t, DWORD rest_of_format)
 {
     const BOOL lin = s[D3DTSS_MINFILTER] >= D3DTFN_LINEAR;
     const DWORD mip = s[D3DTSS_MIPFILTER] + c->dx8;     /* DirectX 8 counts from 0 */
@@ -1095,16 +1103,34 @@ static void place_texture(int n, const CONTEXT3D *c, const DWORD *s, const SURF 
 }
 #define SIZE_BITS (15u << 8 | 15u << 12 | TX_ODD_SIZE)
 
-/* Programs change the texture far more often than anything else. When the
- * new one has the same format as the old, only its place and size differ. */
-static BOOL retexture(const CONTEXT3D *c)
+/* Programs change textures far more often than anything else. When the new
+ * one has the same format as the old, only its place and size differ. */
+static inline BOOL like(const SURF *t, const SURF *old)
 {
-    const SURF *old = bound;
-    SURF *t;
-    if (!old || texels_changed || !(t = texture(c, 0)) || t->chip != old->chip || t->alpha != old->alpha || t->black != old->black || t->cube)
+    return old && t && t->chip == old->chip && t->alpha == old->alpha && t->black == old->black && !t->cube;
+}
+
+static BOOL retexture(const CONTEXT3D *c, DWORD which)
+{
+    which &= stages;
+    if (texels_changed)
         return FALSE;
-    place_texture(0, c, c->tss[0], t, held[UNIT + TXFORMAT] & ~SIZE_BITS);
-    bound = t;
+    if (which & NEW_TEXTURE(0)) {
+        SURF *t = texture(c, 0);
+        if (!like(t, bound[0]) || unit_of[0])
+            return FALSE;
+        place_texture(0, c, c->tss[0], t, held[UNIT + TXFORMAT] & ~SIZE_BITS);
+        bound[0] = t;
+    }
+    for (int n = 1; which >> n; n++)
+        if (which & NEW_TEXTURE(n)) {
+            SURF *t = texture(c, n);
+            const int u = unit_of[n];
+            if (!like(t, bound[n]))
+                return FALSE;
+            place_texture(u, c, c->tss[n], t, held[UNIT + u * UNIT_REGS + TXFORMAT] & ~SIZE_BITS);
+            bound[n] = t;
+        }
     return TRUE;
 }
 
@@ -1304,17 +1330,101 @@ static int bump_stage(const CONTEXT3D *c, SURF **t)
     return bump;
 }
 
+/* What prepare() found out for pixels(). */
+static DWORD target_bits, z_kind;
+
+/* which sides are drawn, with the other bits of the register */
+static void solid(const DWORD *rs, DWORD se)
+{
+    vs.cull = rs[D3DRENDERSTATE_CULLMODE] == D3DCULL_CW ? 1 : rs[D3DRENDERSTATE_CULLMODE] == D3DCULL_CCW ? 2 : 0;
+    set(SETUP, se | (vs.cull == 1 ? 0 : SE_CW_SOLID) | (vs.cull == 2 ? 0 : SE_CCW_SOLID));
+}
+
+/* What becomes of a finished pixel: tests of its alpha, depth and stencil,
+ * blending, dithering. */
+static void pixels(const CONTEXT3D *c)
+{
+    const DWORD *rs = c->rs;
+    LPDDRAWI_DDRAWSURFACE_GBL z = c->zb ? c->zb->lpGbl : NULL;
+    DWORD rb = target_bits | (rs[D3DRENDERSTATE_DITHERENABLE] ? RB_DITHER : RB_ROUND), zs = z_kind;
+
+    if (z) {
+        if (rs[D3DRENDERSTATE_ZENABLE]) {
+            rb |= RB_Z;
+            zs |= ZS_Z_TEST(test(rs[D3DRENDERSTATE_ZFUNC])) | (rs[D3DRENDERSTATE_ZWRITEENABLE] ? ZS_Z_WRITE : 0);
+        }
+        if (rs[D3DRENDERSTATE_STENCILENABLE] && format_of(c->zb)->dwFlags & DDPF_STENCILBUFFER) {
+            rb |= RB_STENCIL;
+            zs |= ZS_S_TEST(test(rs[D3DRENDERSTATE_STENCILFUNC])) | ZS_FAIL((rs[D3DRENDERSTATE_STENCILFAIL] - 1) & 7) |
+                  ZS_PASS((rs[D3DRENDERSTATE_STENCILPASS] - 1) & 7) | ZS_ZFAIL((rs[D3DRENDERSTATE_STENCILZFAIL] - 1) & 7);
+            set(STENCILREF, (rs[D3DRENDERSTATE_STENCILREF] & 255) | (rs[D3DRENDERSTATE_STENCILMASK] & 255) << 16 |
+                            rs[D3DRENDERSTATE_STENCILWRITEMASK] << 24);
+        }
+        if (rb & (RB_Z | RB_STENCIL)) {
+            set(ZOFFSET, card + (z->fpVidMem - m6->fb_lin));
+            set(ZPITCH, (DWORD)z->lPitch / bytes_of(c->zb));
+            set(ZSTENCIL, zs);
+        }
+    }
+    set(MISC, KEY_UNEQUAL | (rs[D3DRENDERSTATE_ALPHAREF] & 255) | test(rs[D3DRENDERSTATE_ALPHAFUNC]) << 8);
+    if (rs[D3DRENDERSTATE_ALPHABLENDENABLE]) {
+        DWORD s = rs[D3DRENDERSTATE_SRCBLEND], d = rs[D3DRENDERSTATE_DESTBLEND];
+        s = s < 14 ? s : 2;
+        d = s >= 12 ? s ^ 1 : d < 12 ? d : 1;       /* 12 and 13 name both factors */
+        rb |= RB_BLEND;
+        set(BLENDS, (DWORD)factor_of[s] << 16 | (DWORD)factor_of[d] << 24);
+    }
+    set(RBCNTL, rb);
+}
+
+/* states of which only pixels() and what repixel() does depend */
+static BOOL of_pixels(DWORD state)
+{
+    switch (state) {
+    case D3DRENDERSTATE_ZFUNC:
+    case D3DRENDERSTATE_ZWRITEENABLE:
+    case D3DRENDERSTATE_ALPHATESTENABLE:
+    case D3DRENDERSTATE_ALPHAREF:
+    case D3DRENDERSTATE_ALPHAFUNC:
+    case D3DRENDERSTATE_ALPHABLENDENABLE:
+    case D3DRENDERSTATE_SRCBLEND:
+    case D3DRENDERSTATE_DESTBLEND:
+    case D3DRENDERSTATE_DITHERENABLE:
+    case D3DRENDERSTATE_CULLMODE:
+    case D3DRENDERSTATE_STENCILENABLE:
+    case D3DRENDERSTATE_STENCILFAIL:
+    case D3DRENDERSTATE_STENCILZFAIL:
+    case D3DRENDERSTATE_STENCILPASS:
+    case D3DRENDERSTATE_STENCILFUNC:
+    case D3DRENDERSTATE_STENCILREF:
+    case D3DRENDERSTATE_STENCILMASK:
+    case D3DRENDERSTATE_STENCILWRITEMASK:
+        return TRUE;
+    }
+    return FALSE;
+}
+
+/* Programs change these between two groups of triangles again and again, and
+ * prepare() does five times as much. */
+static void repixel(const CONTEXT3D *c)
+{
+    const DWORD pp = held[PPCNTL] & ~(DWORD)PP_ALPHA_TEST;
+    pixels(c);
+    solid(c->rs, held[SETUP] & ~(DWORD)(SE_CW_SOLID | SE_CCW_SOLID));
+    set(PPCNTL, pp | (c->rs[D3DRENDERSTATE_ALPHATESTENABLE] ? PP_ALPHA_TEST : 0));
+}
+
 /* brings the registers and vs up to the states; FALSE: no target */
 static BOOL prepare(CONTEXT3D *c)
 {
     const DWORD *rs = c->rs;
     LPDDRAWI_DDRAWSURFACE_GBL g, z = c->zb ? c->zb->lpGbl : NULL;
     const DDPIXELFORMAT *pf;
-    DWORD pp = PP_SCISSOR, rb = RB_ZBLOCK16 | RB_PLANE_MASK, misc, zs = 0, se;
-    int x0, y0, x1, y1, used = 0, bump = -1;
+    DWORD pp = PP_SCISSOR, rb = RB_ZBLOCK16 | RB_PLANE_MASK, se;
+    int x0, y0, x1, y1, bump = -1;
     BOOL shifts = unit_of[0] != 0 || unit_of[1] != 1;
     const int sets = (int)(fvf >> 8 & 15);
-    SURF *only = NULL, *tex[UNITS];
+    SURF *tex[UNITS];
 
     if (!drawable(c->rt))
         return FALSE;
@@ -1328,14 +1438,15 @@ static BOOL prepare(CONTEXT3D *c)
         texels_changed = 0;
     }
     owner = c;
-    bound = NULL;
+    bound[0] = bound[1] = bound[2] = NULL;
+    stages = 0;
     at_target = g->fpVidMem;
     at_depth = z ? z->fpVidMem : 0;
     pf = format_of(c->rt);
     set(TARGET, card + (g->fpVidMem - m6->fb_lin));
     set(TPITCH, (DWORD)g->lPitch / (pf->dwRGBBitCount / 8));
     set(PLANE_BITS, writes(rs[COLOR_WRITES], pf));
-    rb |= RB_FORMAT(target_format(pf)) | (rs[D3DRENDERSTATE_DITHERENABLE] ? RB_DITHER : RB_ROUND);
+    rb |= RB_FORMAT(target_format(pf));
 
     x0 = c->vx > 0 ? c->vx : 0;
     y0 = c->vy > 0 ? c->vy : 0;
@@ -1350,27 +1461,11 @@ static BOOL prepare(CONTEXT3D *c)
     if (z) {
         const BOOL deep = bytes_of(c->zb) == 4;
         const BOOL by_w = rs[D3DRENDERSTATE_ZENABLE] == D3DZB_USEW;
-        zs = by_w ? deep ? ZS_W24 : ZS_W16 : deep ? ZS_Z24 : 0;
+        z_kind = by_w ? deep ? ZS_W24 : ZS_W16 : deep ? ZS_Z24 : 0;
         if (by_w) {
             const float scale = w_scale(c, deep);
             set(W_SCALE, bits(scale));
             set(COORDS, 3 | (scale != 1 ? DIVIDE_W : 0));
-        }
-        if (rs[D3DRENDERSTATE_ZENABLE]) {
-            rb |= RB_Z;
-            zs |= ZS_Z_TEST(test(rs[D3DRENDERSTATE_ZFUNC])) | (rs[D3DRENDERSTATE_ZWRITEENABLE] ? ZS_Z_WRITE : 0);
-        }
-        if (rs[D3DRENDERSTATE_STENCILENABLE] && format_of(c->zb)->dwFlags & DDPF_STENCILBUFFER) {
-            rb |= RB_STENCIL;
-            zs |= ZS_S_TEST(test(rs[D3DRENDERSTATE_STENCILFUNC])) | ZS_FAIL((rs[D3DRENDERSTATE_STENCILFAIL] - 1) & 7) |
-                  ZS_PASS((rs[D3DRENDERSTATE_STENCILPASS] - 1) & 7) | ZS_ZFAIL((rs[D3DRENDERSTATE_STENCILZFAIL] - 1) & 7);
-            set(STENCILREF, (rs[D3DRENDERSTATE_STENCILREF] & 255) | (rs[D3DRENDERSTATE_STENCILMASK] & 255) << 16 |
-                            rs[D3DRENDERSTATE_STENCILWRITEMASK] << 24);
-        }
-        if (rb & (RB_Z | RB_STENCIL)) {
-            set(ZOFFSET, card + (z->fpVidMem - m6->fb_lin));
-            set(ZPITCH, (DWORD)z->lPitch / (deep ? 4 : 2));
-            set(ZSTENCIL, zs);
         }
     }
 
@@ -1383,7 +1478,6 @@ static BOOL prepare(CONTEXT3D *c)
         bump = bump_stage(c, tex);
     vertices(c, tex);
     vs.flat = rs[D3DRENDERSTATE_SHADEMODE] == D3DSHADE_FLAT;
-    vs.cull = rs[D3DRENDERSTATE_CULLMODE] == D3DCULL_CW ? 1 : rs[D3DRENDERSTATE_CULLMODE] == D3DCULL_CCW ? 2 : 0;
     se = SE_ROUND | (c->opengl ? SE_CENTRES_GL : 0) | SE_FLAT_FIRST | SE_FOG_GOURAUD | SE_COLORS(vs.flat ? 1u : 2u);
     if (rs[D3DRENDERSTATE_ZBIAS] && z) {
         const DWORD n = rs[D3DRENDERSTATE_ZBIAS] < 16 ? rs[D3DRENDERSTATE_ZBIAS] : 16;
@@ -1396,12 +1490,10 @@ static BOOL prepare(CONTEXT3D *c)
         set(SLOPE, rs[SLOPE_SCALE_BIAS]);
         set(OFFSET, rs[DEPTH_BIAS]);
     }
-    set(SETUP, se | (vs.cull == 1 ? 0 : SE_CW_SOLID) | (vs.cull == 2 ? 0 : SE_CCW_SOLID));
+    solid(rs, se);
 
-    misc = KEY_UNEQUAL | (rs[D3DRENDERSTATE_ALPHAREF] & 255) | test(rs[D3DRENDERSTATE_ALPHAFUNC]) << 8;
     if (rs[D3DRENDERSTATE_ALPHATESTENABLE])
         pp |= PP_ALPHA_TEST;
-    set(MISC, misc);
     if (rs[D3DRENDERSTATE_SPECULARENABLE] && vs.ospecular)
         pp |= PP_SPECULAR;
     if (rs[D3DRENDERSTATE_FOGENABLE] && (vs.ospecular || vs.table_fog)) {
@@ -1437,9 +1529,10 @@ static BOOL prepare(CONTEXT3D *c)
             if (s[D3DTSS_ADDRESSU] == D3DTADDRESS_BORDER || s[D3DTSS_ADDRESSV] == D3DTADDRESS_BORDER)
                 set(UNIT + u * UNIT_REGS + TXBORDER, s[D3DTSS_BORDERCOLOR]);
             place_texture(u, c, s, t, f);
-            only = t->cube ? NULL : t;
+            if (!t->cube && !rs[D3DRENDERSTATE_COLORKEYENABLE])
+                bound[n] = t;
         }
-        used++;
+        stages |= NEW_TEXTURE(n);
         if (s[D3DTSS_COLOROP] == D3DTOP_DISABLE)
             break;
     }
@@ -1448,16 +1541,7 @@ static BOOL prepare(CONTEXT3D *c)
     for (int n = 0; n < UNITS; n++)
         if (!(pp & PP_TEX(n)) && (!known[UNIT + n * UNIT_REGS + TXFORMAT] || held[UNIT + n * UNIT_REGS + TXFORMAT] & TX_CUBE))
             set(UNIT + n * UNIT_REGS + TXFORMAT, 0);
-    if (used == 1 && !rs[D3DRENDERSTATE_COLORKEYENABLE])
-        bound = only;
 
-    if (rs[D3DRENDERSTATE_ALPHABLENDENABLE]) {
-        DWORD s = rs[D3DRENDERSTATE_SRCBLEND], d = rs[D3DRENDERSTATE_DESTBLEND];
-        s = s < 14 ? s : 2;
-        d = s >= 12 ? s ^ 1 : d < 12 ? d : 1;       /* 12 and 13 name both factors */
-        rb |= RB_BLEND;
-        set(BLENDS, (DWORD)factor_of[s] << 16 | (DWORD)factor_of[d] << 24);
-    }
     if (bump >= 0) {
         const DWORD *s = c->tss[bump];
         pp |= PP_BUMP(unit_of[bump + 1]);
@@ -1469,7 +1553,8 @@ static BOOL prepare(CONTEXT3D *c)
         put(R_WAIT_UNTIL, WAIT_3D_IDLE);
     }
     set(PPCNTL, pp);
-    set(RBCNTL, rb);
+    target_bits = rb;
+    pixels(c);
     return TRUE;
 }
 
@@ -2023,9 +2108,11 @@ static BOOL is_old_state(DWORD s)
 static PARSE_UNKNOWN parse_unknown;
 
 #define READY() \
-    if (stale == NEW_TEXTURE && retexture(c)) \
+    if (stale && stale < STALE && (!(stale & NEW_TEXTURES) || retexture(c, stale & NEW_TEXTURES))) { \
+        if (stale & NEW_PIXELS) \
+            repixel(c); \
         stale = FRESH; \
-    else if (stale) { \
+    } else if (stale) { \
         if (!prepare(c)) { d->ddrval = DDERR_SURFACELOST; return HANDLED; } \
         fill_mode = c->rs[D3DRENDERSTATE_FILLMODE]; \
         stale = FRESH; \
@@ -2122,10 +2209,10 @@ static DWORD draw(LPD3DHAL_DRAWPRIMITIVES2DATA d)
                     if (d->lpdwRStates)
                         d->lpdwRStates[s] = val;
                     if (s == D3DRENDERSTATE_TEXTUREHANDLE) {
-                        if (c->tss[0][D3DTSS_TEXTUREMAP] != val && stale == FRESH)
-                            stale = NEW_TEXTURE;
+                        if (c->tss[0][D3DTSS_TEXTUREMAP] != val)
+                            stale |= NEW_TEXTURE(0);
                     } else if (c->rs[s] != val || is_old_state(s))
-                        stale = STALE;
+                        stale |= of_pixels(s) ? NEW_PIXELS : STALE;
                     c->rs[s] = val;
                     old_state(c, s, val);
                 }
@@ -2141,10 +2228,7 @@ static DWORD draw(LPD3DHAL_DRAWPRIMITIVES2DATA d)
                     t[s->TSState] = s->dwValue;
                     if (s->TSState == D3DTSS_ADDRESS)
                         t[D3DTSS_ADDRESSU] = t[D3DTSS_ADDRESSV] = s->dwValue;
-                    if (s->wStage || s->TSState != D3DTSS_TEXTUREMAP)
-                        stale = STALE;
-                    else if (stale == FRESH)
-                        stale = NEW_TEXTURE;
+                    stale |= s->TSState == D3DTSS_TEXTUREMAP ? NEW_TEXTURE(s->wStage) : STALE;
                 }
             }
             break;

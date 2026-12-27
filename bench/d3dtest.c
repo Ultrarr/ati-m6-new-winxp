@@ -823,6 +823,49 @@ static void s_stencil(void)             /* a mask of two overlapping tiles, then
     quad(0, 0, W, H, .5f, 0xFFFFFF00, 0xFFFFFF00, NONE, NONE);
 }
 
+/* One or two states or textures change before each square, in an order that
+ * looks like chance: what a driver forgets to send shows as a wrong square. */
+static void changes(DWORD seed)
+{
+    static const BYTE some[] = { T565, T1555, T4444, T8888, TLIGHT, T565 };
+    static const BYTE from[4] = { D3DBLEND_SRCALPHA, D3DBLEND_ONE, D3DBLEND_ZERO, D3DBLEND_DESTCOLOR },
+                      to[4] = { D3DBLEND_INVSRCALPHA, D3DBLEND_ONE, D3DBLEND_SRCCOLOR, D3DBLEND_ZERO };
+    static const BYTE compare[4] = { D3DCMP_LESSEQUAL, D3DCMP_ALWAYS, D3DCMP_GREATER, D3DCMP_LESS };
+    tex(0, T565);
+    tex(1, TLIGHT);
+    ts(1, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+    ts(1, D3DTSS_COLORARG2, D3DTA_CURRENT);
+    ts(1, D3DTSS_TEXCOORDINDEX, 0);
+    for (int y = 0; y + 24 <= H; y += 12)
+        for (int x = 0; x + 24 <= W; x += 12) {
+            for (int k = 0; k < 2; k++) {
+                DWORD r;
+                seed = seed * 1103515245 + 12345;
+                r = seed >> 20 & 15;
+                switch (seed >> 16 & 15) {
+                case 0: case 1: case 2: tex(0, some[r % 6]); break;
+                case 3: tex(1, r & 1 ? TLIGHT : T4444); break;
+                case 4: ts(1, D3DTSS_COLOROP, r & 1 ? D3DTOP_MODULATE : D3DTOP_DISABLE); break;
+                case 5: case 6: rs(D3DRENDERSTATE_ALPHABLENDENABLE, r & 1); break;
+                case 7: case 8: rs(D3DRENDERSTATE_SRCBLEND, from[r & 3]); rs(D3DRENDERSTATE_DESTBLEND, to[r & 3]); break;
+                case 9: rs(D3DRENDERSTATE_ZFUNC, compare[r & 3]); break;
+                case 10: rs(D3DRENDERSTATE_ZWRITEENABLE, r & 1); break;
+                case 11: rs(D3DRENDERSTATE_ALPHATESTENABLE, r & 1); break;
+                case 12: rs(D3DRENDERSTATE_ALPHAREF, 40 + r * 8); rs(D3DRENDERSTATE_ALPHAFUNC, r & 1 ? D3DCMP_GREATER : D3DCMP_LESSEQUAL); break;
+                case 13: rs(D3DRENDERSTATE_CULLMODE, r % 6 == 0 ? D3DCULL_CW : r & 1 ? D3DCULL_NONE : D3DCULL_CCW); break;
+                case 14: rs(D3DRENDERSTATE_ZENABLE, r % 4 != 0); break;
+                default: ts(0, D3DTSS_COLOROP, r & 1 ? D3DTOP_MODULATE : D3DTOP_SELECTARG1); break;
+                }
+            }
+            const float z = .1f + .8f * (float)(seed >> 24 & 7) / 8, u = .08f, w = .94f;      /* no texel ends in the middle of a pixel */
+            const struct vtx v[4] = { at((float)x, (float)y, z, 1, 0xE0FFC080, NONE, u, u), at((float)x + 24, (float)y, z, 1, 0xE0FFFFFF, NONE, w, u),
+                                      at((float)x, (float)y + 24, z, 1, 0xE0FFC080, NONE, u, w), at((float)x + 24, (float)y + 24, z, 1, 0xE0FFFFFF, NONE, w, w) };
+            draw(D3DPT_TRIANGLESTRIP, v, 4);
+        }
+}
+static void s_changes(void) { changes(1); }
+static void s_more_changes(void) { changes(77); }
+
 static const struct { const char *name; void (*draw)(void); int off; } scenes[] = {
 #define S(f, off) { #f, f, off }
     S(s_shaded, 10), S(s_565, 16), S(s_1555, 18), S(s_4444, 22), S(s_8888, 18), S(s_replace, 22), S(s_replace_da, 18),
@@ -843,7 +886,7 @@ static const struct { const char *name; void (*draw)(void); int off; } scenes[] 
     S(s_table_linear, 18), S(s_table_exp, 18), S(s_table_exp2, 18), S(s_table_blend, 24),
     S(s_wire, 40), S(s_lines, 40), S(s_points, 14), S(s_viewport, 14), S(s_affine, 16),
     S(s_wide, 16), S(s_anisotropic, 16), S(s_zbias, 10), S(s_into_4444, 18),
-    S(s_dxt1, 18), S(s_dxt3, 18), S(s_dxt5, 18), S(s_yuy2, 18), S(s_uyvy, 18), S(s_odd_size, 18), S(s_after_blit, 16),
+    S(s_dxt1, 18), S(s_dxt3, 18), S(s_dxt5, 18), S(s_yuy2, 18), S(s_uyvy, 18), S(s_changes, 34), S(s_more_changes, 34), S(s_odd_size, 18), S(s_after_blit, 16),
     S(s_w_near, 10), S(s_w_far, 10),
 };
 

@@ -132,20 +132,32 @@ void *memcpy(void *d, const void *s, size_t n)
 
 /* ------------------------------------------------------------ formats */
 
-typedef struct { DWORD bits, a, r, g, b, chip; } FORMAT;
+/* bits of a texel; the compressed ones have blocks of 4 x 4 */
+typedef struct { DWORD bits, a, r, g, b, chip, fourcc; } FORMAT;
 static const FORMAT texture_formats[] = {
-    { 16, 0,          0xF800,   0x07E0, 0x001F, 4 },
-    { 16, 0,          0x7C00,   0x03E0, 0x001F, 3 },
-    { 16, 0x8000,     0x7C00,   0x03E0, 0x001F, 3 },
-    { 16, 0xF000,     0x0F00,   0x00F0, 0x000F, 5 },
-    { 32, 0xFF000000, 0xFF0000, 0xFF00, 0x00FF, 6 },
-    { 32, 0,          0xFF0000, 0xFF00, 0x00FF, 6 },
-    { 8,  0,          0xE0,     0x1C,   0x03,   2 },
+    { 16, 0,          0xF800,   0x07E0, 0x001F, 4, 0 },
+    { 16, 0,          0x7C00,   0x03E0, 0x001F, 3, 0 },
+    { 16, 0x8000,     0x7C00,   0x03E0, 0x001F, 3, 0 },
+    { 16, 0xF000,     0x0F00,   0x00F0, 0x000F, 5, 0 },
+    { 32, 0xFF000000, 0xFF0000, 0xFF00, 0x00FF, 6, 0 },
+    { 32, 0,          0xFF0000, 0xFF00, 0x00FF, 6, 0 },
+    { 8,  0,          0xE0,     0x1C,   0x03,   2, 0 },
+    { 4, 1, 0, 0, 0, 12, MAKEFOURCC('D', 'X', 'T', '1') },
+    { 8, 1, 0, 0, 0, 14, MAKEFOURCC('D', 'X', 'T', '2') },
+    { 8, 1, 0, 0, 0, 14, MAKEFOURCC('D', 'X', 'T', '3') },
+    { 8, 1, 0, 0, 0, 15, MAKEFOURCC('D', 'X', 'T', '4') },
+    { 8, 1, 0, 0, 0, 15, MAKEFOURCC('D', 'X', 'T', '5') },
 };
 #define NFORMATS (sizeof texture_formats / sizeof *texture_formats)
 
 static const FORMAT *find_format(const DDPIXELFORMAT *p)
 {
+    if (p->dwFlags & DDPF_FOURCC) {
+        for (DWORD i = 0; i < NFORMATS; i++)
+            if (texture_formats[i].fourcc && texture_formats[i].fourcc == p->dwFourCC)
+                return &texture_formats[i];
+        return NULL;
+    }
     if (!(p->dwFlags & DDPF_RGB) || p->dwFlags & (DDPF_FOURCC | DDPF_PALETTEINDEXED8 | DDPF_ZBUFFER))
         return NULL;
     for (DWORD i = 0; i < NFORMATS; i++) {
@@ -178,7 +190,7 @@ const DDPIXELFORMAT *format_of(LPDDRAWI_DDRAWSURFACE_LCL s)
 static DWORD target_format(const DDPIXELFORMAT *p)
 {
     const FORMAT *f = find_format(p);
-    return !f || f->chip == 2 ? 0 : f->chip == 5 ? 15 : f->chip;
+    return !f || f->chip == 2 || f->fourcc ? 0 : f->chip == 5 ? 15 : f->chip;
 }
 
 /* Depth buffers have 16 bits, or 24 and perhaps 8 of stencil on top. */
@@ -191,9 +203,17 @@ static BOOL depth_format(const DDPIXELFORMAT *p)
     return p->dwZBufferBitDepth == 16 || p->dwZBufferBitDepth == 32;
 }
 
+static const FORMAT *compressed(LPDDRAWI_DDRAWSURFACE_LCL s)
+{
+    const DDPIXELFORMAT *p = format_of(s);
+    return p->dwFlags & DDPF_FOURCC ? find_format(p) : NULL;
+}
+
 DWORD bytes_of(LPDDRAWI_DDRAWSURFACE_LCL s)
 {
     const DDPIXELFORMAT *p = format_of(s);
+    if (compressed(s))
+        return 0;
     return (s->ddsCaps.dwCaps & DDSCAPS_ZBUFFER ? p->dwZBufferBitDepth : p->dwRGBBitCount) / 8;
 }
 
@@ -280,8 +300,11 @@ static int log2_of(DWORD n)
 
 /* the textures in AGP memory: where programs see them, and the chip */
 
-/* a row of texels, as the chip expects it */
-static DWORD row_of(DWORD w, DWORD bits) { return (w * bits / 8 + 31) & ~31u; }
+/* Bytes of a row of texels or blocks as programs have it in compressed
+ * textures, then as the chip expects it, and how many there are. */
+static DWORD tight_row(DWORD w, const FORMAT *f) { return f->fourcc ? (w + 3) / 4 * f->bits * 2 : w * f->bits / 8; }
+static DWORD row_of(DWORD w, const FORMAT *f) { return (tight_row(w, f) + 31) & ~31u; }
+static DWORD rows_of(DWORD h, const FORMAT *f) { return f->fourcc ? (h + 3) / 4 : h; }
 
 /* The chip gets the address of the largest level alone: the others must
  * follow one behind the other, their rows filled up to 32 bytes. */
@@ -302,10 +325,10 @@ static void describe(SURF *s, LPDDRAWI_DDRAWSURFACE_LCL l)
         return;
     for (; l && s->levels < LEVELS; l = next_level(l), w = w > 1 ? w / 2 : 1, h = h > 1 ? h / 2 : 1) {
         LPDDRAWI_DDRAWSURFACE_GBL g = l->lpGbl;
-        if (g->wWidth != w || g->wHeight != h || (DWORD)g->lPitch != row_of(w, f->bits) ||
+        if (g->wWidth != w || g->wHeight != h || (!f->fourcc && (DWORD)g->lPitch != row_of(w, f)) ||
             g->fpVidMem - m6->fb_lin != end || end >= m6->vram)
             break;
-        end += h * (DWORD)g->lPitch;
+        end += rows_of(h, f) * row_of(w, f);
         s->levels++;
     }
     if (s->levels)
@@ -346,6 +369,7 @@ DWORD WINAPI CreateSurface(LPDDHAL_CREATESURFACEDATA d)
     const DWORD caps = l->ddsCaps.dwCaps;
     const BOOL depth = (caps & DDSCAPS_ZBUFFER) != 0;
     ALIGNMENT a = { depth ? 4096 : 32, depth ? 4096 : 32, { 0, 0 } };
+    const FORMAT *f = depth ? NULL : find_format(format_of(l));
     DWORD bytes = bytes_of(l), all = 0;
     LPVIDMEM heap = &d->lpDD->vmiData.pvmList[0];
     FLATPTR p;
@@ -356,12 +380,12 @@ DWORD WINAPI CreateSurface(LPDDHAL_CREATESURFACEDATA d)
         return HANDLED;
     }
     if (!(caps & (DDSCAPS_TEXTURE | DDSCAPS_ZBUFFER)) ||
-        caps & (DDSCAPS_SYSTEMMEMORY | DDSCAPS_PRIMARYSURFACE | DDSCAPS_FLIP) || !bytes)
+        caps & (DDSCAPS_SYSTEMMEMORY | DDSCAPS_PRIMARYSURFACE | DDSCAPS_FLIP) || (depth ? !bytes : !f))
         return NOTHANDLED;
     for (DWORD i = 0; i < d->dwSCnt; i++) {
         LPDDRAWI_DDRAWSURFACE_GBL g = d->lplpSList[i]->lpGbl;
-        g->lPitch = depth ? (LONG)(((g->wWidth + 63) & ~63u) * bytes) : (LONG)row_of(g->wWidth, bytes * 8);
-        all += (DWORD)g->lPitch * (depth ? (g->wHeight + 15) & ~15u : g->wHeight);
+        g->lPitch = depth ? (LONG)(((g->wWidth + 63) & ~63u) * bytes) : (LONG)row_of(g->wWidth, f);
+        all += (DWORD)g->lPitch * (depth ? (g->wHeight + 15) & ~15u : rows_of(g->wHeight, f));
     }
     p = HeapVidMemAllocAligned(heap, all, 1, &a, NULL);
     if (!p) {
@@ -373,10 +397,13 @@ DWORD WINAPI CreateSurface(LPDDHAL_CREATESURFACEDATA d)
         g->fpVidMem = at;
         g->lpVidMemHeap = heap->lpHeap;
         g->dwReserved1 = i ? 1 : p;
-        at += (DWORD)g->lPitch * g->wHeight;
+        at += (DWORD)g->lPitch * (depth ? g->wHeight : rows_of(g->wHeight, f));
+        /* DirectDraw wants the size of a compressed one here */
+        if (!depth && f->fourcc)
+            g->lPitch = (LONG)(tight_row(g->wWidth, f) * rows_of(g->wHeight, f));
     }
     d->lpDDSurfaceDesc->lPitch = l->lpGbl->lPitch;
-    d->lpDDSurfaceDesc->dwFlags |= DDSD_PITCH;
+    d->lpDDSurfaceDesc->dwFlags |= !depth && f->fourcc ? DDSD_LINEARSIZE : DDSD_PITCH;
     return HANDLED;
 }
 
@@ -489,6 +516,55 @@ static DWORD WINAPI ContextDestroyAll(LPD3DHAL_CONTEXTDESTROYALLDATA d)
             free_context(&contexts[i]);
     d->ddrval = DD_OK;
     return HANDLED;
+}
+
+/* Programs write the blocks of a compressed texture one behind the other,
+ * the chip reads rows of at least 32 bytes. They differ in the smallest
+ * levels only, whose few blocks are moved around a lock. */
+void blocks_for_lock(LPDDRAWI_DDRAWSURFACE_LCL l, BOOL locked)
+{
+    LPDDRAWI_DDRAWSURFACE_GBL g = l->lpGbl;
+    const FORMAT *f = compressed(l);
+    DWORD tight, row, rows;
+    BYTE *p = (BYTE *)g->fpVidMem;
+
+    if (!f || !g->dwReserved1 || !!l->dwReserved1 == !!locked)
+        return;
+    tight = tight_row(g->wWidth, f);
+    row = row_of(g->wWidth, f);
+    rows = rows_of(g->wHeight, f);
+    if (tight == row)
+        return;
+    l->dwReserved1 = locked;
+    if (locked)
+        for (DWORD i = 1; i < rows; i++)
+            memcpy(p + i * tight, p + i * row, tight);
+    else
+        while (--rows)
+            memcpy(p + rows * row, p + rows * tight, tight);
+}
+
+/* A copy of blocks from one compressed texture in video memory to another. */
+BOOL copy_blocks(LPDDRAWI_DDRAWSURFACE_LCL to, const RECTL *d, LPDDRAWI_DDRAWSURFACE_LCL from, const RECTL *s)
+{
+    const FORMAT *f = compressed(to);
+    const DWORD block = f ? f->bits * 2 : 0;
+    const BYTE *a;
+    BYTE *b;
+    DWORD ra, rb;
+
+    if (!f || compressed(from) != f || (d->left | d->top | s->left | s->top) & 3 || !to->lpGbl->dwReserved1 ||
+        !from->lpGbl->dwReserved1 || d->right - d->left != s->right - s->left || d->bottom - d->top != s->bottom - s->top)
+        return FALSE;
+    ra = row_of(from->lpGbl->wWidth, f);
+    rb = row_of(to->lpGbl->wWidth, f);
+    a = (const BYTE *)from->lpGbl->fpVidMem + (DWORD)s->top / 4 * ra + (DWORD)s->left / 4 * block;
+    b = (BYTE *)to->lpGbl->fpVidMem + (DWORD)d->top / 4 * rb + (DWORD)d->left / 4 * block;
+    submit();
+    engine_wait();
+    for (DWORD n = rows_of((DWORD)(d->bottom - d->top), f); n; n--, a += ra, b += rb)
+        memcpy(b, a, tight_row((DWORD)(d->right - d->left), f));
+    return TRUE;
 }
 
 DWORD WINAPI DestroySurface(LPDDHAL_DESTROYSURFACEDATA d)
@@ -1282,17 +1358,25 @@ static void load_texture(CONTEXT3D *c, const D3DHAL_DP2TEXBLT *p)
     engine_wait();                      /* it may still draw with the old texels */
     for (; dl && sl; dl = next_level(dl), sl = next_level(sl)) {
         LPDDRAWI_DDRAWSURFACE_GBL dg = dl->lpGbl, sg = sl->lpGbl;
+        const FORMAT *f = compressed(dl);
         DWORD bytes = format_of(dl)->dwRGBBitCount / 8;
         int w = r.right - r.left, h = r.bottom - r.top;
         BYTE *to;
         const BYTE *from;
-        if (format_of(sl)->dwRGBBitCount / 8 != bytes)
+        if (f ? compressed(sl) != f : compressed(sl) || format_of(sl)->dwRGBBitCount / 8 != bytes)
             break;
         if (x + w > dg->wWidth)
             w = dg->wWidth - x;
         if (y + h > dg->wHeight)
             h = dg->wHeight - y;
-        if (w > 0 && h > 0) {
+        if (w > 0 && h > 0 && f) {          /* whole blocks, in system memory one behind the other */
+            const DWORD block = f->bits * 2, tight = tight_row(sg->wWidth, f), row = row_of(dg->wWidth, f);
+            const DWORD part = tight_row((DWORD)w + (x & 3), f);
+            to = (BYTE *)dg->fpVidMem + (DWORD)y / 4 * row + (DWORD)x / 4 * block;
+            from = (const BYTE *)sg->fpVidMem + (DWORD)r.top / 4 * tight + (DWORD)r.left / 4 * block;
+            for (DWORD n = rows_of((DWORD)h + (y & 3), f); n; n--, to += row, from += tight)
+                memcpy(to, from, part);
+        } else if (w > 0 && h > 0) {
             to = (BYTE *)dg->fpVidMem + y * dg->lPitch + x * (int)bytes;
             from = (const BYTE *)sg->fpVidMem + r.top * sg->lPitch + r.left * (int)bytes;
             if (dg->lPitch == sg->lPitch && w * (int)bytes == dg->lPitch)
@@ -1760,6 +1844,11 @@ void d3d_init(M6CB32 *cb)
         s->dwFlags = DDSD_CAPS | DDSD_PIXELFORMAT;
         s->ddsCaps.dwCaps = DDSCAPS_TEXTURE;
         s->ddpfPixelFormat.dwSize = sizeof(DDPIXELFORMAT);
+        if (f->fourcc) {
+            s->ddpfPixelFormat.dwFlags = DDPF_FOURCC;
+            s->ddpfPixelFormat.dwFourCC = f->fourcc;
+            continue;
+        }
         s->ddpfPixelFormat.dwFlags = DDPF_RGB | (f->a ? DDPF_ALPHAPIXELS : 0);
         s->ddpfPixelFormat.dwRGBBitCount = f->bits;
         s->ddpfPixelFormat.dwRBitMask = f->r;

@@ -60,6 +60,8 @@ void texels_change(void);       /* somebody else writes to a texture */
 const DDPIXELFORMAT *format_of(LPDDRAWI_DDRAWSURFACE_LCL s);
 DWORD bytes_of(LPDDRAWI_DDRAWSURFACE_LCL s);    /* per pixel, also of a depth buffer */
 BOOL depth_fill(LPDDRAWI_DDRAWSURFACE_LCL z, const RECTL *r, DWORD value);
+void blocks_for_lock(LPDDRAWI_DDRAWSURFACE_LCL l, BOOL locked);   /* compressed textures */
+BOOL copy_blocks(LPDDRAWI_DDRAWSURFACE_LCL to, const RECTL *d, LPDDRAWI_DDRAWSURFACE_LCL from, const RECTL *s);
 BOOL d3d_can_create(LPDDSURFACEDESC s);
 DWORD WINAPI CreateSurface(LPDDHAL_CREATESURFACEDATA d);
 DWORD WINAPI DestroySurface(LPDDHAL_DESTROYSURFACEDATA d);

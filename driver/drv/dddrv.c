@@ -42,7 +42,7 @@ typedef struct {
     DDHAL_DDPALETTECALLBACKS_t  pal;
     DDHAL_DDEXEBUFCALLBACKS_t   exe;
     DDHALMODEINFO_t             modes[M6_MODES];
-    DWORD                       fourcc[4];
+    DWORD                       fourcc[9];
 } HALDATA;
 
 static const DD32BITDRIVERDATA_t dll = { "atim6dd.dll", "DriverInit", 0 };
@@ -137,7 +137,9 @@ BOOL DDCreateDriverObject( int bReset )
     h->info.ddCaps.ddsCaps.dwCaps = DDSCAPS_OFFSCREENPLAIN | DDSCAPS_PRIMARYSURFACE | DDSCAPS_FLIP;
     SetRop( h->info.ddCaps.dwRops, 0xCC );          /* SRCCOPY */
     if( cb->UpdateOverlay ) {
-        static const DWORD fourcc[4] = { 0x32595559ul, 0x59565955ul, 0x32315659ul, 0x56555949ul };  /* YUY2 UYVY YV12 IYUV */
+        /* YUY2 UYVY YV12 IYUV, for textures DXT1 to DXT5 */
+        static const DWORD fourcc[9] = { 0x32595559ul, 0x59565955ul, 0x32315659ul, 0x56555949ul, 0x31545844ul,
+                                         0x32545844ul, 0x33545844ul, 0x34545844ul, 0x35545844ul };
 
         h->info.ddCaps.dwCaps    |= DDCAPS_OVERLAY | DDCAPS_OVERLAYFOURCC | DDCAPS_OVERLAYSTRETCH;
         h->info.ddCaps.dwCKeyCaps |= DDCKEYCAPS_DESTOVERLAY | DDCKEYCAPS_DESTOVERLAYONEACTIVE;
@@ -148,7 +150,7 @@ BOOL DDCreateDriverObject( int bReset )
         h->info.ddCaps.dwMaxVisibleOverlays = 1;
         h->info.ddCaps.dwMinOverlayStretch  = 250;      /* thousandths */
         h->info.ddCaps.dwMaxOverlayStretch  = 16000;
-        h->info.ddCaps.dwNumFourCCCodes     = 4;
+        h->info.ddCaps.dwNumFourCCCodes     = cb->d3d_global ? 9 : 4;
         _fmemcpy( h->fourcc, fourcc, sizeof( fourcc ) );
         h->info.lpdwFourCC = h->fourcc;
     }

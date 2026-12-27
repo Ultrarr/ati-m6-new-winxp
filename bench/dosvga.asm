@@ -1,6 +1,7 @@
 ; DOSVGA.COM: run it in a DOS window. It calls the card's BIOS as programs do
-; (INT 10h, text and graphics modes) and looks whether the desktop's mode
-; stays in the card's CRTC_GEN_CNTL. Says PASS or FAIL, also to port E9h.
+; (INT 10h, text modes: for others Windows 98 gives the program the whole
+; screen) and looks whether the desktop's mode stays in the card's
+; CRTC_GEN_CNTL. Says PASS or FAIL, also to port E9h.
 ;
 ; DOSVGA /F: sets a graphics mode with INT 10h, for which the system gives the
 ; program the whole screen, and text again; now the card must follow. After it
@@ -51,6 +52,7 @@ rage:   mov     dl, al
         mov     before, eax
         mov     si, offset was
         call    say
+        mov     eax, before
         call    hex
 
         cmp     byte ptr ds:[80h], 0
@@ -104,9 +106,11 @@ full:   mov     ax, 4F02h
         pop     eax
         pop     ecx
         mov     si, offset bad2
-        test    eax, 01000000h      ; text: not the extended mode
+        cmp     eax, before         ; Windows 98 is back in the window
+        je      back
+        test    eax, 01000000h      ; or text: not the extended mode
         jnz     fail
-        test    ecx, 01000000h
+back:   test    ecx, 01000000h
         jz      fail
         mov     si, offset pass
         call    say
@@ -177,9 +181,7 @@ say:    lodsb
 said:   ret
 
 modes   dw      3, 0
-        dw      13h, 0
-        dw      4F02h, 101h
-        dw      4F02h, 4111h
+        dw      83h, 0
         dw      3, 0
 endmode label   word
 was     db      'DOSVGA: CRTC_GEN_CNTL ', 0

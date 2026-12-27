@@ -224,6 +224,13 @@ static uint32_t mc_read(ATIVGAState *s, uint32_t addr)
     return le32_to_cpu(v);
 }
 
+static double as_float(uint32_t v)
+{
+    float f;
+    memcpy(&f, &v, 4);
+    return f;
+}
+
 /* ----------------------------------------------------------- 3D: state */
 
 #define PP_MISC         0x1c14
@@ -242,6 +249,8 @@ static uint32_t mc_read(ATIVGAState *s, uint32_t addr)
 #define PP_TX(n, r)     (0x1c54 + (n) * 0x18 + (r) * 4)
 enum { TXFILTER, TXFORMAT, TXOFFSET, TXCBLEND, TXABLEND, TFACTOR };
 #define PP_BORDER_COLOR(n) (0x1d40 + (n) * 4)
+#define SE_ZBIAS_FACTOR 0x1db0
+#define SE_ZBIAS_CONSTANT 0x1db4
 #define SE_LINE_WIDTH   0x1db8
 #define RB3D_STENCILREFMASK 0x1d7c
 #define RB3D_ROPCNTL    0x1d80
@@ -487,12 +496,21 @@ static void sample_level(ATIVGAState *s, const Texture *t, int n, int l,
     }
 }
 
-static void sample(ATIVGAState *s, const Texture *t, int n, double u, double v,
-                   double lod, double *out)
+/* How a unit's coordinates change around a pixel. For anisotropic filters
+ * a row of probes lies along the longer side of the pixel's print. */
+typedef struct { double lod, du, dv; int probes; } Print;
+
+static void sample_print(ATIVGAState *s, const Texture *t, int n, double u,
+                         double v, double lod, double *out)
 {
     uint32_t filter = REG(PP_TX(n, TXFILTER));
     int min = filter >> 1 & 15, bias = (int8_t)(filter >> 8), l;
     double c[4], part;
+
+    if (min >= 8) {                     /* anisotropic, else as these */
+        static const uint8_t like[4] = { 0, 1, 6, 7 };
+        min = like[min & 3];
+    }
 
     lod += bias < 0 ? bias / 128.0 : bias / 32.0;
     if (lod <= 0) {
@@ -516,6 +534,26 @@ static void sample(ATIVGAState *s, const Texture *t, int n, double u, double v,
         }
     } else {
         sample_level(s, t, n, (int)floor(lod + 0.5), min & 4, u, v, out);
+    }
+}
+
+static void sample(ATIVGAState *s, const Texture *t, int n, double u, double v,
+                   const Print *p, double *out)
+{
+    double c[4], at;
+    int i, k;
+
+    if (p->probes < 2) {
+        sample_print(s, t, n, u, v, p->lod, out);
+        return;
+    }
+    memset(out, 0, 4 * sizeof(double));
+    for (k = 0; k < p->probes; k++) {
+        at = (k + 0.5) / p->probes - 0.5;
+        sample_print(s, t, n, u + at * p->du, v + at * p->dv, p->lod, c);
+        for (i = 0; i < 4; i++) {
+            out[i] += c[i] / p->probes;
+        }
     }
 }
 
@@ -638,7 +676,8 @@ static uint32_t narrow(double v, int bits, bool dither, int x, int y)
 }
 
 static void pixel(Target *t, int x, int y, double depth, const double *diffuse,
-                  const double *specular, double st[3][2], const double *lod)
+                  const double *specular, double st[3][2],
+                  const Print *print)
 {
     ATIVGAState *s = t->s;
     uint32_t pp = REG(PP_CNTL), rb = REG(RB3D_CNTL), misc = REG(PP_MISC);
@@ -676,7 +715,7 @@ static void pixel(Target *t, int x, int y, double depth, const double *diffuse,
                     return;
                 }
             }
-            sample(s, u, n, st[n][0], st[n][1], lod[n], tex[n]);
+            sample(s, u, n, st[n][0], st[n][1], &print[n], tex[n]);
             if (!(REG(PP_TX(n, TXFORMAT)) & BIT(6))) {
                 tex[n][3] = 255;        /* ALPHA_IN_MAP is not set */
             }
@@ -753,6 +792,10 @@ static void pixel(Target *t, int x, int y, double depth, const double *diffuse,
             }
         } else if (t->cformat == 4) {
             unpack565(old, dst);
+        } else if (t->cformat == 15) {
+            for (i = 0; i < 4; i++) {
+                dst[i] = (old >> 4 * i & 15) * 17;
+            }
         } else {
             dst[0] = wide(old & 31, 5);
             dst[1] = wide(old >> 5 & 31, 5);
@@ -772,6 +815,11 @@ static void pixel(Target *t, int x, int y, double depth, const double *diffuse,
     } else if (t->cformat == 4) {
         v = narrow(cur[0], 5, dither, x, y) | narrow(cur[1], 6, dither, x, y) << 5
           | narrow(cur[2], 5, dither, x, y) << 11;
+    } else if (t->cformat == 15) {
+        v = 0;
+        for (i = 0; i < 4; i++) {
+            v |= narrow(cur[i], 4, dither, x, y) << 4 * i;
+        }
     } else {
         v = narrow(cur[0], 5, dither, x, y) | narrow(cur[1], 5, dither, x, y) << 5
           | narrow(cur[2], 5, dither, x, y) << 10 | (cur[3] >= 127.5) << 15;
@@ -796,7 +844,8 @@ static bool target(ATIVGAState *s, Target *t)
     t->s = s;
     t->cformat = rb >> 10 & 15;
     t->cbytes = t->cformat == 6 ? 4 : 2;
-    if (t->cformat != 6 && t->cformat != 4 && t->cformat != 3) {
+    if (t->cformat != 6 && t->cformat != 4 && t->cformat != 3 &&
+        t->cformat != 15) {
         qemu_log_mask(LOG_UNIMP, "r100: RB3D_CNTL %08x\n", rb);
         return false;
     }
@@ -864,6 +913,25 @@ static double nearest_pixel_fraction(ATIVGAState *s, double v)
     return (REG(SE_CNTL) >> 28 & 3 ? floor(v * k + 0.5) : floor(v * k)) / k;
 }
 
+/* from the steps of the coordinates to the right and down */
+static Print footprint(ATIVGAState *s, const Texture *t, int n, double ur,
+                       double vr, double ud, double vd)
+{
+    uint32_t filter = REG(PP_TX(n, TXFILTER));
+    double right = hypot(ur * t->w, vr * t->h);
+    double down = hypot(ud * t->w, vd * t->h);
+    double more = MAX(right, down), less = MIN(right, down);
+    Print p = { 0, right > down ? ur : ud, right > down ? vr : vd, 1 };
+
+    if ((filter >> 1 & 15) >= 8 && more > 1) {
+        int most = 1 << MIN(filter >> 5 & 7, 4);
+        p.probes = clampd(ceil(more / MAX(less, 1) - 0.01), 1, most);
+        more /= p.probes;
+    }
+    p.lod = more > 0 ? log2(more) : -99;
+    return p;
+}
+
 static void triangle(Target *t, const Vertex *v0, const Vertex *v1,
                      const Vertex *v2)
 {
@@ -904,6 +972,10 @@ static void triangle(Target *t, const Vertex *v0, const Vertex *v1,
         PLANE(p, how ? u0->m : 0, how ? u1->m : 0, how ? u2->m : 0); \
     } while (0)
     PLANE(z, v0->z, v1->z, v2->z);
+    if (se & BIT(18)) {
+        z.a += as_float(REG(SE_ZBIAS_FACTOR)) * MAX(fabs(z.dx), fabs(z.dy)) +
+               as_float(REG(SE_ZBIAS_CONSTANT));
+    }
     PLANE(w, v0->w, v1->w, v2->w);
     for (i = 0; i < 4; i++) {
         SHADED(c[i], c[i], i < 3 ? 8 : 10);
@@ -924,7 +996,8 @@ static void triangle(Target *t, const Vertex *v0, const Vertex *v1,
     y1 = MIN(t->y1 - 1, floor(MAX(MAX(y[0], y[1]), y[2])));
     for (py = y0; py <= y1; py++) {
         for (px = x0; px <= x1; px++) {
-            double dc[4], df[4], uv[3][2] = { { 0 } }, lod[3] = { 0 };
+            double dc[4], df[4], uv[3][2] = { { 0 } };
+            Print print[3] = { { 0 } };
             bool in = true;
             for (i = 0; i < 3 && in; i++) {
                 int j = i == 2 ? 0 : i + 1;
@@ -946,7 +1019,7 @@ static void triangle(Target *t, const Vertex *v0, const Vertex *v1,
                 df[i] = clampd(at(&f[i], px, py), 0, 255);
             }
             for (n = 0; n < 3; n++) {
-                double q, qx, qy, a, b, len;
+                double q, qx, qy, a, b, c0, c1;
                 if (!(pp >> (4 + n) & 1)) {
                     continue;
                 }
@@ -958,22 +1031,20 @@ static void triangle(Target *t, const Vertex *v0, const Vertex *v1,
                 }
                 uv[n][0] = at(&st[n][0], px, py) / q;
                 uv[n][1] = at(&st[n][1], px, py) / q;
-                a = (at(&st[n][0], px + 1, py) / qx - uv[n][0]) * t->tex[n].w;
-                b = (at(&st[n][1], px + 1, py) / qx - uv[n][1]) * t->tex[n].h;
-                len = a * a + b * b;
-                a = (at(&st[n][0], px, py + 1) / qy - uv[n][0]) * t->tex[n].w;
-                b = (at(&st[n][1], px, py + 1) / qy - uv[n][1]) * t->tex[n].h;
-                len = MAX(len, a * a + b * b);
-                lod[n] = len > 0 ? log2(len) / 2 : -99;
+                a = at(&st[n][0], px + 1, py) / qx - uv[n][0];
+                b = at(&st[n][1], px + 1, py) / qx - uv[n][1];
+                c0 = at(&st[n][0], px, py + 1) / qy - uv[n][0];
+                c1 = at(&st[n][1], px, py + 1) / qy - uv[n][1];
+                print[n] = footprint(s, &t->tex[n], n, a, b, c0, c1);
             }
-            pixel(t, px, py, at(&z, px, py), dc, df, uv, lod);
+            pixel(t, px, py, at(&z, px, py), dc, df, uv, print);
         }
     }
 }
 
 /* lines and points as thin rectangles */
 static void bar(Target *t, const Vertex *a, const Vertex *b, double dx,
-                double dy)
+                double dy, uint32_t biased)
 {
     ATIVGAState *s = t->s;
     uint32_t se = REG(SE_CNTL);
@@ -984,7 +1055,7 @@ static void bar(Target *t, const Vertex *a, const Vertex *b, double dx,
         c[i].x += i == 1 || i == 2 ? dx : -dx;
         c[i].y += i == 1 || i == 2 ? dy : -dy;
     }
-    REG(SE_CNTL) |= 0x1e;               /* no culling */
+    REG(SE_CNTL) = (se & ~BIT(18)) | 0x1e | (se & biased ? BIT(18) : 0);
     triangle(t, &c[0], &c[1], &c[2]);
     triangle(t, &c[0], &c[2], &c[3]);
     REG(SE_CNTL) = se;
@@ -995,9 +1066,9 @@ static void line(Target *t, const Vertex *a, const Vertex *b)
     ATIVGAState *s = t->s;
     double half = (REG(SE_LINE_WIDTH) & 0xffff) / 32.0;
     if (fabs(a->x - b->x) >= fabs(a->y - b->y)) {
-        bar(t, a, b, 0, half);
+        bar(t, a, b, 0, half, BIT(17));
     } else {
-        bar(t, a, b, half, 0);
+        bar(t, a, b, half, 0, BIT(17));
     }
 }
 
@@ -1006,7 +1077,7 @@ static void point(Target *t, const Vertex *a)
     Vertex l = *a, r = *a;
     l.x -= 0.5;
     r.x += 0.5;
-    bar(t, &l, &r, 0, 0.5);
+    bar(t, &l, &r, 0, 0.5, BIT(16));
 }
 
 static void draw(ATIVGAState *s, uint32_t fmt, uint32_t cntl,

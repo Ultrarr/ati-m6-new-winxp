@@ -129,7 +129,10 @@ DWORD WINAPI __loadds RealizeObject( LPPDEVICE lpDev, WORD style, LPVOID in, LPV
         b->d.deBitsPixel    = (BYTE)wBpp;
         b->d.deBitsOffset   = found;
         b->d.deBitsSelector = (WORD)m6->fb_sel;
-        b->d.deFlags        = VRAM | OFFSCREEN | (lpDriverPDevice->deFlags & (FIVE6FIVE | PALETTIZED));
+        /* Without MINIDRIVER a bitmap of 32 bits has no flag left once it moves
+         * to memory. The DIB engine then refuses GetDIBits, and Windows 98,
+         * which saves device bitmaps that way before a mode set, crashes. */
+        b->d.deFlags        = VRAM | OFFSCREEN | (lpDriverPDevice->deFlags & (MINIDRIVER | FIVE6FIVE | PALETTIZED));
         b->d.deVersion      = VER_DIBENG;
         b->d.deBitmapInfo   = lpDriverPDevice->deBitmapInfo;
         b->d.deBeginAccess  = BeginAccess;

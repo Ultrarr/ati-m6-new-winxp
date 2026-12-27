@@ -60,6 +60,8 @@ Windows не загружается: включите ноутбук, держи
      DDTEST.EXE /B 16        DirectDraw
      D3DTEST.EXE             Direct3D, 82 сцены
      D3DOLD.EXE              Direct3D для игр времён DirectX 3 и 5
+     OVTEST.EXE              видео поверх экрана: 10 картинок из красной, зелёной,
+                             синей и белой четвертей, смотреть глазами
      D3BENCH.EXE             скорость Direct3D
 
 На Windows 98 SE D3DTEST пишет FAIL во многих сценах, даже когда чип рисует верно:

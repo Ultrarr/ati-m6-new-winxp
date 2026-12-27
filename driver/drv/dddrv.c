@@ -42,6 +42,7 @@ typedef struct {
     DDHAL_DDPALETTECALLBACKS_t  pal;
     DDHAL_DDEXEBUFCALLBACKS_t   exe;
     DDHALMODEINFO_t             modes[M6_MODES];
+    DWORD                       fourcc[4];
 } HALDATA;
 
 static const DD32BITDRIVERDATA_t dll = { "atim6dd.dll", "DriverInit", 0 };
@@ -135,6 +136,22 @@ BOOL DDCreateDriverObject( int bReset )
     h->info.ddCaps.dwCKeyCaps     = DDCKEYCAPS_SRCBLT;
     h->info.ddCaps.ddsCaps.dwCaps = DDSCAPS_OFFSCREENPLAIN | DDSCAPS_PRIMARYSURFACE | DDSCAPS_FLIP;
     SetRop( h->info.ddCaps.dwRops, 0xCC );          /* SRCCOPY */
+    if( cb->UpdateOverlay ) {
+        static const DWORD fourcc[4] = { 0x32595559ul, 0x59565955ul, 0x32315659ul, 0x56555949ul };  /* YUY2 UYVY YV12 IYUV */
+
+        h->info.ddCaps.dwCaps    |= DDCAPS_OVERLAY | DDCAPS_OVERLAYFOURCC | DDCAPS_OVERLAYSTRETCH;
+        h->info.ddCaps.dwCKeyCaps |= DDCKEYCAPS_DESTOVERLAY | DDCKEYCAPS_DESTOVERLAYONEACTIVE;
+        h->info.ddCaps.dwFXCaps  |= DDFXCAPS_OVERLAYSHRINKX | DDFXCAPS_OVERLAYSHRINKXN | DDFXCAPS_OVERLAYSHRINKY |
+                                    DDFXCAPS_OVERLAYSHRINKYN | DDFXCAPS_OVERLAYSTRETCHX | DDFXCAPS_OVERLAYSTRETCHXN |
+                                    DDFXCAPS_OVERLAYSTRETCHY | DDFXCAPS_OVERLAYSTRETCHYN;
+        h->info.ddCaps.ddsCaps.dwCaps      |= DDSCAPS_OVERLAY;
+        h->info.ddCaps.dwMaxVisibleOverlays = 1;
+        h->info.ddCaps.dwMinOverlayStretch  = 250;      /* thousandths */
+        h->info.ddCaps.dwMaxOverlayStretch  = 16000;
+        h->info.ddCaps.dwNumFourCCCodes     = 4;
+        _fmemcpy( h->fourcc, fourcc, sizeof( fourcc ) );
+        h->info.lpdwFourCC = h->fourcc;
+    }
     if( cb->d3d_global ) {
         h->info.ddCaps.dwCaps         |= DDCAPS_3D | DDCAPS_BLTDEPTHFILL;
         h->info.ddCaps.dwCaps2        |= 0x1000;              /* wider than the screen */
@@ -169,6 +186,9 @@ BOOL DDCreateDriverObject( int bReset )
     CB32( surf, DDHAL_SURFCB32_GETBLTSTATUS,     GetBltStatus )
     CB32( surf, DDHAL_SURFCB32_FLIP,             Flip )
     CB32( surf, DDHAL_SURFCB32_GETFLIPSTATUS,    GetFlipStatus )
+    CB32( surf, DDHAL_SURFCB32_SETCOLORKEY,      SetColorKey )
+    CB32( surf, DDHAL_SURFCB32_UPDATEOVERLAY,    UpdateOverlay )
+    CB32( surf, DDHAL_SURFCB32_SETOVERLAYPOSITION, SetOverlayPosition )
 #undef CB32
 
     return( SetInfo( &h->info, bReset ) );

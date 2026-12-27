@@ -21,6 +21,7 @@
 #include "qemu/timer.h"
 #include "hw/pci/pci_device.h"
 #include "ati_int.h"
+#include "ui/console.h"
 #include "ati_regs.h"
 
 #define FRAME_NS (NANOSECONDS_PER_SECOND / 60)
@@ -1265,6 +1266,139 @@ static void cp_run(ATIVGAState *s)
     }
 }
 
+/* ------------------------------------------------- the video overlay */
+
+#define OV0_Y_X_START   0x400
+#define OV0_Y_X_END     0x404
+#define OV0_REG_LOAD    0x410
+#define OV0_LAST        0x4fc
+/* what the chip took at the last blank without a lock */
+#define TAKEN(r) (s->ov0[((r) - OV0_Y_X_START) / 4])
+
+static void overlay_take(ATIVGAState *s)
+{
+    int64_t in;
+
+    if (REG(OV0_REG_LOAD) & 1 || frame_now(&in) <= s->ov0_frame) {
+        return;
+    }
+    memcpy(s->ov0, &REG(OV0_Y_X_START), sizeof(s->ov0));
+    s->ov0_waits = false;
+}
+
+/* BT.601, limited range: as the driver's OV0_LIN_TRANS say it */
+static uint32_t rgb_of(int y, int u, int v)
+{
+    double l = 1.164 * (y - 16);
+    int r = clampd(l + 1.596 * (v - 128), 0, 255);
+    int g = clampd(l - 0.392 * (u - 128) - 0.813 * (v - 128), 0, 255);
+    int b = clampd(l + 2.017 * (u - 128), 0, 255);
+    return r << 16 | g << 8 | b;
+}
+
+/* draws it on the picture of the screen, not into the video memory */
+static void overlay_draw(ATIVGAState *s)
+{
+    DisplaySurface *to = qemu_console_surface(s->vga.con);
+    int bpp = s->vga.vbe_regs[VBE_DISPI_INDEX_BPP], x, y, i;
+    int f = TAKEN(OV0_SCALE_CNTL) >> 8 & 15;
+    int x0 = (TAKEN(OV0_Y_X_START) & 0xffff) - 8;
+    int y0 = TAKEN(OV0_Y_X_START) >> 16;
+    int x1 = MIN((TAKEN(OV0_Y_X_END) & 0xffff) - 8, surface_width(to));
+    int y1 = MIN(TAKEN(OV0_Y_X_END) >> 16, surface_height(to));
+    /* pixels of the source for one of the screen, ECP_DIV being 1 */
+    double across = (TAKEN(0x480) & 0xffff) / 4096.0
+                  * (1 << ((TAKEN(0x484) & 15) - 1))
+                  * (TAKEN(0x484) & 16 ? 2 : 1);
+    double down = TAKEN(0x424) / (double)(1 << 20);
+    int left = TAKEN(0x494) >> 16, right = TAKEN(0x494) & 0xffff;
+    int lines = (TAKEN(0x430) >> 16) + 1;
+    uint32_t low = TAKEN(0x4ec) & 0xffffff, high = TAKEN(0x4f0) & 0xffffff;
+    int how = TAKEN(0x4f4) >> 4 & 3;
+    const uint8_t *plane[3];
+
+    if ((f != 10 && f != 11 && f != 12) || surface_bits_per_pixel(to) != 32) {
+        qemu_log_mask(LOG_UNIMP, "r100: overlay format %d\n", f);
+        return;
+    }
+    for (i = 0; i < 3; i++) {
+        uint32_t a = TAKEN(0x440 + i * 4), p = TAKEN(a & 1 ? 0x464 : 0x460);
+        uint32_t rows = f == 10 && i ? lines / 2 : lines;
+        plane[i] = video(s, TAKEN(0x43c) + (a & 0x07fffff0), p * rows);
+        if (!plane[i] || TAKEN(0x43c) & 0x3fffff) {
+            qemu_log_mask(LOG_GUEST_ERROR, "r100: overlay at %08x+%08x\n",
+                          TAKEN(0x43c), a);
+            return;
+        }
+    }
+    for (y = MAX(y0, 0); y < y1; y++) {
+        uint32_t *row = surface_data(to) + y * surface_stride(to);
+        int sy = MIN((y - y0) * down, lines - 1);
+        for (x = MAX(x0, 0); x < x1; x++) {
+            uint32_t under = row[x] & 0xffffff;
+            int sx = MIN(left + (int)((x - x0) * across), right);
+            const uint8_t *q;
+            if (bpp == 8) {
+                q = s->vga.vram_ptr + s->vga.vbe_start_addr * 4 +
+                    y * s->vga.vbe_line_offset + x;
+                under = *q * 0x010101;
+            }
+            if (how == 0 || (how == 2 && (under < low || under > high)) ||
+                (how == 3 && under >= low && under <= high)) {
+                continue;
+            }
+            if (f == 10) {
+                int c = sy / 2 * TAKEN(0x464) + (TAKEN(0x498) >> 16) +
+                        (sx - left) / 2;
+                row[x] = rgb_of(plane[0][sy * TAKEN(0x460) + sx],
+                                plane[1][c], plane[2][c]);
+            } else {
+                q = plane[0] + sy * TAKEN(0x460) + (sx & ~1) * 2;
+                row[x] = f == 11 ? rgb_of(q[(sx & 1) * 2], q[1], q[3])
+                                 : rgb_of(q[(sx & 1) * 2 + 1], q[0], q[2]);
+            }
+        }
+    }
+}
+
+static void r100_invalidate(void *opaque)
+{
+    ATIVGAState *s = opaque;
+    s->vga.hw_ops->invalidate(&s->vga);
+}
+
+static void r100_update(void *opaque)
+{
+    ATIVGAState *s = opaque;
+    bool on;
+
+    overlay_take(s);
+    on = TAKEN(OV0_SCALE_CNTL) & BIT(30) &&
+         s->vga.vbe_regs[VBE_DISPI_INDEX_ENABLE] & VBE_DISPI_ENABLED;
+    if (on || s->ov0_shown) {
+        s->vga.force_shadow = true;     /* else it would be the memory */
+        s->vga.hw_ops->invalidate(&s->vga);
+    }
+    s->vga.hw_ops->gfx_update(&s->vga);
+    if (on) {
+        overlay_draw(s);
+        dpy_gfx_update_full(s->vga.con);
+    }
+    s->ov0_shown = on;
+}
+
+static void r100_text(void *opaque, console_ch_t *chardata)
+{
+    ATIVGAState *s = opaque;
+    s->vga.hw_ops->text_update(&s->vga, chardata);
+}
+
+static const GraphicHwOps r100_ops = {
+    .invalidate = r100_invalidate,
+    .gfx_update = r100_update,
+    .text_update = r100_text,
+};
+
 /* ---------------------------------------------------------- registers */
 
 /* true: handled here alone */
@@ -1287,6 +1421,15 @@ bool ati_r100_read(ATIVGAState *s, hwaddr addr, uint64_t *val)
         return true;
     case CP_RB_RPTR:
         *val = s->rptr;
+        return true;
+    case OV0_REG_LOAD:
+        overlay_take(s);
+        *val = (REG(addr) & 7) | (REG(addr) & 1 ? BIT(3) : 0) |
+               (s->ov0_waits ? 0 : BIT(4));
+        return true;
+    case OV0_Y_X_START ... OV0_REG_LOAD - 4:
+    case OV0_REG_LOAD + 4 ... OV0_LAST:
+        *val = REG(addr);
         return true;
     case CLR_CMP_CNTL ... CLR_CMP_MASK:
     case BUS_CNTL:
@@ -1338,6 +1481,21 @@ bool ati_r100_write(ATIVGAState *s, hwaddr addr, uint32_t data)
             s->rptr = data;
         }
         return true;
+    case OV0_REG_LOAD:
+        if (!(data & 1)) {
+            s->ov0_waits = true;
+            s->ov0_frame = frame_now(&in);
+        }
+        return true;
+    case OV0_SCALE_CNTL:
+        if (!(data & BIT(30))) {        /* off at once */
+            TAKEN(addr) = data;
+        }
+        return true;
+    case OV0_Y_X_START ... OV0_REG_LOAD - 4:
+    case OV0_REG_LOAD + 4 ... OV0_SCALE_CNTL - 4:
+    case OV0_SCALE_CNTL + 4 ... OV0_LAST:
+        return true;
     case CP_RB_WPTR:
     case CP_CSQ_CNTL:
         cp_run(s);
@@ -1352,6 +1510,9 @@ bool ati_r100_write(ATIVGAState *s, hwaddr addr, uint32_t data)
 
 void ati_r100_init(ATIVGAState *s)
 {
+    if (s->dev_id == PCI_DEVICE_ID_ATI_RADEON_QY) {
+        graphic_console_set_hwops(s->vga.con, &r100_ops, s);
+    }
     timer_init_ns(&s->flip_timer, QEMU_CLOCK_VIRTUAL, flip_timer, s);
 }
 
@@ -1361,5 +1522,8 @@ void ati_r100_reset(ATIVGAState *s)
     s->flip_waits = false;
     s->rptr = s->ucode = s->nport = 0;
     memset(s->r100, 0, sizeof(s->r100));
+    memset(s->ov0, 0, sizeof(s->ov0));
+    s->ov0_waits = s->ov0_shown = false;
+    s->ov0_frame = 0;
     REG(BUS_CNTL) = BIT(6);
 }

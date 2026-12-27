@@ -313,6 +313,7 @@ static int SetDisplayMode( WORD wXRes, WORD wYRes, int bFullSet )
         return( 0 );
     m6->busy   = 0;
     m6->reinit = 1;
+    Write32( Regs() + R_OV0_SCALE_CNTL, 0 );
     m6->width  = m->w;
     m6->height = m->h;
     m6->bpp    = m->bpp;

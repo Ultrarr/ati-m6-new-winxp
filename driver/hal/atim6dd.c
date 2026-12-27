@@ -67,20 +67,25 @@ void fill(DWORD place, DWORD bytes, DWORD color, int x, int y, int w, int h)
 
 /* -------------------------------------------------------------- flips */
 
-static DWORD flip_from;         /* the page a flip takes off the screen */
-static int flip_pending;        /* its vertical blank has not come yet */
+/* The screen and the overlay flip apart from each other. */
+enum { SCREEN, OVERLAY };
+static DWORD flip_from[2];      /* the page a flip takes off the screen */
+static int flip_pending;        /* bits: its vertical blank has not come yet */
 
-static BOOL flip_waits(void)
+static BOOL flip_waits(int which)
 {
-    if (flip_pending && !(rd(R_CRTC_OFFSET) & CRTC_FLIP_WAITS))
-        flip_pending = 0;
-    return flip_pending;
+    if (flip_pending & 1 << which &&
+        (which == SCREEN ? !(rd(R_CRTC_OFFSET) & CRTC_FLIP_WAITS) : overlay_settled()))
+        flip_pending &= ~(1 << which);
+    return flip_pending & 1 << which;
 }
 
 /* the page is the one a flip has not taken off the screen yet */
 BOOL still_shown(DWORD lin)
 {
-    return flip_waits() && lin == flip_from;
+    if (__builtin_expect(!flip_pending, 1))
+        return FALSE;
+    return (lin == flip_from[SCREEN] && flip_waits(SCREEN)) || (lin == flip_from[OVERLAY] && flip_waits(OVERLAY));
 }
 
 /* The chip takes the offset at the next vertical blank. As the kernel
@@ -98,22 +103,26 @@ static void show(DWORD lin)
 static DWORD WINAPI Flip(LPDDHAL_FLIPDATA d)
 {
     DWORD to = d->lpSurfTarg->lpGbl->fpVidMem;
+    int which = d->lpSurfCurr->ddsCaps.dwCaps & DDSCAPS_OVERLAY ? OVERLAY : SCREEN;
 
     /* the page must be drawn and the last flip done; DDRAW calls again */
-    if (flip_waits() || engine_busy()) {
+    if (flip_waits(which) || engine_busy()) {
         d->ddRVal = DDERR_WASSTILLDRAWING;
         return HANDLED;
     }
-    show(to);
-    flip_from = d->lpSurfCurr->lpGbl->fpVidMem;
-    flip_pending = 1;
+    if (which == OVERLAY)
+        overlay_flip(to);
+    else
+        show(to);
+    flip_from[which] = d->lpSurfCurr->lpGbl->fpVidMem;
+    flip_pending |= 1 << which;
     d->ddRVal = DD_OK;
     return HANDLED;
 }
 
 static DWORD WINAPI GetFlipStatus(STATUSDATA *d)
 {
-    BOOL wait = flip_waits();
+    BOOL wait = flip_waits(d->lpDDSurface && d->lpDDSurface->ddsCaps.dwCaps & DDSCAPS_OVERLAY ? OVERLAY : SCREEN);
     if (d->dwFlags == DDGFS_CANFLIP)
         wait = wait || engine_busy();
     d->ddRVal = wait ? DDERR_WASSTILLDRAWING : DD_OK;
@@ -125,7 +134,7 @@ static DWORD WINAPI FlipToGDISurface(TOGDIDATA *d)
     if (d->dwToGDI) {
         engine_wait();
         show(m6->fb_lin);
-        flip_pending = 0;
+        flip_pending &= ~(1 << SCREEN);
     }
     d->ddRVal = DD_OK;
     return NOTHANDLED;
@@ -164,13 +173,15 @@ static DWORD WINAPI WaitForVerticalBlank(VBLANKDATA *d)
 static DWORD WINAPI CanCreateSurface(LPDDHAL_CANCREATESURFACEDATA d)
 {
     LPDDSURFACEDESC s = d->lpDDSurfaceDesc;
-    const DWORD no = DDSCAPS_OVERLAY | DDSCAPS_ALPHA;
 
     d->ddRVal = DD_OK;
     if (s->ddsCaps.dwCaps & (DDSCAPS_ZBUFFER | DDSCAPS_TEXTURE | DDSCAPS_3DDEVICE)) {
         if (!d3d_can_create(s))
             d->ddRVal = DDERR_INVALIDPIXELFORMAT;
-    } else if (s->ddsCaps.dwCaps & no ||
+    } else if (d->bIsDifferentPixelFormat && s->ddpfPixelFormat.dwFlags & DDPF_FOURCC) {
+        if (!yuv_can_create(s))
+            d->ddRVal = DDERR_INVALIDPIXELFORMAT;
+    } else if (s->ddsCaps.dwCaps & (DDSCAPS_OVERLAY | DDSCAPS_ALPHA) ||
         (d->bIsDifferentPixelFormat && (!(s->ddpfPixelFormat.dwFlags & DDPF_RGB) ||
                                         s->ddpfPixelFormat.dwRGBBitCount != m6->bpp)))
         d->ddRVal = DDERR_INVALIDPIXELFORMAT;
@@ -295,6 +306,7 @@ __declspec(dllexport) DWORD WINAPI DriverInit(M6INFO *info)
     m6 = info;
     regs = (volatile DWORD *)info->regs_lin;
     flip_pending = 0;
+    overlay_lost();
     info->reinit = 1;
     info->cb.hInstance            = (DWORD)self;
     info->cb.CanCreateSurface     = (DWORD)CanCreateSurface;
@@ -307,6 +319,9 @@ __declspec(dllexport) DWORD WINAPI DriverInit(M6INFO *info)
     info->cb.GetFlipStatus        = (DWORD)GetFlipStatus;
     info->cb.WaitForVerticalBlank = (DWORD)WaitForVerticalBlank;
     info->cb.FlipToGDISurface     = (DWORD)FlipToGDISurface;
+    info->cb.UpdateOverlay        = (DWORD)UpdateOverlay;
+    info->cb.SetOverlayPosition   = (DWORD)SetOverlayPosition;
+    info->cb.SetColorKey          = (DWORD)SetColorKey;
     d3d_init(&info->cb);
     return 1;
 }

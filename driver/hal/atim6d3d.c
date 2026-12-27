@@ -612,6 +612,7 @@ static void enter_3d(void)
 static struct {
     DWORD format, size;         /* the chip's vertices: SE_VTX_FMT, dwords */
     BOOL whole;                 /* those of Direct3D are the same */
+    BOOL table_fog;             /* the fog comes from the depth */
     int ocolor, ospecular, ouv[UNITS];      /* else: where their parts are; 0: none */
     BOOL nothing;               /* no pixel can be drawn */
     BOOL flat;
@@ -746,7 +747,7 @@ static BOOL retexture(const CONTEXT3D *c)
 /* How the vertices are laid out for the chip: Direct3D's have the same order,
  * with up to three pairs of coordinates; any others are put together one by
  * one. */
-static void vertices(void)
+static void vertices(const DWORD *rs)
 {
     static const BYTE dwords[4] = { 2, 3, 4, 1 };
     const int sets = (int)(fvf >> 8 & 15);
@@ -777,7 +778,12 @@ static void vertices(void)
         }
     }
     vs.format |= VF_COLOR;
-    vs.size = 5 + (vs.ospecular != 0) + 2 * (DWORD)(sets < UNITS ? sets : UNITS);
+    vs.table_fog = rs[D3DRENDERSTATE_FOGENABLE] && rs[D3DRENDERSTATE_FOGTABLEMODE] != D3DFOG_NONE;
+    if (vs.table_fog) {
+        vs.format |= VF_SPECULAR;
+        vs.whole = FALSE;
+    }
+    vs.size = 5 + (vs.format & VF_SPECULAR ? 1 : 0) + 2 * (DWORD)(sets < UNITS ? sets : UNITS);
     if (vs.size * 4 != stride)
         vs.whole = FALSE;
 }
@@ -862,7 +868,7 @@ static BOOL prepare(CONTEXT3D *c)
         }
     }
 
-    vertices();
+    vertices(rs);
     vs.flat = rs[D3DRENDERSTATE_SHADEMODE] == D3DSHADE_FLAT;
     vs.cull = rs[D3DRENDERSTATE_CULLMODE] == D3DCULL_CW ? 1 : rs[D3DRENDERSTATE_CULLMODE] == D3DCULL_CCW ? 2 : 0;
     se = SE_ROUND | SE_FLAT_FIRST | SE_FOG_GOURAUD | SE_COLORS(vs.flat ? 1u : 2u);
@@ -874,7 +880,7 @@ static BOOL prepare(CONTEXT3D *c)
     set(MISC, misc);
     if (rs[D3DRENDERSTATE_SPECULARENABLE] && vs.ospecular)
         pp |= PP_SPECULAR;
-    if (rs[D3DRENDERSTATE_FOGENABLE] && vs.ospecular) {
+    if (rs[D3DRENDERSTATE_FOGENABLE] && (vs.ospecular || vs.table_fog)) {
         pp |= PP_FOG;
         set(FOGCOLOR, (rs[D3DRENDERSTATE_FOGCOLOR] & 0xFFFFFF) | FOG_FROM_VERTEX);
     }
@@ -936,6 +942,34 @@ typedef struct { float x, y, z, rhw; } TLV;
 #define ALWAYS static inline __attribute__((always_inline))
 #define PACKET_DWORDS 2048      /* of vertices, at most */
 
+static float e_to_minus(float x)
+{
+    if (x > 20)
+        return 0;
+    __asm__("fldl2e; fmulp; fld %%st; frndint; fsubr %%st, %%st(1); fxch; f2xm1; fld1; faddp; fscale; fstp %%st(1)"
+            : "=t"(x) : "0"(-x) : "st(7)", "st(6)");
+    return x;
+}
+
+/* How much of the colour the fog leaves at a depth, 0 to 255. The driver
+ * gives it with the vertices, so it is right at those only: whether the chip's
+ * own table works has to be tried on a laptop. */
+static DWORD table_fog(float z)
+{
+    const DWORD *rs = owner->rs;
+    union { DWORD d; float f; } start = { rs[D3DRENDERSTATE_FOGTABLESTART] }, end = { rs[D3DRENDERSTATE_FOGTABLEEND] },
+                                density = { rs[D3DRENDERSTATE_FOGTABLEDENSITY] };
+    float f;
+
+    if (rs[D3DRENDERSTATE_FOGTABLEMODE] == D3DFOG_LINEAR)
+        f = end.f != start.f ? (end.f - z) / (end.f - start.f) : z < end.f;
+    else {
+        f = density.f * z;
+        f = e_to_minus(rs[D3DRENDERSTATE_FOGTABLEMODE] == D3DFOG_EXP2 ? f * f : f);
+    }
+    return f <= 0 ? 0 : f >= 1 ? 255 : (DWORD)(int)(f * 255);
+}
+
 /* a vertex as the chip wants it */
 static DWORD *gather(DWORD *o, const BYTE *v)
 {
@@ -943,7 +977,9 @@ static DWORD *gather(DWORD *o, const BYTE *v)
     o[0] = p[0]; o[1] = p[1]; o[2] = p[2]; o[3] = p[3];
     o[4] = vs.ocolor ? p[vs.ocolor] : 0xFFFFFFFF;
     o += 5;
-    if (vs.ospecular)
+    if (vs.table_fog)
+        *o++ = (vs.ospecular ? p[vs.ospecular] & 0xFFFFFF : 0) | table_fog(((const TLV *)v)->z) << 24;
+    else if (vs.ospecular)
         *o++ = p[vs.ospecular];
     for (int i = 0; i < UNITS; i++)
         if (vs.ouv[i]) {
@@ -1586,7 +1622,7 @@ static void prim_caps(D3DPRIMCAPS *p)
     p->dwSize = sizeof *p;
     p->dwMiscCaps = D3DPMISCCAPS_MASKZ | D3DPMISCCAPS_CULLNONE | D3DPMISCCAPS_CULLCW | D3DPMISCCAPS_CULLCCW;
     p->dwRasterCaps = D3DPRASTERCAPS_DITHER | D3DPRASTERCAPS_ZTEST | D3DPRASTERCAPS_SUBPIXEL | D3DPRASTERCAPS_FOGVERTEX |
-                      D3DPRASTERCAPS_MIPMAPLODBIAS;
+                      D3DPRASTERCAPS_FOGTABLE | D3DPRASTERCAPS_MIPMAPLODBIAS;
     p->dwZCmpCaps = p->dwAlphaCmpCaps = 0xFF;
     p->dwSrcBlendCaps = D3DPBLENDCAPS_ZERO | D3DPBLENDCAPS_ONE | D3DPBLENDCAPS_SRCALPHA | D3DPBLENDCAPS_INVSRCALPHA |
                         D3DPBLENDCAPS_DESTALPHA | D3DPBLENDCAPS_INVDESTALPHA | D3DPBLENDCAPS_DESTCOLOR |
@@ -1709,8 +1745,7 @@ void d3d_init(M6CB32 *cb)
     global.hwCaps.dwFlags = D3DDD_COLORMODEL | D3DDD_DEVCAPS | D3DDD_LINECAPS | D3DDD_TRICAPS | D3DDD_DEVICERENDERBITDEPTH |
                             D3DDD_DEVICEZBUFFERBITDEPTH;
     global.hwCaps.dcmColorModel = D3DCOLOR_RGB;
-    /* DDRAW of Windows 98 SE hands these on as they are, and 3DMark 99 computes
-     * more when they are 0 */
+    /* DDRAW of Windows 98 SE hands these on to the program as they are */
     global.hwCaps.dtcTransformCaps.dwSize = sizeof(D3DTRANSFORMCAPS);
     global.hwCaps.dlcLightingCaps.dwSize = sizeof(D3DLIGHTINGCAPS);
     global.hwCaps.dwDevCaps = D3DDEVCAPS_FLOATTLVERTEX | D3DDEVCAPS_EXECUTESYSTEMMEMORY | D3DDEVCAPS_TLVERTEXSYSTEMMEMORY |

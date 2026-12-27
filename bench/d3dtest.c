@@ -554,6 +554,24 @@ static void s_trilinear(void)
     for (int i = 0, x = 0, s = 100; s >= 8; x += s, s = s * 5 / 8, i++)
         quad((float)x, 0, (float)s, (float)s, .5f, WHITE, WHITE, NONE, NONE);
 }
+/* The driver fogs by the depth of the vertices, as the software device of
+ * win98rw does; pixel by pixel it would only be the same where the depth
+ * does not change. */
+static void deep_fog(DWORD mode, float start, float end, float density)
+{
+    union { float f; DWORD d; } a = { start }, b = { end }, k = { density };
+    fog();
+    rs(D3DRENDERSTATE_FOGTABLEMODE, mode);
+    rs(D3DRENDERSTATE_FOGTABLESTART, a.d);
+    rs(D3DRENDERSTATE_FOGTABLEEND, b.d);
+    rs(D3DRENDERSTATE_FOGTABLEDENSITY, k.d);
+    for (int i = 0; i < 8; i++)
+        quad((float)i * 32, 0, 32, H, i / 8.0f, 0xFFFF4020, 0xFF20C0FF, NONE, NONE);
+}
+static void s_table_linear(void) { deep_fog(D3DFOG_LINEAR, .2f, .8f, 1); }
+static void s_table_exp(void) { tex(0, T565); deep_fog(D3DFOG_EXP, 0, 1, 2); }
+static void s_table_exp2(void) { deep_fog(D3DFOG_EXP2, 0, 1, 2); }
+static void s_table_blend(void) { alpha_blend(); deep_fog(D3DFOG_LINEAR, 0, 1, 1); }
 static void s_stencil(void)             /* a mask of two overlapping tiles, then what lies in it */
 {
     if (!deep)
@@ -591,6 +609,7 @@ static const struct { const char *name; void (*draw)(void); int off; } scenes[] 
     S(s_all_operations, 20), S(s_all_operations_4444, 22), S(s_all_alpha_operations, 24), S(s_replicate, 22),
     S(s_specular_argument, 18), S(s_two_add_signed, 24), S(s_three_stages, 30), S(s_stage_without_texture, 18),
     S(s_mirror, 16), S(s_border, 16), S(s_lod_bias, 16), S(s_linear, 18), S(s_trilinear, 24), S(s_stencil, 10),
+    S(s_table_linear, 18), S(s_table_exp, 18), S(s_table_exp2, 18), S(s_table_blend, 24),
     S(s_wire, 40), S(s_lines, 40), S(s_points, 14), S(s_viewport, 14), S(s_affine, 16), S(s_after_blit, 16),
 };
 
@@ -600,7 +619,7 @@ static void defaults(void)
         { D3DRENDERSTATE_LIGHTING, FALSE }, { D3DRENDERSTATE_CULLMODE, D3DCULL_NONE }, { D3DRENDERSTATE_ZENABLE, TRUE },
         { D3DRENDERSTATE_ZWRITEENABLE, TRUE }, { D3DRENDERSTATE_ZFUNC, D3DCMP_LESSEQUAL },
         { D3DRENDERSTATE_ALPHABLENDENABLE, FALSE }, { D3DRENDERSTATE_ALPHATESTENABLE, FALSE },
-        { D3DRENDERSTATE_FOGENABLE, FALSE }, { D3DRENDERSTATE_SPECULARENABLE, FALSE }, { D3DRENDERSTATE_COLORKEYENABLE, FALSE },
+        { D3DRENDERSTATE_FOGENABLE, FALSE }, { D3DRENDERSTATE_FOGTABLEMODE, D3DFOG_NONE }, { D3DRENDERSTATE_SPECULARENABLE, FALSE }, { D3DRENDERSTATE_COLORKEYENABLE, FALSE },
         { D3DRENDERSTATE_DITHERENABLE, FALSE }, { D3DRENDERSTATE_SHADEMODE, D3DSHADE_GOURAUD },
         { D3DRENDERSTATE_FILLMODE, D3DFILL_SOLID }, { D3DRENDERSTATE_TEXTUREPERSPECTIVE, TRUE },
         { D3DRENDERSTATE_STENCILENABLE, FALSE }, { D3DRENDERSTATE_STENCILREF, 0 }, { D3DRENDERSTATE_STENCILWRITEMASK, 0xFFFFFFFF },

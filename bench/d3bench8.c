@@ -9,6 +9,10 @@
 #define TEXSIZE 64
 struct vtx { float x, y, z, rhw; DWORD c, s; float u, v; };
 #define FVF (D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_SPECULAR | D3DFVF_TEX1)
+struct vtx2 { struct vtx v; float u2, v2; };
+#define FVF2 (D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_SPECULAR | D3DFVF_TEX2)
+#define NVERTS (17 * 17)
+#define NINDICES (16 * 16 * 6)
 
 static IDirect3D8 *d3d;
 static IDirect3DDevice8 *dev;
@@ -63,6 +67,12 @@ HRESULT end8(void) { return IDirect3DDevice8_EndScene(dev); }
 HRESULT show8(void) { return IDirect3DDevice8_Present(dev, NULL, NULL, NULL, NULL); }
 HRESULT texture8(int n) { return IDirect3DDevice8_SetTexture(dev, 0, n < 0 ? NULL : (IDirect3DBaseTexture8 *)tex[n]); }
 HRESULT draw8(const struct vtx *v, DWORD n) { return IDirect3DDevice8_DrawPrimitiveUP(dev, D3DPT_TRIANGLELIST, n, v, sizeof *v); }
+
+HRESULT mesh8(const struct vtx2 *v, WORD *x)
+{
+    IDirect3DDevice8_SetVertexShader(dev, FVF2);
+    return IDirect3DDevice8_DrawIndexedPrimitiveUP(dev, D3DPT_TRIANGLELIST, 0, NVERTS, NINDICES / 3, x, D3DFMT_INDEX16, v, sizeof *v);
+}
 
 HRESULT mode8(int z, int blend)
 {

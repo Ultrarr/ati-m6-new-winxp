@@ -105,10 +105,12 @@ typedef struct { DWORD first, edges, count; } CLIPPED8;                 /* first
 #define TF_BIAS(b)      ((DWORD)(b) << 8)
 #define TF_ANISO(n)     ((DWORD)(n) << 5)   /* 1 << n texels in a row at most */
 #define TF_LEVELS(n)    ((DWORD)(n) << 16)
+#define TF_YUV          (1u << 20)
 #define TF_CLAMP_S(m)   ((DWORD)(m) << 23)
 #define TF_CLAMP_T(m)   ((DWORD)(m) << 27)
 /* PP_TXFORMAT */
 #define TX_ALPHA        (1u << 6)
+#define TX_ODD_SIZE     (1u << 7)       /* the size is in PP_TEX_SIZE */
 #define TX_ROUTE(n)     ((DWORD)(n) << 24)  /* which of the vertex's coordinates */
 #define TX_KEY          (1u << 29)
 #define TX_CUBE         (1u << 30)      /* the vertex's three coordinates are a direction */
@@ -190,6 +192,8 @@ void *memcpy(void *d, const void *s, size_t n)
 typedef struct { DWORD bits, a, r, g, b, chip, fourcc, d3d8; } FORMAT;
 #define GREY    128             /* one number for all three colours; not for the chip */
 #define CHIP_I8 32              /* the chip's 0, which stands for no texture here */
+#define CHIP_YUY2 10              /* YUY2 and UYVY: two texels share their colour */
+#define CHIP_UYVY 11
 #define DUDV    18              /* no colours: how far to shift the next stage's coordinates */
 static const FORMAT texture_formats[] = {
     { 16, 0,          0xF800,   0x07E0, 0x001F, 4, 0, 23 },
@@ -204,6 +208,8 @@ static const FORMAT texture_formats[] = {
     { 8, 1, 0, 0, 0, 14, MAKEFOURCC('D', 'X', 'T', '3'), 0 },
     { 8, 1, 0, 0, 0, 15, MAKEFOURCC('D', 'X', 'T', '4'), 0 },
     { 8, 1, 0, 0, 0, 15, MAKEFOURCC('D', 'X', 'T', '5'), 0 },
+    { 16, 0, 0, 0, 0, CHIP_YUY2, MAKEFOURCC('Y', 'U', 'Y', '2'), 0 },
+    { 16, 0, 0, 0, 0, CHIP_UYVY, MAKEFOURCC('U', 'Y', 'V', 'Y'), 0 },
     { 16, 0,          0xFF,     0xFF00, 0, DUDV, 0, 60 },
     /* These only DirectX 8 is told of: DDRAW of Windows 98 creates such
      * textures, but does not copy to them from system memory. */
@@ -213,6 +219,8 @@ static const FORMAT texture_formats[] = {
 };
 #define NFORMATS (sizeof texture_formats / sizeof *texture_formats)
 #define NOLD (NFORMATS - 3)             /* those of the older interfaces */
+
+static BOOL in_blocks(const FORMAT *f) { return f->fourcc && f->bits < 16; }
 
 /* the depth formats, by D3DFORMAT: D16, D24S8, D24X8 */
 static const struct { DWORD d3d8, bits, mask, stencil; } depth_formats[] = {
@@ -335,14 +343,17 @@ static BOOL depth_format(const DDPIXELFORMAT *p)
 static const FORMAT *compressed(LPDDRAWI_DDRAWSURFACE_LCL s)
 {
     const DDPIXELFORMAT *p = format_of(s);
-    return p->dwFlags & DDPF_FOURCC ? find_format(p) : NULL;
+    const FORMAT *f = p->dwFlags & DDPF_FOURCC ? find_format(p) : NULL;
+    return f && in_blocks(f) ? f : NULL;
 }
 
 DWORD bytes_of(LPDDRAWI_DDRAWSURFACE_LCL s)
 {
     const DDPIXELFORMAT *p = format_of(s);
-    if (compressed(s))
-        return 0;
+    if (p->dwFlags & DDPF_FOURCC) {     /* these do not say how many bits they have */
+        const FORMAT *f = find_format(p);
+        return f && !in_blocks(f) ? f->bits / 8 : 0;
+    }
     return (s->ddsCaps.dwCaps & DDSCAPS_ZBUFFER ? p->dwZBufferBitDepth : p->dwRGBBitCount) / 8;
 }
 
@@ -371,6 +382,7 @@ typedef struct {
     BYTE alpha;                 /* the format has alpha */
     BYTE black;                 /* and nothing else */
     BYTE lw, lh;                /* log2 of width and height */
+    BYTE odd;                   /* they are not both powers of 2 */
     BYTE levels;                /* that the chip can use */
     BYTE cube;                  /* it has faces: only their largest levels are used */
     BYTE face;                  /* of a cube map: its number + 1 */
@@ -456,9 +468,9 @@ static int log2_of(DWORD n)
 
 /* Bytes of a row of texels or blocks as programs have it in compressed
  * textures, then as the chip expects it, and how many there are. */
-static DWORD tight_row(DWORD w, const FORMAT *f) { return f->fourcc ? (w + 3) / 4 * f->bits * 2 : w * f->bits / 8; }
+static DWORD tight_row(DWORD w, const FORMAT *f) { return in_blocks(f) ? (w + 3) / 4 * f->bits * 2 : w * f->bits / 8; }
 static DWORD row_of(DWORD w, const FORMAT *f) { return (tight_row(w, f) + 31) & ~31u; }
-static DWORD rows_of(DWORD h, const FORMAT *f) { return f->fourcc ? (h + 3) / 4 : h; }
+static DWORD rows_of(DWORD h, const FORMAT *f) { return in_blocks(f) ? (h + 3) / 4 : h; }
 
 static DWORD handle_of(LPDDRAWI_DDRAWSURFACE_LCL l) { return l && l->lpSurfMore ? l->lpSurfMore->dwSurfaceHandle : 0; }
 
@@ -478,7 +490,10 @@ static void describe(SURF *s, LPDDRAWI_DDRAWSURFACE_LCL l)
     s->format = f ? (BYTE)(f - texture_formats + 1) : 0;
     s->below = handle_of(next_level(l));
     s->cube = (caps2_of(l) & DDSCAPS2_CUBEMAP) != 0;
-    if (!f || !(l->ddsCaps.dwCaps & DDSCAPS_TEXTURE) || !w || !h || w > 2048 || h > 2048 || w & (w - 1) || h & (h - 1))
+    if (!f || !(l->ddsCaps.dwCaps & DDSCAPS_TEXTURE) || !w || !h || w > 2048 || h > 2048)
+        return;
+    s->odd = (w & (w - 1) || h & (h - 1)) != 0;
+    if (s->odd && (s->cube || in_blocks(f)))
         return;
     s->lw = (BYTE)log2_of(w);
     s->lh = (BYTE)log2_of(h);
@@ -489,11 +504,13 @@ static void describe(SURF *s, LPDDRAWI_DDRAWSURFACE_LCL l)
         return;
     for (; l && s->levels < LEVELS; l = next_level(l), w = w > 1 ? w / 2 : 1, h = h > 1 ? h / 2 : 1) {
         LPDDRAWI_DDRAWSURFACE_GBL g = l->lpGbl;
-        if (g->wWidth != w || g->wHeight != h || (!f->fourcc && (DWORD)g->lPitch != row_of(w, f)) ||
+        if (g->wWidth != w || g->wHeight != h || (!in_blocks(f) && (DWORD)g->lPitch != row_of(w, f)) ||
             g->fpVidMem - m6->fb_lin != end || end >= m6->vram)
             break;
         end += rows_of(h, f) * row_of(w, f);
         s->levels++;
+        if (s->odd)
+            break;
     }
     if (s->cube && w != h)
         return;
@@ -572,11 +589,11 @@ DWORD WINAPI CreateSurface(LPDDHAL_CREATESURFACEDATA d)
         g->dwReserved1 = i ? 1 : p;
         at += (DWORD)g->lPitch * (depth ? g->wHeight : rows_of(g->wHeight, f));
         /* DirectDraw wants the size of a compressed one here */
-        if (!depth && f->fourcc)
+        if (!depth && in_blocks(f))
             g->lPitch = (LONG)(tight_row(g->wWidth, f) * rows_of(g->wHeight, f));
     }
     d->lpDDSurfaceDesc->lPitch = l->lpGbl->lPitch;
-    d->lpDDSurfaceDesc->dwFlags |= !depth && f->fourcc ? DDSD_LINEARSIZE : DDSD_PITCH;
+    d->lpDDSurfaceDesc->dwFlags |= !depth && in_blocks(f) ? DDSD_LINEARSIZE : DDSD_PITCH;
     return HANDLED;
 }
 
@@ -806,7 +823,8 @@ static int texels_changed;      /* the chip may still have old ones */
 /* the registers that triangles need, with what they hold */
 enum { MISC, FOGCOLOR, BLENDS, ZOFFSET, ZPITCH, ZSTENCIL, PPCNTL, RBCNTL, TARGET, EXTENT, TPITCH, SETUP, COORDS, KEYCLR,
        KEYMASK, STENCILREF, PLANE_BITS, WIDTH, BYPASS, CORNER, DASHES, SLOPE, OFFSET, SHIFT_U, SHIFT_V, W_SCALE,
-       UNIT, UNIT_REGS = 7, CUBE = UNIT + UNITS * UNIT_REGS, CUBE_REGS = 6, NREGS = CUBE + UNITS * CUBE_REGS };
+       UNIT, UNIT_REGS = 7, CUBE = UNIT + UNITS * UNIT_REGS, CUBE_REGS = 6, SIZES = CUBE + UNITS * CUBE_REGS,
+       NREGS = SIZES + UNITS * 2 };
 enum { TXFILTER, TXFORMAT, TXOFFSET, TXCBLEND, TXABLEND, TXFACTOR, TXBORDER };  /* of a unit */
 static const WORD reg_of[NREGS] = {
     R_PP_MISC, R_PP_FOG_COLOR, R_RB3D_BLENDCNTL, R_RB3D_DEPTHOFFSET, R_RB3D_DEPTHPITCH, R_RB3D_ZSTENCILCNTL, R_PP_CNTL,
@@ -819,7 +837,8 @@ static const WORD reg_of[NREGS] = {
     /* a unit's cube map: the sizes of four faces, where five are; the sixth is the texture itself */
 #define CUBE_AT(n) R_PP_CUBIC_FACES(n), R_PP_CUBIC_OFFSET(n), R_PP_CUBIC_OFFSET(n) + 4, R_PP_CUBIC_OFFSET(n) + 8, \
                    R_PP_CUBIC_OFFSET(n) + 12, R_PP_CUBIC_OFFSET(n) + 16
-    CUBE_AT(0), CUBE_AT(1), CUBE_AT(2)
+    CUBE_AT(0), CUBE_AT(1), CUBE_AT(2),
+    R_PP_TEX_SIZE(0), R_PP_TEX_PITCH(0), R_PP_TEX_SIZE(1), R_PP_TEX_PITCH(1), R_PP_TEX_SIZE(2), R_PP_TEX_PITCH(2)
 };
 static DWORD held[NREGS];
 static BYTE known[NREGS];       /* held[n] is what the register holds */
@@ -1031,6 +1050,9 @@ static void place_cube(int unit, const SURF *t)
     }
 }
 
+/* Only the first unit turns them into colours (Mesa). */
+static BOOL is_yuv(const SURF *t) { return t->chip == CHIP_YUY2 || t->chip == CHIP_UYVY; }
+
 /* what depends on the texture alone: its place, size and levels */
 static void place_texture(int n, const CONTEXT3D *c, const DWORD *s, const SURF *t, DWORD rest_of_format)
 {
@@ -1047,6 +1069,17 @@ static void place_texture(int n, const CONTEXT3D *c, const DWORD *s, const SURF 
         set(n + TXFORMAT, rest_of_format | TX_CUBE | (DWORD)t->lw * (1u << 8 | 1u << 12 | 1u << 16 | 1u << 20));
         return;
     }
+    if (is_yuv(t))
+        f |= TF_YUV;
+    if (t->odd) {               /* one level, and it ends at its edges */
+        set(SIZES + n * 2, (DWORD)(t->w - 1) | (DWORD)(t->h - 1) << 16);
+        set(SIZES + n * 2 + 1, row_of(t->w, &texture_formats[t->format - 1]) - 32);
+        n = UNIT + n * UNIT_REGS;
+        set(n + TXFILTER, f | TF_MIN(lin) | TF_CLAMP_S(clamping(D3DTADDRESS_CLAMP)) | TF_CLAMP_T(clamping(D3DTADDRESS_CLAMP)));
+        set(n + TXFORMAT, rest_of_format | TX_ODD_SIZE);
+        set(n + TXOFFSET, card + t->ofs);
+        return;
+    }
     f |= TF_CLAMP_S(clamping(s[D3DTSS_ADDRESSU])) | TF_CLAMP_T(clamping(s[D3DTSS_ADDRESSV]));
     if (mip <= D3DTFP_NONE || t->levels < 2)
         f |= TF_MIN(aniso ? 9 : lin);
@@ -1060,7 +1093,7 @@ static void place_texture(int n, const CONTEXT3D *c, const DWORD *s, const SURF 
     set(n + TXFORMAT, rest_of_format | (DWORD)t->lw << 8 | (DWORD)t->lh << 12);
     set(n + TXOFFSET, card + t->ofs);
 }
-#define SIZE_BITS (15u << 8 | 15u << 12)
+#define SIZE_BITS (15u << 8 | 15u << 12 | TX_ODD_SIZE)
 
 /* Programs change the texture far more often than anything else. When the
  * new one has the same format as the old, only its place and size differ. */
@@ -1396,7 +1429,7 @@ static BOOL prepare(CONTEXT3D *c)
             DWORD f = (t->chip & 31) | (t->alpha ? TX_ALPHA : 0) | TX_ROUTE(vs.route[n]) |
                       (rs[D3DRENDERSTATE_TEXTUREPERSPECTIVE] ? TX_PERSPECTIVE : 0);
             pp |= PP_TEX(u);
-            if (!n && rs[D3DRENDERSTATE_COLORKEYENABLE] && t->lcl && t->lcl->dwFlags & DDRAWISURF_HASCKEYSRCBLT) {
+            if (!n && rs[D3DRENDERSTATE_COLORKEYENABLE] && !is_yuv(t) && t->lcl && t->lcl->dwFlags & DDRAWISURF_HASCKEYSRCBLT) {
                 f |= TX_KEY;
                 set(KEYCLR, t->lcl->ddckCKSrcBlt.dwColorSpaceLowValue);
                 set(KEYMASK, t->chip == 6 ? 0xFFFFFF : t->chip == 2 || t->chip == CHIP_I8 ? 0xFF : 0xFFFF);
@@ -1835,8 +1868,8 @@ static BOOL from_surface(SOURCE *s)
         s->at = s->copy->at;
         s->pitch = s->copy->pitch;
         s->w = s->copy->w;
-        s->f = f->fourcc ? f : NULL;
-        s->bytes = f->fourcc ? 0 : f->bits / 8;
+        s->f = in_blocks(f) ? f : NULL;
+        s->bytes = in_blocks(f) ? 0 : f->bits / 8;
         return TRUE;
     }
     if (!s->lcl)
@@ -1845,7 +1878,7 @@ static BOOL from_surface(SOURCE *s)
     s->pitch = s->lcl->lpGbl->lPitch;
     s->w = s->lcl->lpGbl->wWidth;
     s->f = compressed(s->lcl);
-    s->bytes = format_of(s->lcl)->dwRGBBitCount / 8;
+    s->bytes = bytes_of(s->lcl);
     return TRUE;
 }
 
@@ -1867,7 +1900,7 @@ static void load_levels(const CONTEXT3D *c, LPDDRAWI_DDRAWSURFACE_LCL dl, SOURCE
     for (; dl && more; dl = next_level(dl), more = lower(c, &s)) {
         LPDDRAWI_DDRAWSURFACE_GBL dg = dl->lpGbl;
         const FORMAT *f = compressed(dl);
-        DWORD bytes = format_of(dl)->dwRGBBitCount / 8;
+        DWORD bytes = bytes_of(dl);
         int w = r.right - r.left, h = r.bottom - r.top;
         BYTE *to;
         const BYTE *from;
@@ -2376,6 +2409,11 @@ static DWORD WINAPI ValidateTextureStageState(LPD3DHAL_VALIDATETEXTURESTAGESTATE
             d->ddrval = D3DERR_TOOMANYOPERATIONS;
             d->dwNumPasses = 0;
         }
+        SURF *t = texture(c, s);
+        if (t && is_yuv(t) && s - bumps) {
+            d->ddrval = D3DERR_WRONGTEXTUREFORMAT;
+            d->dwNumPasses = 0;
+        }
     }
     return HANDLED;
 }
@@ -2383,6 +2421,7 @@ static DWORD WINAPI ValidateTextureStageState(LPD3DHAL_VALIDATETEXTURESTAGESTATE
 /* --------------------------------------------------------------- caps */
 
 static DDSURFACEDESC formats[NOLD];
+#define NONPOW2CONDITIONAL 0x100        /* other sizes with one level and clamped coordinates */
 static D3DHAL_GLOBALDRIVERDATA global;
 static D3DHAL_CALLBACKS callbacks;
 
@@ -2403,7 +2442,7 @@ static void prim_caps(D3DPRIMCAPS *p)
     p->dwShadeCaps = D3DPSHADECAPS_COLORFLATRGB | D3DPSHADECAPS_COLORGOURAUDRGB | D3DPSHADECAPS_SPECULARFLATRGB |
                      D3DPSHADECAPS_SPECULARGOURAUDRGB | D3DPSHADECAPS_ALPHAFLATBLEND | D3DPSHADECAPS_ALPHAGOURAUDBLEND |
                      D3DPSHADECAPS_FOGFLAT | D3DPSHADECAPS_FOGGOURAUD;
-    p->dwTextureCaps = D3DPTEXTURECAPS_PERSPECTIVE | D3DPTEXTURECAPS_POW2 | D3DPTEXTURECAPS_ALPHA |
+    p->dwTextureCaps = D3DPTEXTURECAPS_PERSPECTIVE | D3DPTEXTURECAPS_POW2 | NONPOW2CONDITIONAL | D3DPTEXTURECAPS_ALPHA |
                        D3DPTEXTURECAPS_TRANSPARENCY | D3DPTEXTURECAPS_PROJECTED | D3DPTEXTURECAPS_CUBEMAP;
     p->dwTextureFilterCaps =
         D3DPTFILTERCAPS_NEAREST | D3DPTFILTERCAPS_LINEAR | D3DPTFILTERCAPS_MIPNEAREST | D3DPTFILTERCAPS_MIPLINEAR |

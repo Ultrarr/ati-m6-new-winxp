@@ -250,6 +250,8 @@ static double as_float(uint32_t v)
 #define PP_TX(n, r)     (0x1c54 + (n) * 0x18 + (r) * 4)
 enum { TXFILTER, TXFORMAT, TXOFFSET, TXCBLEND, TXABLEND, TFACTOR };
 #define PP_BORDER_COLOR(n) (0x1d40 + (n) * 4)
+#define PP_TEX_SIZE(n) (0x1d04 + (n) * 8)      /* then the pitch */
+#define PP_TEX_PITCH(n) (PP_TEX_SIZE(n) + 4)
 #define PP_CUBIC_FACES(n) (0x1d24 + (n) * 4)
 #define SE_W_SCALE      0x1dbc  /* in no header; see bump() for the source */
 #define PP_ROT_MATRIX_0 0x1d58
@@ -320,8 +322,14 @@ static bool get_texture(ATIVGAState *s, int n, Texture *t)
     t->w = 1 << (f >> 8 & 15);
     t->h = 1 << (f >> 12 & 15);
     t->bpp = bits[t->format];
-    if (!t->bpp || f & BIT(7) || t->w > 2048 || t->h > 2048) {
+    if (!t->bpp || t->w > 2048 || t->h > 2048) {
         qemu_log_mask(LOG_UNIMP, "r100: texture format %08x\n", f);
+        return false;
+    }
+    if ((t->format == 10 || t->format == 11) &&
+        (n || !(REG(PP_TX(n, TXFILTER)) & BIT(20)))) {
+        qemu_log_mask(LOG_UNIMP, "r100: YUV texture in unit %d, filter %08x\n",
+                      n, REG(PP_TX(n, TXFILTER)));
         return false;
     }
     if (ofs & 31) {
@@ -333,6 +341,23 @@ static bool get_texture(ATIVGAState *s, int n, Texture *t)
         qemu_log_mask(LOG_GUEST_ERROR, "r100: %d levels at %dx%d\n",
                       t->levels, t->w, t->h);
         t->levels = 1;
+    }
+    if (f & BIT(7)) {                   /* not powers of two */
+        uint32_t size = REG(PP_TEX_SIZE(n)), filter = REG(PP_TX(n, TXFILTER));
+        t->w = (size & 0x7ff) + 1;
+        t->h = (size >> 16 & 0x7ff) + 1;
+        t->pitch[0] = REG(PP_TEX_PITCH(n)) + 32;
+        t->level[0] = video(s, ofs, t->pitch[0] * t->h);
+        if (is_dxt(t) || t->levels > 1 || (filter >> 23 & 7) != 2 ||
+            (filter >> 27 & 7) != 2 || f & BIT(30) || t->pitch[0] & 31 ||
+            t->pitch[0] < t->w * t->bpp / 8 || !t->level[0]) {
+            qemu_log_mask(LOG_GUEST_ERROR,
+                          "r100: texture of %dx%d, pitch %d, format %08x, "
+                          "filter %08x\n", t->w, t->h, t->pitch[0], f, filter);
+            return false;
+        }
+        memset(t->face, 0, sizeof(t->face));
+        return true;
     }
     for (i = 0; i < t->levels; i++) {
         int w = MAX(t->w >> i, 1), h = MAX(t->h >> i, 1);
@@ -487,6 +512,15 @@ static void texel(const Texture *t, int l, int x, int y, double *c,
             c[i] = (v >> 4 * i & 15) * 17;
         }
         break;
+    case 10: case 11: {                 /* Y U Y V, U Y V Y: video's colours */
+        const uint8_t *q = t->level[l] + y * t->pitch[l] + (x & ~1) * 2;
+        double luma = 1.164 * (q[(x & 1) * 2 + (t->format == 11)] - 16);
+        double u = q[t->format == 10] - 128, w = q[2 + (t->format == 10)] - 128;
+        c[0] = MIN(MAX(luma + 2.018 * u, 0), 255);
+        c[1] = MIN(MAX(luma - 0.391 * u - 0.813 * w, 0), 255);
+        c[2] = MIN(MAX(luma + 1.596 * w, 0), 255);
+        break;
+    }
     case 18:                            /* DUDV88: the shifts, not a colour */
         c[0] = (int8_t)v / 128.0;
         c[1] = (int8_t)(v >> 8) / 128.0;

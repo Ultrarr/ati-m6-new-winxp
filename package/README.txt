@@ -63,7 +63,7 @@ Windows не загружается: включите ноутбук, держи
      DDTEST.EXE /B 16        DirectDraw
      DOSVGA.COM              запустить из окна DOS: не портит ли BIOS карты рабочий
                              стол; затем DOSVGA.COM /F, полный экран
-     D3DTEST.EXE             Direct3D, 87 сцен
+     D3DTEST.EXE             Direct3D, 90 сцен
      GLTEST.EXE              OpenGL: верны ли картинки
      GLBENCH.EXE             скорость OpenGL
      D3DOLD.EXE              Direct3D для игр времён DirectX 3 и 5

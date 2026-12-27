@@ -177,6 +177,8 @@ typedef struct {
 #define R_RE_LINE_PATTERN    0x1CD0
 #define R_PP_BORDER_COLOR(n) (0x1D40 + (n) * 4)
 #define R_PP_ROT_MATRIX(n)   (0x1D58 + (n) * 4)     /* of the shifts of bump mapping: for U, for V */
+#define R_PP_TEX_SIZE(n)     (0x1D04 + (n) * 8)     /* width - 1, height - 1, for sizes that are not powers of 2 */
+#define R_PP_TEX_PITCH(n)    (0x1D08 + (n) * 8)     /* bytes of a row - 32 */
 #define R_PP_CUBIC_FACES(n)  (0x1D24 + (n) * 4)
 #define R_PP_CUBIC_OFFSET(n) ((n) ? 0x1DEC + (n) * 0x14 : 0x1DD0)   /* five faces */
 #define R_RB3D_STENCILREFMASK 0x1D7C

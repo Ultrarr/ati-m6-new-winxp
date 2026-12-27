@@ -20,7 +20,7 @@ def main():
              "LICENSE.TXT": text(ROOT / "reference/vmdisp9x/LICENSE")}
     for name in ("atim6.inf", "atim6.drv", "atim6.vxd", "atim6dd.dll"):
         files["DRIVER/" + name.upper()] = (build / name).read_bytes()
-    for name in ("GDITEST", "DDTEST", "D3DTEST", "D3DOLD", "D3BENCH", "OVTEST"):
+    for name in ("GDITEST", "DDTEST", "D3DTEST", "D3DOLD", "D3BENCH", "OVTEST", "CUBETEST"):
         files["TESTS/%s.EXE" % name] = (bench / (name + ".EXE")).read_bytes()
     with zipfile.ZipFile(sys.argv[1], "w", zipfile.ZIP_DEFLATED) as z:
         for name, data in files.items():

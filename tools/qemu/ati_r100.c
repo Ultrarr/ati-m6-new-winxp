@@ -250,6 +250,8 @@ static double as_float(uint32_t v)
 #define PP_TX(n, r)     (0x1c54 + (n) * 0x18 + (r) * 4)
 enum { TXFILTER, TXFORMAT, TXOFFSET, TXCBLEND, TXABLEND, TFACTOR };
 #define PP_BORDER_COLOR(n) (0x1d40 + (n) * 4)
+#define PP_CUBIC_FACES(n) (0x1d24 + (n) * 4)
+#define PP_CUBIC_OFFSET(n) ((n) ? 0x1dec + (n) * 0x14 : 0x1dd0)
 #define SE_ZBIAS_FACTOR 0x1db0
 #define SE_ZBIAS_CONSTANT 0x1db4
 #define SE_LINE_WIDTH   0x1db8
@@ -265,13 +267,14 @@ enum { TXFILTER, TXFORMAT, TXOFFSET, TXCBLEND, TXABLEND, TFACTOR };
 typedef struct {
     double x, y, z, w;          /* w: 1/w */
     double c[4], f[4];          /* diffuse and specular, B G R A, 0..255 */
-    double st[3][2];
+    double st[3][3];            /* the third: a divisor, or of a direction */
 } Vertex;
 
 typedef struct {
     int w, h, bpp, format, levels;
     const uint8_t *level[12];
     int pitch[12];
+    const uint8_t *face[6];     /* of a cube map */
 } Texture;
 
 typedef struct {
@@ -309,7 +312,7 @@ static bool get_texture(ATIVGAState *s, int n, Texture *t)
     t->w = 1 << (f >> 8 & 15);
     t->h = 1 << (f >> 12 & 15);
     t->bpp = t->format < 16 ? bits[t->format] : 0;
-    if (!t->bpp || f & (BIT(7) | BIT(30)) || t->w > 2048 || t->h > 2048) {
+    if (!t->bpp || f & BIT(7) || t->w > 2048 || t->h > 2048) {
         qemu_log_mask(LOG_UNIMP, "r100: texture format %08x\n", f);
         return false;
     }
@@ -337,7 +340,57 @@ static bool get_texture(ATIVGAState *s, int n, Texture *t)
         }
         ofs += t->pitch[i] * rows;
     }
+    memset(t->face, 0, sizeof(t->face));
+    if (f & BIT(30)) {                  /* +X -X +Y -Y +Z, and -Z in TXOFFSET */
+        uint32_t size = f >> 8 & 15;
+        rows = t->format >= 12 ? (t->h + 3) / 4 : t->h;
+        if (t->w != t->h || t->levels > 1 || (f >> 16 & 255) != size * 0x11 ||
+            REG(PP_CUBIC_FACES(n)) != size * 0x11111111u ||
+            REG(PP_TX(n, TXFILTER)) >> 1 & 14 || REG(PP_MISC) & BIT(24)) {
+            qemu_log_mask(LOG_GUEST_ERROR, "r100: cube map %08x %08x %08x\n",
+                          f, REG(PP_CUBIC_FACES(n)), REG(PP_TX(n, TXFILTER)));
+            return false;
+        }
+        t->face[5] = t->level[0];
+        for (i = 0; i < 5; i++) {
+            ofs = REG(PP_CUBIC_OFFSET(n) + 4 * i);
+            t->face[i] = ofs & 31 ? NULL : video(s, ofs, t->pitch[0] * rows);
+            if (!t->face[i]) {
+                qemu_log_mask(LOG_GUEST_ERROR, "r100: face at %08x\n", ofs);
+                return false;
+            }
+        }
+    }
     return true;
+}
+
+/* The face that a direction hits, and where: Direct3D's table (OpenGL's is
+ * the same). */
+static void to_face(Texture *t, double *st)
+{
+    double x = st[0], y = st[1], z = st[2];
+    double ax = fabs(x), ay = fabs(y), az = fabs(z), m, u, v;
+    int face;
+
+    if (ax >= ay && ax >= az) {
+        face = x < 0;
+        m = ax;
+        u = x < 0 ? z : -z;
+        v = -y;
+    } else if (ay >= az) {
+        face = 2 + (y < 0);
+        m = ay;
+        u = x;
+        v = y < 0 ? -z : z;
+    } else {
+        face = 4 + (z < 0);
+        m = az;
+        u = z < 0 ? -x : x;
+        v = -y;
+    }
+    t->level[0] = t->face[face];
+    st[0] = m ? (u / m + 1) / 2 : 0;
+    st[1] = m ? (v / m + 1) / 2 : 0;
 }
 
 static double wide(uint32_t v, int bits)
@@ -677,7 +730,7 @@ static uint32_t narrow(double v, int bits, bool dither, int x, int y)
 }
 
 static void pixel(Target *t, int x, int y, double depth, const double *diffuse,
-                  const double *specular, double st[3][2],
+                  const double *specular, double st[3][3],
                   const Print *print)
 {
     ATIVGAState *s = t->s;
@@ -695,6 +748,9 @@ static void pixel(Target *t, int x, int y, double depth, const double *diffuse,
     for (n = 0; n < 3; n++) {
         if (pp >> (4 + n) & 1) {
             Texture *u = &t->tex[n];
+            if (u->face[0]) {
+                to_face(u, st[n]);
+            }
             if (REG(PP_TX(n, TXFORMAT)) & BIT(29)) {    /* chroma key */
                 uint32_t raw;
                 double c[4];
@@ -940,7 +996,7 @@ static void triangle(Target *t, const Vertex *v0, const Vertex *v1,
     const Vertex *v[3] = { v0, v1, v2 }, *flat;
     uint32_t se = REG(SE_CNTL), pp = REG(PP_CNTL);
     double x[3], y[3], area, shift = se & BIT(27) ? 0.5 : 0;
-    Plane z, w, c[4], f[4], st[3][2];
+    Plane z, w, c[4], f[4], st[3][3];
     int i, n, px, py, x0, x1, y0, y1;
     bool cw, front;
 
@@ -984,7 +1040,7 @@ static void triangle(Target *t, const Vertex *v0, const Vertex *v1,
     }
     for (n = 0; n < 3; n++) {
         bool persp = REG(PP_TX(n, TXFORMAT)) & BIT(31);
-        for (i = 0; i < 2; i++) {
+        for (i = 0; i < 3; i++) {
             PLANE(st[n][i], v0->st[n][i] * (persp ? v0->w : 1),
                   v1->st[n][i] * (persp ? v1->w : 1),
                   v2->st[n][i] * (persp ? v2->w : 1));
@@ -997,7 +1053,7 @@ static void triangle(Target *t, const Vertex *v0, const Vertex *v1,
     y1 = MIN(t->y1 - 1, floor(MAX(MAX(y[0], y[1]), y[2])));
     for (py = y0; py <= y1; py++) {
         for (px = x0; px <= x1; px++) {
-            double dc[4], df[4], uv[3][2] = { { 0 } };
+            double dc[4], df[4], uv[3][3] = { { 0 } };
             Print print[3] = { { 0 } };
             bool in = true;
             for (i = 0; i < 3 && in; i++) {
@@ -1024,12 +1080,16 @@ static void triangle(Target *t, const Vertex *v0, const Vertex *v1,
                 if (!(pp >> (4 + n) & 1)) {
                     continue;
                 }
-                q = qx = qy = 1;
-                if (REG(PP_TX(n, TXFORMAT)) & BIT(31)) {
-                    q = at(&w, px, py);
-                    qx = at(&w, px + 1, py);
-                    qy = at(&w, px, py + 1);
+                if (t->tex[n].face[0]) {
+                    for (i = 0; i < 3; i++) {
+                        uv[n][i] = at(&st[n][i], px, py);
+                    }
+                    print[n].lod = -99;
+                    continue;
                 }
+                q = at(&st[n][2], px, py);      /* W or 1, times Q */
+                qx = at(&st[n][2], px + 1, py);
+                qy = at(&st[n][2], px, py + 1);
                 uv[n][0] = at(&st[n][0], px, py) / q;
                 uv[n][1] = at(&st[n][1], px, py) / q;
                 a = at(&st[n][0], px + 1, py) / qx - uv[n][0];
@@ -1081,17 +1141,29 @@ static void point(Target *t, const Vertex *a)
     bar(t, &l, &r, 0, 0.5, BIT(16));
 }
 
+static const uint8_t st_bit[3] = { 7, 8, 10 }, q_bit[3] = { 14, 9, 11 };
+
+static uint32_t vertex_dwords(uint32_t fmt)
+{
+    uint32_t n = 2 + (fmt >> 31) + (fmt & 1) + (fmt >> 3 & 1) + (fmt >> 6 & 1);
+    int k;
+
+    for (k = 0; k < 3; k++) {
+        n += 2 * (fmt >> st_bit[k] & 1) + (fmt >> q_bit[k] & 1);
+    }
+    return n;
+}
+
 static void draw(ATIVGAState *s, uint32_t fmt, uint32_t cntl,
                  const uint32_t *d, uint32_t dwords)
 {
     uint32_t n = cntl >> 16, size, i, k, coord = REG(SE_COORD_FMT);
-    const uint32_t known = 1 | BIT(3) | BIT(6) | BIT(7) | BIT(8) | BIT(10) |
-                           BIT(31);
+    const uint32_t known = 1 | BIT(3) | BIT(6) | BIT(7) | BIT(8) | BIT(9) |
+                           BIT(10) | BIT(11) | BIT(14) | BIT(31);
     g_autofree Vertex *v = NULL;
     Target t;
 
-    size = 2 + (fmt >> 31) + (fmt & 1) + (fmt >> 3 & 1) + (fmt >> 6 & 1) +
-           2 * ((fmt >> 7 & 1) + (fmt >> 8 & 1) + (fmt >> 10 & 1));
+    size = vertex_dwords(fmt);
     if (fmt & ~known || (cntl >> 4 & 3) != 3 || !(cntl & BIT(8)) ||
         n * size != dwords) {
         qemu_log_mask(LOG_GUEST_ERROR, "r100: draw fmt %08x cntl %08x, %u "
@@ -1132,10 +1204,11 @@ static void draw(ATIVGAState *s, uint32_t fmt, uint32_t cntl,
             v[i].f[k] = spec >> 8 * k & 255;
         }
         for (k = 0; k < 3; k++) {
-            if (fmt & (k == 2 ? BIT(10) : BIT(7 + k))) {
+            if (fmt >> st_bit[k] & 1) {
                 v[i].st[k][0] = F();
                 v[i].st[k][1] = F();
             }
+            v[i].st[k][2] = fmt >> q_bit[k] & 1 ? F() : 1;
         }
         for (k = 0; k < 3; k++) {       /* which set the unit takes */
             int from = REG(PP_TX(k, TXFORMAT)) >> 24 & 3;
@@ -1195,8 +1268,7 @@ static void port_data(ATIVGAState *s, uint32_t data)
 {
     uint32_t fmt = REG(SE_VTX_FMT), size, all;
 
-    size = 2 + (fmt >> 31) + (fmt & 1) + (fmt >> 3 & 1) + (fmt >> 6 & 1) +
-           2 * ((fmt >> 7 & 1) + (fmt >> 8 & 1) + (fmt >> 10 & 1));
+    size = vertex_dwords(fmt);
     all = size * (REG(SE_VF_CNTL) >> 16);
     if (all > ARRAY_SIZE(s->port) || s->nport >= ARRAY_SIZE(s->port)) {
         qemu_log_mask(LOG_UNIMP, "r100: %u dwords to the port\n", all);
@@ -1437,7 +1509,7 @@ bool ati_r100_read(ATIVGAState *s, hwaddr addr, uint64_t *val)
     case CP_RB_BASE ... CP_RB_CNTL:
     case CP_RB_WPTR ... CP_CSQ_CNTL:
     case 0x15e0 ... 0x15f4:             /* scratch registers */
-    case 0x1c14 ... 0x1dff:
+    case 0x1c14 ... 0x1e27:
         *val = REG(addr);
         return true;
     }
@@ -1502,7 +1574,7 @@ bool ati_r100_write(ATIVGAState *s, hwaddr addr, uint32_t data)
         return true;
     case CLR_CMP_CNTL ... CLR_CMP_MASK:
     case BUS_CNTL:
-    case 0x1c14 ... 0x1dff:
+    case 0x1c14 ... 0x1e27:
         return true;
     }
     return false;

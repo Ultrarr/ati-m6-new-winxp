@@ -166,7 +166,6 @@ def main():
     a = p.parse_args()
 
     base = install(a)
-    # D3DTEST /D (a stencil buffer) needs a win98rw newer than any released image: docs/CI.md
     tests = [
         ("ddtest16", [r"C:\DDTEST.EXE /B 16 /N 3000"], ["DDTEST: PASS, 16 bpp"], 300),
         ("ddtest32", [r"C:\DDTEST.EXE /B 32 /N 3000"], ["DDTEST: PASS, 32 bpp"], 300),
@@ -176,6 +175,7 @@ def main():
         ("gdiddraw", [r"C:\GDITEST.EXE /B 16 /D /N 8000 /T 0"], ["GDITEST: PASS"], 300),
         ("d3dtest", [r"C:\D3DTEST.EXE"], ["D3DTEST: PASS"], 420),
         ("d3dtest_32", [r"C:\D3DTEST.EXE /T"], ["D3DTEST: PASS"], 420),
+        ("d3dtest_stencil", [r"C:\D3DTEST.EXE /D"], ["D3DTEST: PASS"], 420),
         ("d3dold", [r"C:\D3DOLD.EXE"], ["D3DOLD: PASS"], 240),
         ("d3bench", [r"C:\D3BENCH.EXE /E /F 4"], ["D3BENCH: done, 0 failed"], 420),
         ("haltest", [r"C:\TESTS\HALTEST.EXE /T"], ["checks: PASS"], 600),

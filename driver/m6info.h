@@ -175,6 +175,8 @@ typedef struct {
 #define R_PP_TXFILTER(n)     (0x1C54 + (n) * 0x18)  /* then format, offset, colour and alpha blend, factor */
 #define R_RE_LINE_PATTERN    0x1CD0
 #define R_PP_BORDER_COLOR(n) (0x1D40 + (n) * 4)
+#define R_PP_CUBIC_FACES(n)  (0x1D24 + (n) * 4)
+#define R_PP_CUBIC_OFFSET(n) ((n) ? 0x1DEC + (n) * 0x14 : 0x1DD0)   /* five faces */
 #define R_RB3D_STENCILREFMASK 0x1D7C
 #define R_RB3D_PLANEMASK     0x1D84
 #define R_SE_ZBIAS_FACTOR    0x1DB0

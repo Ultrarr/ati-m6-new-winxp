@@ -63,6 +63,7 @@ typedef HRESULT (CALLBACK *PARSE_UNKNOWN)(void *command, void **next);
 #define TX_ALPHA        (1u << 6)
 #define TX_ROUTE(n)     ((DWORD)(n) << 24)  /* which of the vertex's coordinates */
 #define TX_KEY          (1u << 29)
+#define TX_CUBE         (1u << 30)      /* the vertex's three coordinates are a direction */
 #define TX_PERSPECTIVE  (1u << 31)
 /* the units' arithmetic: PP_TXCBLEND, PP_TXABLEND. Three arguments, each
  * the colour (even) or the alpha (odd) of something */
@@ -106,7 +107,7 @@ enum { FROM_ZERO = 0, FROM_CURRENT = 2, FROM_DIFFUSE = 4, FROM_SPECULAR = 6, FRO
 #define VF_XYZW         0x80000001u
 #define VF_COLOR        0x00000008u
 #define VF_SPECULAR     0x00000040u
-static const DWORD VF_ST[3] = { 0x080, 0x100, 0x400 };
+static const DWORD VF_ST[3] = { 0x080, 0x100, 0x400 }, VF_Q[3] = { 0x4000, 0x200, 0x800 };
 /* SE_VF_CNTL */
 enum { POINT_LIST = 1, LINES, LINE_STRIP, TRIANGLES, FAN, STRIP };
 #define VC_INLINE       0x1B0u          /* the vertices follow; as the R100 has them; B G R A in memory */
@@ -242,7 +243,8 @@ typedef struct {
     BYTE alpha;                 /* the format has alpha */
     BYTE lw, lh;                /* log2 of width and height */
     BYTE levels;                /* that the chip can use */
-    BYTE spare[3];
+    BYTE cube;                  /* it has faces: only their largest levels are used */
+    BYTE spare[2];
     DWORD ofs;                  /* from the start of the video memory */
 } SURF;                         /* 16 bytes */
 #define PAGES 32
@@ -290,6 +292,21 @@ static LPDDRAWI_DDRAWSURFACE_LCL next_level(LPDDRAWI_DDRAWSURFACE_LCL s)
     return NULL;
 }
 
+#define FACES 6
+static DWORD caps2_of(LPDDRAWI_DDRAWSURFACE_LCL s) { return s->lpSurfMore ? s->lpSurfMore->ddsCapsEx.dwCaps2 : 0; }
+
+/* Face n of a cube map, in Direct3D's order: +X, -X, +Y, -Y, +Z, -Z. The
+ * others are attached to the one that the program got. */
+static LPDDRAWI_DDRAWSURFACE_LCL face_of(LPDDRAWI_DDRAWSURFACE_LCL s, int n)
+{
+    const DWORD bit = DDSCAPS2_CUBEMAP_POSITIVEX << n;
+    for (LPATTACHLIST a = s->lpAttachList; a; a = a->lpLink)
+        if (a->lpAttached && a->lpAttached->lpGbl->wWidth == s->lpGbl->wWidth &&
+            (caps2_of(a->lpAttached) & DDSCAPS2_CUBEMAP_ALLFACES) == bit)
+            return a->lpAttached;
+    return caps2_of(s) & bit ? s : NULL;
+}
+
 static int log2_of(DWORD n)
 {
     int l = 0;
@@ -315,6 +332,7 @@ static void describe(SURF *s, LPDDRAWI_DDRAWSURFACE_LCL l)
 
     s->lcl = l;
     s->chip = s->levels = 0;
+    s->cube = (caps2_of(l) & DDSCAPS2_CUBEMAP) != 0;
     if (!f || !(l->ddsCaps.dwCaps & DDSCAPS_TEXTURE) || !w || !h || w > 2048 || h > 2048 || w & (w - 1) || h & (h - 1))
         return;
     s->lw = (BYTE)log2_of(w);
@@ -331,6 +349,8 @@ static void describe(SURF *s, LPDDRAWI_DDRAWSURFACE_LCL l)
         end += rows_of(h, f) * row_of(w, f);
         s->levels++;
     }
+    if (s->cube && w != h)
+        return;
     if (s->levels)
         s->chip = (BYTE)f->chip;
 }
@@ -623,7 +643,7 @@ static int texels_changed;      /* the chip may still have old ones */
 /* the registers that triangles need, with what they hold */
 enum { MISC, FOGCOLOR, BLENDS, ZOFFSET, ZPITCH, ZSTENCIL, PPCNTL, RBCNTL, TARGET, EXTENT, TPITCH, SETUP, COORDS, KEYCLR,
        KEYMASK, STENCILREF, PLANE_BITS, WIDTH, BYPASS, CORNER, DASHES, SLOPE, OFFSET,
-       UNIT, UNIT_REGS = 7, NREGS = UNIT + UNITS * UNIT_REGS };
+       UNIT, UNIT_REGS = 7, CUBE = UNIT + UNITS * UNIT_REGS, CUBE_REGS = 6, NREGS = CUBE + UNITS * CUBE_REGS };
 enum { TXFILTER, TXFORMAT, TXOFFSET, TXCBLEND, TXABLEND, TXFACTOR, TXBORDER };  /* of a unit */
 static const WORD reg_of[NREGS] = {
     R_PP_MISC, R_PP_FOG_COLOR, R_RB3D_BLENDCNTL, R_RB3D_DEPTHOFFSET, R_RB3D_DEPTHPITCH, R_RB3D_ZSTENCILCNTL, R_PP_CNTL,
@@ -632,7 +652,11 @@ static const WORD reg_of[NREGS] = {
     R_RE_LINE_PATTERN, R_SE_ZBIAS_FACTOR, R_SE_ZBIAS_CONSTANT,
 #define UNIT_AT(n) R_PP_TXFILTER(n), R_PP_TXFILTER(n) + 4, R_PP_TXFILTER(n) + 8, R_PP_TXFILTER(n) + 12, \
                    R_PP_TXFILTER(n) + 16, R_PP_TXFILTER(n) + 20, R_PP_BORDER_COLOR(n)
-    UNIT_AT(0), UNIT_AT(1), UNIT_AT(2)
+    UNIT_AT(0), UNIT_AT(1), UNIT_AT(2),
+    /* a unit's cube map: the sizes of four faces, where five are; the sixth is the texture itself */
+#define CUBE_AT(n) R_PP_CUBIC_FACES(n), R_PP_CUBIC_OFFSET(n), R_PP_CUBIC_OFFSET(n) + 4, R_PP_CUBIC_OFFSET(n) + 8, \
+                   R_PP_CUBIC_OFFSET(n) + 12, R_PP_CUBIC_OFFSET(n) + 16
+    CUBE_AT(0), CUBE_AT(1), CUBE_AT(2)
 };
 static DWORD held[NREGS];
 static BYTE known[NREGS];       /* held[n] is what the register holds */
@@ -690,7 +714,9 @@ static struct {
     DWORD format, size;         /* the chip's vertices: SE_VTX_FMT, dwords */
     BOOL whole;                 /* those of Direct3D are the same */
     BOOL table_fog;             /* the fog comes from the depth */
-    int ocolor, ospecular, ouv[UNITS];      /* else: where their parts are; 0: none */
+    int ocolor, ospecular;      /* else: where their parts are; 0: none */
+    BYTE st[UNITS][3];          /* the two coordinates of each set, and what divides them or the third */
+    BYTE route[UNITS];          /* the set that each texture unit takes */
     BOOL nothing;               /* no pixel can be drawn */
     BOOL flat;
     DWORD cull;                 /* 0 none, 1 clockwise, 2 the others */
@@ -786,15 +812,32 @@ static DWORD clamping(DWORD address)
     return mode[address < 5 ? address : 0];
 }
 
+static void place_cube(int unit, const SURF *t)
+{
+    set(CUBE + unit * CUBE_REGS, (DWORD)t->lw * 0x11111111u);
+    for (int i = 0; i < FACES; i++) {
+        LPDDRAWI_DDRAWSURFACE_LCL l = t->lcl ? face_of(t->lcl, i) : NULL;
+        const DWORD at = card + (l ? l->lpGbl->fpVidMem - m6->fb_lin : t->ofs);    /* a program may leave some out */
+        set(i < FACES - 1 ? CUBE + unit * CUBE_REGS + 1 + i : UNIT + unit * UNIT_REGS + TXOFFSET, at);
+    }
+}
+
 /* what depends on the texture alone: its place, size and levels */
 static void place_texture(int n, const DWORD *s, const SURF *t, DWORD rest_of_format)
 {
     const BOOL lin = s[D3DTSS_MINFILTER] >= D3DTFN_LINEAR;
     const DWORD mip = s[D3DTSS_MIPFILTER], most = s[D3DTSS_MAXANISOTROPY];
     const DWORD aniso = s[D3DTSS_MINFILTER] != D3DTFN_ANISOTROPIC || most < 2 ? 0 : most < 4 ? 1 : most < 8 ? 2 : most < 16 ? 3 : 4;
-    DWORD f = (s[D3DTSS_MAGFILTER] >= D3DTFG_LINEAR ? TF_MAG_LINEAR : 0) | TF_CLAMP_S(clamping(s[D3DTSS_ADDRESSU])) |
-              TF_CLAMP_T(clamping(s[D3DTSS_ADDRESSV]));
+    DWORD f = s[D3DTSS_MAGFILTER] >= D3DTFG_LINEAR ? TF_MAG_LINEAR : 0;
 
+    if (t->cube) {              /* without levels, and each face ends at its edges */
+        place_cube(n, t);
+        n = UNIT + n * UNIT_REGS;
+        set(n + TXFILTER, f | TF_MIN(lin) | TF_CLAMP_S(clamping(D3DTADDRESS_CLAMP)) | TF_CLAMP_T(clamping(D3DTADDRESS_CLAMP)));
+        set(n + TXFORMAT, rest_of_format | TX_CUBE | (DWORD)t->lw * (1u << 8 | 1u << 12 | 1u << 16 | 1u << 20));
+        return;
+    }
+    f |= TF_CLAMP_S(clamping(s[D3DTSS_ADDRESSU])) | TF_CLAMP_T(clamping(s[D3DTSS_ADDRESSV]));
     if (mip <= D3DTFP_NONE || t->levels < 2)
         f |= TF_MIN(aniso ? 9 : lin);
     else {
@@ -815,24 +858,52 @@ static BOOL retexture(const CONTEXT3D *c)
 {
     const SURF *old = bound;
     SURF *t;
-    if (!old || texels_changed || !(t = texture(c, 0)) || t->chip != old->chip || t->alpha != old->alpha)
+    if (!old || texels_changed || !(t = texture(c, 0)) || t->chip != old->chip || t->alpha != old->alpha || t->cube)
         return FALSE;
     place_texture(0, c->tss[0], t, held[UNIT + TXFORMAT] & ~SIZE_BITS);
     bound = t;
     return TRUE;
 }
 
+/* How many of the unit's coordinates have a third number for the chip: the
+ * direction into a cube map or what divides the others; 0: none. n is how
+ * many numbers the vertex has. */
+static int third(const SURF *t, const DWORD *stage, int n)
+{
+    if (t->cube)
+        return n >= 3 ? 3 : 0;
+    return stage[D3DTSS_TEXTURETRANSFORMFLAGS] & D3DTTFF_PROJECTED && n >= 3 ? n : 0;
+}
+
 /* How the vertices are laid out for the chip: Direct3D's have the same order,
  * with up to three pairs of coordinates; any others are put together one by
- * one. */
-static void vertices(const DWORD *rs)
+ * one. The units take their sets as the stages say, unless there are third
+ * coordinates or more than three sets: then each unit has a set of its own. */
+static void vertices(const CONTEXT3D *c, SURF *const *t)
 {
     static const BYTE dwords[4] = { 2, 3, 4, 1 };
-    const int sets = (int)(fvf >> 8 & 15);
-    int at = 4;
+    static DWORD last_fvf, last_stride;         /* what vs was made for, if it depends on them alone */
+    static BOOL last_fog;
+    const DWORD *rs = c->rs;
+    const BOOL fog = rs[D3DRENDERSTATE_FOGENABLE] && rs[D3DRENDERSTATE_FOGTABLEMODE] != D3DFOG_NONE;
+    const int sets = (int)(fvf >> 8 & 15) < 8 ? (int)(fvf >> 8 & 15) : 8;
+    int at = 4, set_at[8] = { 0 }, size[8], given = sets < UNITS ? sets : UNITS, used = 0;
+    const BOOL pairs = !(fvf >> 16) && sets <= UNITS;   /* nearly always */
+    BOOL own = FALSE;
 
+    if (pairs) {
+        for (int n = 0; n < UNITS; n++) {
+            const DWORD from = c->tss[n][D3DTSS_TEXCOORDINDEX] & 0xFFFF;
+            vs.route[n] = (BYTE)(from < (DWORD)sets ? from : 0);
+        }
+        if (last_fvf == fvf && last_stride == stride && last_fog == fog)
+            return;
+    }
+    last_fvf = pairs ? fvf : 0;
+    last_stride = stride;
+    last_fog = fog;
     vs.format = VF_XYZW;
-    vs.whole = !(fvf & D3DFVF_RESERVED1) && sets <= UNITS;
+    vs.whole = !(fvf & D3DFVF_RESERVED1);
     if (fvf & D3DFVF_RESERVED1)
         at++;
     vs.ocolor = vs.ospecular = 0;
@@ -845,23 +916,45 @@ static void vertices(const DWORD *rs)
         vs.ospecular = at++;
         vs.format |= VF_SPECULAR;
     }
-    for (int i = 0; i < UNITS; i++) {
-        vs.ouv[i] = i < sets ? at : 0;
-        if (i < sets) {
-            DWORD n = dwords[fvf >> (16 + 2 * i) & 3];
-            vs.format |= VF_ST[i];
-            at += (int)n;
-            if (n != 2)
-                vs.whole = FALSE;
-        }
+    for (int i = 0; i < sets; i++) {
+        set_at[i] = at;
+        size[i] = dwords[fvf >> (16 + 2 * i) & 3];
+        at += size[i];
+    }
+    for (int n = 0; !pairs && n < UNITS && c->tss[n][D3DTSS_COLOROP] != D3DTOP_DISABLE; n++) {
+        const DWORD from = c->tss[n][D3DTSS_TEXCOORDINDEX] & 0xFFFF;
+        const int i = from < (DWORD)sets ? (int)from : 0;
+        used = n + 1;
+        vs.route[n] = (BYTE)i;
+        if (t[n] && (i >= UNITS || third(t[n], c->tss[n], size[i])))
+            own = TRUE;
+    }
+    if (own)
+        given = used;
+    vs.size = 5;
+    for (int n = given; n < UNITS; n++)
+        vs.st[n][0] = 0;
+    for (int n = 0, next = set_at[0]; n < given; n++) {
+        const int i = own ? vs.route[n] : n, q = own && t[n] ? third(t[n], c->tss[n], size[i]) : 0;
+        vs.st[n][0] = (BYTE)set_at[i];
+        vs.st[n][1] = (BYTE)(size[i] > 1 ? set_at[i] + 1 : 0);
+        vs.st[n][2] = (BYTE)(q ? set_at[i] + q - 1 : 0);
+        vs.format |= VF_ST[n] | (q ? VF_Q[n] : 0);
+        vs.size += q ? 3 : 2;
+        if (set_at[i] != next || size[i] != (q ? 3 : 2))
+            vs.whole = FALSE;
+        next += q ? 3 : 2;
+        if (own)
+            vs.route[n] = (BYTE)n;
     }
     vs.format |= VF_COLOR;
-    vs.table_fog = rs[D3DRENDERSTATE_FOGENABLE] && rs[D3DRENDERSTATE_FOGTABLEMODE] != D3DFOG_NONE;
+    vs.table_fog = fog;
     if (vs.table_fog) {
         vs.format |= VF_SPECULAR;
         vs.whole = FALSE;
     }
-    vs.size = 5 + (vs.format & VF_SPECULAR ? 1 : 0) + 2 * (DWORD)(sets < UNITS ? sets : UNITS);
+    if (vs.format & VF_SPECULAR)
+        vs.size++;
     if (vs.size * 4 != stride)
         vs.whole = FALSE;
 }
@@ -898,7 +991,7 @@ static BOOL prepare(CONTEXT3D *c)
     DWORD pp = PP_SCISSOR, rb = RB_ZBLOCK16 | RB_PLANE_MASK, misc, zs = 0, se;
     int x0, y0, x1, y1, used = 0;
     const int sets = (int)(fvf >> 8 & 15);
-    SURF *only = NULL;
+    SURF *only = NULL, *tex[UNITS] = { NULL };
 
     if (!drawable(c->rt))
         return FALSE;
@@ -952,7 +1045,9 @@ static BOOL prepare(CONTEXT3D *c)
         }
     }
 
-    vertices(rs);
+    for (int n = 0; n < UNITS && c->tss[n][D3DTSS_COLOROP] != D3DTOP_DISABLE; n++)
+        tex[n] = sets ? texture(c, n) : NULL;
+    vertices(c, tex);
     vs.flat = rs[D3DRENDERSTATE_SHADEMODE] == D3DSHADE_FLAT;
     vs.cull = rs[D3DRENDERSTATE_CULLMODE] == D3DCULL_CW ? 1 : rs[D3DRENDERSTATE_CULLMODE] == D3DCULL_CCW ? 2 : 0;
     se = SE_ROUND | SE_FLAT_FIRST | SE_FOG_GOURAUD | SE_COLORS(vs.flat ? 1u : 2u);
@@ -978,7 +1073,7 @@ static BOOL prepare(CONTEXT3D *c)
     for (int n = 0; n < UNITS; n++) {
         const DWORD *s = c->tss[n];
         const int r = UNIT + n * UNIT_REGS;
-        SURF *t = sets ? texture(c, n) : NULL;
+        SURF *t = tex[n];
         if (s[D3DTSS_COLOROP] == D3DTOP_DISABLE) {
             if (n)
                 break;
@@ -992,8 +1087,7 @@ static BOOL prepare(CONTEXT3D *c)
         }
         pp |= PP_BLEND(n);
         if (t) {
-            const DWORD from = s[D3DTSS_TEXCOORDINDEX] & 0xFFFF;
-            DWORD f = t->chip | (t->alpha ? TX_ALPHA : 0) | TX_ROUTE(from < (DWORD)sets && from < UNITS ? from : 0) |
+            DWORD f = t->chip | (t->alpha ? TX_ALPHA : 0) | TX_ROUTE(vs.route[n]) |
                       (rs[D3DRENDERSTATE_TEXTUREPERSPECTIVE] ? TX_PERSPECTIVE : 0);
             pp |= PP_TEX(n);
             if (!n && rs[D3DRENDERSTATE_COLORKEYENABLE] && t->lcl && t->lcl->dwFlags & DDRAWISURF_HASCKEYSRCBLT) {
@@ -1004,12 +1098,17 @@ static BOOL prepare(CONTEXT3D *c)
             if (s[D3DTSS_ADDRESSU] == D3DTADDRESS_BORDER || s[D3DTSS_ADDRESSV] == D3DTADDRESS_BORDER)
                 set(r + TXBORDER, s[D3DTSS_BORDERCOLOR]);
             place_texture(n, s, t, f);
-            only = t;
+            only = t->cube ? NULL : t;
         }
         used++;
         if (s[D3DTSS_COLOROP] == D3DTOP_DISABLE)
             break;
     }
+    /* A cube map left in a unit that is off spoils the levels of unit 0's
+     * texture (Mesa found that). */
+    for (int n = 0; n < UNITS; n++)
+        if (!(pp & PP_TEX(n)) && (!known[UNIT + n * UNIT_REGS + TXFORMAT] || held[UNIT + n * UNIT_REGS + TXFORMAT] & TX_CUBE))
+            set(UNIT + n * UNIT_REGS + TXFORMAT, 0);
     if (used == 1 && !rs[D3DRENDERSTATE_COLORKEYENABLE])
         bound = only;
 
@@ -1071,12 +1170,12 @@ static DWORD *gather(DWORD *o, const BYTE *v)
         *o++ = (vs.ospecular ? p[vs.ospecular] & 0xFFFFFF : 0) | table_fog(((const TLV *)v)->z) << 24;
     else if (vs.ospecular)
         *o++ = p[vs.ospecular];
-    for (int i = 0; i < UNITS; i++)
-        if (vs.ouv[i]) {
-            o[0] = p[vs.ouv[i]];
-            o[1] = p[vs.ouv[i] + 1];
-            o += 2;
-        }
+    for (int i = 0; i < UNITS && vs.st[i][0]; i++) {
+        *o++ = p[vs.st[i][0]];
+        *o++ = vs.st[i][1] ? p[vs.st[i][1]] : 0;
+        if (vs.st[i][2])
+            *o++ = p[vs.st[i][2]];
+    }
     return o;
 }
 
@@ -1097,7 +1196,16 @@ ALWAYS DWORD *copy_one(DWORD *o, const BYTE *v)
 static DWORD *copy(DWORD *o, const BYTE *v, const WORD *x, DWORD n)
 {
     const DWORD size = stride;
-    if (x) {
+    if (x && vs.whole) {
+        const DWORD dwords = vs.size;
+        for (; n; n--, x++) {
+            const DWORD *p = (const DWORD *)(v + *x * size);
+            o[0] = p[0]; o[1] = p[1]; o[2] = p[2]; o[3] = p[3]; o[4] = p[4];
+            for (DWORD i = 5; i < dwords; i++)
+                o[i] = p[i];
+            o += dwords;
+        }
+    } else if (x) {
         for (; n; n--, x++)
             o = copy_one(o, v + *x * size);
     } else if (vs.whole) {
@@ -1340,22 +1448,11 @@ static void clear(CONTEXT3D *c, const D3DHAL_DP2CLEAR *p, DWORD n)
     }
 }
 
-static void load_texture(CONTEXT3D *c, const D3DHAL_DP2TEXBLT *p)
+/* the rectangle of a texture, or of one face, with the levels below */
+static void load_levels(LPDDRAWI_DDRAWSURFACE_LCL dl, LPDDRAWI_DDRAWSURFACE_LCL sl, RECTL r, int x, int y)
 {
-    SURF *d = p->dwDDDestSurface ? find_surf(c->dd, c->pid, p->dwDDDestSurface) : NULL;
-    SURF *s = d ? find_surf(c->dd, c->pid, p->dwDDSrcSurface) : NULL;
-    LPDDRAWI_DDRAWSURFACE_LCL dl, sl;
-    RECTL r = p->rSrc;
-    int x = p->pDest.x, y = p->pDest.y;
-
-    if (!d || !s || !d->lcl || !s->lcl)
-        return;
-    dl = d->lcl;
-    sl = s->lcl;
-    while (sl && sl->lpGbl->wWidth > dl->lpGbl->wWidth)         /* the largest levels may stay behind */
+    while (dl && sl && sl->lpGbl->wWidth > dl->lpGbl->wWidth)         /* the largest levels may stay behind */
         sl = next_level(sl);
-    submit();
-    engine_wait();                      /* it may still draw with the old texels */
     for (; dl && sl; dl = next_level(dl), sl = next_level(sl)) {
         LPDDRAWI_DDRAWSURFACE_GBL dg = dl->lpGbl, sg = sl->lpGbl;
         const FORMAT *f = compressed(dl);
@@ -1392,7 +1489,25 @@ static void load_texture(CONTEXT3D *c, const D3DHAL_DP2TEXBLT *p)
         r.right = (r.right + 1) >> 1;
         r.bottom = (r.bottom + 1) >> 1;
     }
+}
+
+static void load_texture(CONTEXT3D *c, const D3DHAL_DP2TEXBLT *p)
+{
+    SURF *d = p->dwDDDestSurface ? find_surf(c->dd, c->pid, p->dwDDDestSurface) : NULL;
+    SURF *s = d ? find_surf(c->dd, c->pid, p->dwDDSrcSurface) : NULL;
+
+    if (!d || !s || !d->lcl || !s->lcl)
+        return;
+    submit();
+    engine_wait();                      /* it may still draw with the old texels */
     texels_changed = 1;
+    if (!d->cube || !(p->dwFlags & DDSCAPS2_CUBEMAP_ALLFACES)) {
+        load_levels(d->lcl, s->lcl, p->rSrc, p->pDest.x, p->pDest.y);
+        return;
+    }
+    for (int i = 0; i < FACES; i++)
+        if (p->dwFlags & DDSCAPS2_CUBEMAP_POSITIVEX << i)
+            load_levels(face_of(d->lcl, i), face_of(s->lcl, i), p->rSrc, p->pDest.x, p->pDest.y);
 }
 
 /* The texture states of the interfaces before DirectX 7, as the stages'. */
@@ -1744,7 +1859,7 @@ static void prim_caps(D3DPRIMCAPS *p)
                      D3DPSHADECAPS_SPECULARGOURAUDRGB | D3DPSHADECAPS_ALPHAFLATBLEND | D3DPSHADECAPS_ALPHAGOURAUDBLEND |
                      D3DPSHADECAPS_FOGFLAT | D3DPSHADECAPS_FOGGOURAUD;
     p->dwTextureCaps = D3DPTEXTURECAPS_PERSPECTIVE | D3DPTEXTURECAPS_POW2 | D3DPTEXTURECAPS_ALPHA |
-                       D3DPTEXTURECAPS_TRANSPARENCY;
+                       D3DPTEXTURECAPS_TRANSPARENCY | D3DPTEXTURECAPS_PROJECTED | D3DPTEXTURECAPS_CUBEMAP;
     p->dwTextureFilterCaps =
         D3DPTFILTERCAPS_NEAREST | D3DPTFILTERCAPS_LINEAR | D3DPTFILTERCAPS_MIPNEAREST | D3DPTFILTERCAPS_MIPLINEAR |
         D3DPTFILTERCAPS_LINEARMIPNEAREST | D3DPTFILTERCAPS_LINEARMIPLINEAR | D3DPTFILTERCAPS_MINFPOINT |
@@ -1811,6 +1926,11 @@ static DWORD WINAPI GetDriverInfo(LPDDHAL_GETDRIVERINFODATA d)
         c.dwStencilCaps = 0xFF;         /* all of D3DSTENCILCAPS */
         c.wMaxTextureBlendStages = c.wMaxSimultaneousTextures = UNITS;
         answer(d, &c, sizeof c);
+    } else if (is(&d->guidInfo, &GUID_DDMoreSurfaceCaps)) {
+        /* DDMORESURFACECAPS: its size, dwCaps2 to dwCaps4 of the surfaces, then
+         * what each heap cannot hold. Windows 98 creates no cube map without. */
+        DWORD c[4 + 6 * 4] = { d->dwExpectedSize < sizeof c ? d->dwExpectedSize : sizeof c, DDSCAPS2_CUBEMAP };
+        answer(d, c, c[0]);
     } else if (is(&d->guidInfo, &GUID_ZPixelFormats)) {
         struct { DWORD n; DDPIXELFORMAT f[3]; } z;
         memset(&z, 0, sizeof z);

@@ -1,7 +1,8 @@
 name: CI
 
 # Every push: the builds, a check of the driver's files, and the driver on
-# win98rw in QEMU with the model of the Radeon from tools/qemu (docs/CI.md).
+# win98rw and on ReactOS in QEMU with the model of the Radeon from tools/qemu
+# (docs/CI.md).
 on:
   push:
   workflow_dispatch:
@@ -48,20 +49,42 @@ jobs:
           mkdir -p out/driver
           i686-w64-mingw32-gcc -O2 -march=pentium -std=gnu11 -Wall -Wextra -Werror -Wno-unused-parameter \
             -s -mwindows -nostartfiles -Wl,--subsystem,windows:4.0 -o out/RUNNER.EXE ci/runner.c bench/start.c
+          i686-w64-mingw32-gcc -O2 -march=pentium -std=gnu11 -Wall -Wextra -Werror -Wno-unused-parameter \
+            -s -mwindows -nostartfiles -Wl,--subsystem,windows:4.0 -o out/XPRUN.EXE ci/xprun.c bench/start.c
           make -C bench
           cp bench/*.EXE bench/*.COM out/
           # a Pentium MMX has no CMOV
           for f in out/*.EXE; do ! i686-w64-mingw32-objdump -d $f | grep -m1 cmov; done
-          cp driver/build/atim6.{drv,vxd,inf} driver/build/atim6{dd,gl}.dll out/driver/
+          cp driver/build/atim6.{drv,vxd,inf} driver/build/atim6{dd,gl}.dll driver/build/atim6{mp.sys,xp.dll,xp.inf} out/driver/
           python3 ci/package.py out/atim6.zip
+          python3 ci/package.py --xp out/atim6xp.zip
 
       - uses: actions/upload-artifact@v4
         with:
           name: atim6
           path: out/
 
+  qemu:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/cache@v4
+        id: qemu
+        with:
+          path: qemu
+          key: qemu-${{ hashFiles('tools/qemu/*') }}
+
+      - name: Build QEMU
+        if: steps.qemu.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq --no-install-recommends ninja-build pkg-config libglib2.0-dev libpixman-1-dev python3-venv python3-pip
+          bash tools/qemu/build.sh qemu
+
   emulator:
-    needs: build
+    needs: [build, qemu]
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -72,11 +95,11 @@ jobs:
           name: atim6
           path: built
 
-      - uses: actions/cache@v4
-        id: qemu
+      - uses: actions/cache/restore@v4
         with:
           path: qemu
           key: qemu-${{ hashFiles('tools/qemu/*') }}
+          fail-on-cache-miss: true
 
       - name: Libraries, ROMs, win98rw
         run: |
@@ -85,12 +108,6 @@ jobs:
           . ci/versions.env
           curl -fsSL --retry 3 -o win98rw.img "$W98RW_URL"
           echo "$W98RW_SHA256  win98rw.img" | sha256sum -c -
-
-      - name: Build QEMU
-        if: steps.qemu.outputs.cache-hit != 'true'
-        run: |
-          sudo apt-get install -yq --no-install-recommends ninja-build pkg-config libglib2.0-dev libpixman-1-dev python3-venv python3-pip
-          bash tools/qemu/build.sh qemu
 
       - name: Run on win98rw
         shell: bash
@@ -111,4 +128,59 @@ jobs:
             logs/*/e9.log
             logs/*/qemu.out
             logs/*/screen.ppm
+          if-no-files-found: ignore
+
+  xp:
+    needs: [build, qemu]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: atim6
+          path: built
+
+      - uses: actions/cache/restore@v4
+        with:
+          path: qemu
+          key: qemu-${{ hashFiles('tools/qemu/*') }}
+          fail-on-cache-miss: true
+
+      - uses: actions/cache@v4
+        id: reactos
+        with:
+          path: reactos.zip
+          key: reactos-${{ hashFiles('ci/versions.env') }}
+
+      - name: Libraries, ROMs, ReactOS
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq --no-install-recommends seabios qemu-system-data libglib2.0-0t64 libpixman-1-0 \
+            p7zip-full genisoimage libwin-hivex-perl
+          . ci/versions.env
+          [ -f reactos.zip ] || curl -fsSL --retry 5 --retry-all-errors -o reactos.zip "$REACTOS_URL"
+          echo "$REACTOS_SHA256  reactos.zip" | sha256sum -c -
+          7z e -y -oreactos reactos.zip '*.iso'
+
+      - name: Run on ReactOS
+        shell: bash
+        run: |
+          python3 -u ci/xptest.py --qemu qemu/qemu-system-i386 --iso reactos/*.iso --run built/XPRUN.EXE \
+            --driver built/driver --bench built --out logs | tee result.txt
+
+      - name: Summary
+        if: always()
+        run: |
+          { echo '```'; grep -E '^(PASS|FAIL)|^  (GDITEST|XPTEST)' result.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY" || true
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: logs-xp
+          path: |
+            logs/*/serial.log
+            logs/*/qemu.out
+            logs/*/*.ppm
           if-no-files-found: ignore

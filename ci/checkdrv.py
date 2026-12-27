@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""checkdrv.py driver/build: the built files are what Windows 98 can load.
+"""checkdrv.py driver/build: the built files are what Windows 98 and Windows XP
+can load.
 
 The emulator tests find most mistakes too, but not all: win98rw is less strict
 than Windows 98 in places, and a DLL that starts to import something works in
@@ -53,12 +54,12 @@ def vxd(b):
     check(any(o == 1 and n.endswith("_DDB") for n, o in all_names.items()), "atim6.vxd exports its DDB as 1")
 
 
-def pe(b, name):
-    """checks what both DLLs need; its base, sections, imports and exports"""
+def pe(b, name, subsystem=(4, 0)):
+    """checks what all PE files need; its base, sections, imports and exports"""
     h = u32(b, 0x3C)
     opt = h + 24
     check(b[h:h + 4] == b"PE\0\0" and u16(b, h + 4) == 0x14C, f"{name} is a PE file for the 386")
-    check((u16(b, opt + 48), u16(b, opt + 50)) == (4, 0), f"{name} asks for subsystem 4.0")
+    check((u16(b, opt + 48), u16(b, opt + 50)) == subsystem, "%s asks for subsystem %d.%d" % (name, *subsystem))
     size = u16(b, h + 20)
     sections = [(b[o:o + 8].rstrip(b"\0").decode(), b[o:o + 40])
                 for o in range(opt + size, opt + size + 40 * u16(b, h + 6), 40)]
@@ -75,7 +76,9 @@ def pe(b, name):
         used.add(b[at(u32(b, i + 12)):].split(b"\0", 1)[0].decode().upper())
         i += 20
     check(relocs != 0, f"{name} can be relocated")
-    e = at(exports)
+    e = at(exports) if exports else 0
+    if not e:
+        return u32(b, opt + 28), sections, used, []
     found = [b[at(u32(b, at(u32(b, e + 32)) + 4 * i)):].split(b"\0", 1)[0].decode() for i in range(u32(b, e + 24))]
     return u32(b, opt + 28), sections, used, found
 
@@ -98,6 +101,32 @@ def gl(b):
     check(want <= set(found), f"atim6gl.dll exports what OPENGL32 asks for {sorted(want - set(found))}")
 
 
+def kernel(b, name, imports):
+    """a driver of Windows XP: nothing but its port driver may be imported"""
+    used = pe(b, name, (5, 1))[2]
+    h = u32(b, 0x3C)
+    check(u16(b, h + 24 + 68) == 1, f"{name} is for the kernel")
+    check(used == {imports}, f"{name} imports from {imports} only: {sorted(used)}")
+    # the loader refuses a boot driver whose checksum is wrong
+    data = b[:h + 88] + b"\0\0\0\0" + b[h + 92:] + b"\0" * (len(b) % 2)
+    total = sum(struct.unpack("<%dH" % (len(data) // 2), data))
+    while total >> 16:
+        total = (total & 0xFFFF) + (total >> 16)
+    check(u32(b, h + 88) == total + len(b), f"{name}'s checksum is right")
+
+
+def xp_inf(b, build):
+    check(b.count(b"\n") == b.count(b"\r\n"), "atim6xp.inf has DOS line ends")
+    t = b.decode("ascii")
+    parts = {m[1].lower(): m[2] for m in re.finditer(r"^\[([^\]]+)\]\r?\n(.*?)(?=^\[|\Z)", t, re.M | re.S)}
+    files = [s.split("=")[0].strip().lower() for s in parts["sourcedisksfiles"].split("\n") if "=" in s]
+    copied = [s.strip().lower() for k in ("m6.miniport", "m6.display") for s in parts[k].split("\n") if s.strip()]
+    check(sorted(files) == sorted(copied), "atim6xp.inf copies the files that it lists")
+    check(all((build / f).is_file() for f in files), f"the files of atim6xp.inf are built ({', '.join(files)})")
+    for dev in ("4C59", "4C5A", "5159", "515A"):
+        check(f"PCI\\VEN_1002&DEV_{dev}" in t, f"atim6xp.inf knows the card 1002:{dev}")
+
+
 def inf(b, build):
     check(b.count(b"\n") == b.count(b"\r\n"), "atim6.inf has DOS line ends")
     t = b.decode("ascii")
@@ -115,6 +144,9 @@ def main():
     for name, f in (("atim6.drv", drv), ("atim6.vxd", vxd), ("atim6dd.dll", dll), ("atim6gl.dll", gl)):
         f((build / name).read_bytes())
     inf((build / "atim6.inf").read_bytes(), build)
+    kernel((build / "atim6mp.sys").read_bytes(), "atim6mp.sys", "VIDEOPRT.SYS")
+    kernel((build / "atim6xp.dll").read_bytes(), "atim6xp.dll", "WIN32K.SYS")
+    xp_inf((build / "atim6xp.inf").read_bytes(), build)
     return bad > 0
 
 

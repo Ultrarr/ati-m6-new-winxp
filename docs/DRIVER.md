@@ -1,5 +1,7 @@
 # Драйвер `atim6`
 
+Здесь о Windows 98. О Windows XP — [WINXP.md](WINXP.md).
+
 ## Части
 
 | Файл | Исходники | Что делает |
@@ -63,6 +65,7 @@ mip-уровни, анизотропия, цветовой ключ, сжаты�
     make -C bench
 
 Нужны Open Watcom 2 (`WATCOM`, инструменты в `PATH`), MinGW-w64 для i686 и `gcc`.
+Для Windows XP хватает MinGW-w64: `make -C driver xp`.
 
 ## Проверка в QEMU
 

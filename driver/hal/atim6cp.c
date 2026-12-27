@@ -1,4 +1,4 @@
-/* ATIM6DD.DLL, the way to the engine. What it is to do is written as
+/* ATIM6DD.DLL and, on Windows XP, ATIM6XP.DLL: the way to the engine. What it is to do is written as
  * packets, a header and the values of registers or vertices, into a ring in
  * the PC's memory. The chip's command processor fetches them as a bus master
  * while the CPU goes on; submit() tells it how far they go.
@@ -15,7 +15,7 @@
  * After the MIT-licensed DRM driver of Linux 2.6.28 (radeon_cp.c), which is
  * also where the microcode comes from.
  * SPDX-License-Identifier: MIT */
-#include "m6hal.h"
+#include "m6eng.h"
 #include "m6ucode.h"
 
 DWORD *out, *out_end;
@@ -203,7 +203,23 @@ static void replay(void)
     const DWORD *p = sent;
     while (p < out) {
         DWORD h = *p++, n = (h >> 16 & 0x3FFF) + 1, r = (h & 0x1FFF) * 4;
-        if (h >> 30 == 3) {             /* DRAW_IMMD, there is no other */
+        if (h >> 30 == 3 && (h >> 8 & 0xFF) == HOSTDATA_BLT) {
+            static const WORD to[8] = { R_DP_GUI_MASTER_CNTL, R_DST_PITCH_OFFSET, R_SC_TOP_LEFT, R_SC_BOTTOM_RIGHT,
+                                        R_DP_SRC_FRGD_CLR, R_DP_SRC_BKGD_CLR, R_DST_Y_X, R_DST_HEIGHT_WIDTH };
+            if (!wait_fifo(8))
+                return;
+            for (int i = 0; i < 8; i++)
+                wr(to[i], p[i]);
+            p += 9;
+            n -= 9;
+            for (DWORD i = 0; i < n; i++) {
+                if (!(i & 7) && !wait_fifo(8))
+                    return;
+                wr(i == n - 1 ? R_HOST_DATA_LAST : R_HOST_DATA0 + (i & 7) * 4, *p++);
+            }
+            continue;
+        }
+        if (h >> 30 == 3) {             /* DRAW_IMMD */
             if (!wait_fifo(2))
                 return;
             wr(R_SE_VTX_FMT, p[0]);

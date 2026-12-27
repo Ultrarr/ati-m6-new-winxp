@@ -1,10 +1,12 @@
 # Драйвер ATI Mobility Radeon (M6)
 
-Новый драйвер для Windows 98; Windows XP будет позже. Рабочий стол,
-DirectDraw и Direct3D работают в эмуляторе. **На ноутбуках и на настоящей Windows 98
-ещё не запускался.**
+Новый драйвер для Windows 98 и, пока только рабочий стол, для Windows XP.
+В эмуляторе для Windows 98 работают рабочий стол, DirectDraw, Direct3D и OpenGL, в
+том числе на настоящей Windows 98 SE. Для Windows XP рабочий стол проверен на ReactOS,
+**на настоящей Windows XP он ещё не запускался, на ноутбуках не запускались оба.**
 
 - [docs/DRIVER.md](docs/DRIVER.md): части драйвера, сборка, что проверено
+- [docs/WINXP.md](docs/WINXP.md): драйвер для Windows XP
 - [docs/CHIP.md](docs/CHIP.md): что умеет чип в DirectX 8.1 и OpenGL, штатный драйвер и наш
 - [docs/APPROX.md](docs/APPROX.md): чем приближённо заменить то, чего чип не умеет
 - [docs/LAPTOP.md](docs/LAPTOP.md): что можно проверить только на ноутбуке

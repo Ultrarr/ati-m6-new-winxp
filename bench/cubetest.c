@@ -328,12 +328,17 @@ static HRESULT run(void)
 {
     static WORD copy[S * S];
     D3DDEVICEDESC7 caps;
+    DDCAPS chip;
     D3DVIEWPORT7 vp = { 0, 0, S, S, 0, 1 };
     int failed = 0;
     TRY(surface(DDSCAPS_OFFSCREENPLAIN | DDSCAPS_3DDEVICE | DDSCAPS_VIDEOMEMORY, 0, S, &target));
     TRY(IDirect3D7_CreateDevice(d3d, &IID_IDirect3DHALDevice, target, &dev));
     TRY(IDirect3DDevice7_GetCaps(dev, &caps));
     say("CUBETEST: texture caps %lx, vertex caps %lx, dev caps %lx", caps.dpcTriCaps.dwTextureCaps, caps.dwFVFCaps, caps.dwDevCaps);
+    ZeroMemory(&chip, sizeof chip);
+    chip.dwSize = sizeof chip;
+    TRY(IDirectDraw7_GetCaps(dd, &chip, NULL));
+    say("CUBETEST: surface caps %lx, %lx", chip.ddsCaps.dwCaps, chip.ddsCaps.dwCaps2);
     if (!(caps.dpcTriCaps.dwTextureCaps & D3DPTEXTURECAPS_CUBEMAP))
         say("CUBETEST: the driver offers no cube maps");
     TRY(surface(DDSCAPS_TEXTURE | DDSCAPS_VIDEOMEMORY, 0, N, &flat));

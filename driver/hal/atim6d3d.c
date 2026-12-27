@@ -1901,6 +1901,11 @@ static DWORD WINAPI GetDriverInfo(LPDDHAL_GETDRIVERINFODATA d)
         c.dwStencilCaps = 0xFF;         /* all of D3DSTENCILCAPS */
         c.wMaxTextureBlendStages = c.wMaxSimultaneousTextures = UNITS;
         answer(d, &c, sizeof c);
+    } else if (is(&d->guidInfo, &GUID_DDMoreSurfaceCaps)) {
+        /* DDMORESURFACECAPS: its size, dwCaps2 to dwCaps4 of the surfaces, then
+         * what each heap cannot hold. Windows 98 creates no cube map without. */
+        DWORD c[4 + 6 * 4] = { d->dwExpectedSize < sizeof c ? d->dwExpectedSize : sizeof c, DDSCAPS2_CUBEMAP };
+        answer(d, c, c[0]);
     } else if (is(&d->guidInfo, &GUID_ZPixelFormats)) {
         struct { DWORD n; DDPIXELFORMAT f[3]; } z;
         memset(&z, 0, sizeof z);

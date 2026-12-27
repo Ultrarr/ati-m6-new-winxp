@@ -1108,6 +1108,23 @@ static void surface(DWORD type, const BYTE *v, const WORD *x, DWORD n)
 #undef AT
 }
 
+/* triangles with a fourth word after each three indices */
+static void quads_of_words(const BYTE *v, const WORD *x, DWORD n)
+{
+    WORD list[3 * 128];
+
+    while (n) {
+        const DWORD now = n < 128 ? n : 128;
+        WORD *l = list;
+        for (n -= now; l < list + 3 * now; l += 3, x += 4) {
+            l[0] = x[0];
+            l[1] = x[1];
+            l[2] = x[2];
+        }
+        surface(TRIANGLES, v, list, now);
+    }
+}
+
 static void lines(DWORD type, const BYTE *v, const WORD *x, DWORD n)
 {
     if (!vs.nothing && n)
@@ -1539,8 +1556,8 @@ static DWORD draw(LPD3DHAL_DRAWPRIMITIVES2DATA d)
             break;
         case D3DDP2OP_INDEXEDTRIANGLELIST:      /* a fourth word after each three */
             READY()
-            for (i = 0; i < n; i++, q += 8)
-                surface(TRIANGLES, v, (const WORD *)q, 1);
+            quads_of_words(v, (const WORD *)q, n);
+            q += 8 * n;
             break;
         case D3DDP2OP_INDEXEDTRIANGLELIST2:
             READY()

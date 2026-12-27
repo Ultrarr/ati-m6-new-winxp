@@ -23,10 +23,10 @@ from pathlib import Path
 
 PART = "@@32256"            # the disk's only partition starts at sector 63
 DRIVER_FILES = ("atim6.drv", "atim6.vxd", "atim6dd.dll", "atim6.inf")
-BENCH_FILES = ("DDTEST.EXE", "D3DTEST.EXE", "D3BENCH.EXE", "GDITEST.EXE")
-# D3BENCH's pictures as the driver and the model drew them on 26.12.2026
+BENCH_FILES = ("DDTEST.EXE", "D3DTEST.EXE", "D3DOLD.EXE", "D3BENCH.EXE", "GDITEST.EXE")
+# D3BENCH's pictures as the driver and the model drew them on 26. and 27.12.2026
 PICTURES = {"tri ": "e28a63dc", "tri_tex_z": "7151b117", "small_draws": "7151b117",
-            "texture_switch": "13961df2", "texture_upload": "baf73281"}
+            "texture_switch": "13961df2", "state_switch": "bca47305", "mesh": "8492f815", "texture_upload": "baf73281"}
 
 # SAY.COM: its command line and a line feed go to port E9h
 SAY = bytes.fromhex("be8200 ac 3c0d 7404 e6e9 ebf7 b00a e6e9 c3")
@@ -176,6 +176,7 @@ def main():
         ("gdiddraw", [r"C:\GDITEST.EXE /B 16 /D /N 8000 /T 0"], ["GDITEST: PASS"], 300),
         ("d3dtest", [r"C:\D3DTEST.EXE"], ["D3DTEST: PASS"], 420),
         ("d3dtest_32", [r"C:\D3DTEST.EXE /T"], ["D3DTEST: PASS"], 420),
+        ("d3dold", [r"C:\D3DOLD.EXE"], ["D3DOLD: PASS"], 240),
         ("d3bench", [r"C:\D3BENCH.EXE /E /F 4"], ["D3BENCH: done, 0 failed"], 420),
         ("haltest", [r"C:\TESTS\HALTEST.EXE /T"], ["checks: PASS"], 600),
     ]
@@ -184,7 +185,7 @@ def main():
         for name, ok, m in pool.map(lambda t: test(a, base, *t), tests):
             print(f"\n{'PASS' if ok else 'FAIL'} {name}, {m.seconds:.0f} s")
             log = m.text().splitlines()
-            show = [s for s in log if s.startswith(("RUN", "DDTEST", "GDITEST", "HALTEST", "D3DTEST: PASS", "D3BENCH")) or "FAIL" in s or "PANIC" in s]
+            show = [s for s in log if s.startswith(("RUN", "DDTEST", "GDITEST", "HALTEST", "D3DTEST: PASS", "D3DOLD: PASS", "D3BENCH")) or "FAIL" in s or "PANIC" in s]
             print("\n".join("  " + s for s in (show[-40:] if ok or show else log[-60:])))
             failed += not ok
             m.disk.unlink()

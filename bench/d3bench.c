@@ -10,7 +10,7 @@
  *
  * Default: all three interfaces, 2000 ms for each scene. /F ends a scene
  * after that many frames too. /E is for an emulator, which draws pixels in
- * software: no scenes that measure the card's fill rate. /S 1 to 8 picks one
+ * software: no scenes that measure the card's fill rate. /S 1 to 10 picks one
  * scene, in the order of the log.
  *
  * Results go to C:\D3BENCH.LOG and to port E9 (the emulators' debug port).
@@ -31,6 +31,12 @@
 
 struct vtx { float x, y, z, rhw; DWORD c, s; float u, v; };
 #define FVF (D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_SPECULAR | D3DFVF_TEX1)
+/* a mesh as 3DMark99's bump mapping draws it: 17 x 17 vertices with indices */
+struct vtx2 { struct vtx v; float u2, v2; };
+#define FVF2 (D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_SPECULAR | D3DFVF_TEX2)
+#define SIDE 16
+#define NVERTS ((SIDE + 1) * (SIDE + 1))
+#define NINDICES (SIDE * SIDE * 6)
 
 /* what a scene needs from an interface */
 struct api {
@@ -41,6 +47,7 @@ struct api {
     HRESULT (*begin)(void);
     HRESULT (*end)(void);
     HRESULT (*draw)(const struct vtx *v, DWORD triangles);    /* a list */
+    HRESULT (*mesh)(const struct vtx2 *v, WORD *indices);     /* NVERTS, NINDICES */
     HRESULT (*texture)(int n);                                /* -1: none */
     HRESULT (*mode)(int z, int blend);
     HRESULT (*fill)(int n, DWORD seed);                       /* new contents */
@@ -256,6 +263,7 @@ static HRESULT clear7(void) { return IDirect3DDevice7_Clear(dev7, 0, NULL, D3DCL
 static HRESULT begin7(void) { return IDirect3DDevice7_BeginScene(dev7); }
 static HRESULT end7(void) { return IDirect3DDevice7_EndScene(dev7); }
 static HRESULT draw7(const struct vtx *v, DWORD n) { return IDirect3DDevice7_DrawPrimitive(dev7, D3DPT_TRIANGLELIST, FVF, (void *)v, n * 3, 0); }
+static HRESULT mesh7(const struct vtx2 *v, WORD *x) { return IDirect3DDevice7_DrawIndexedPrimitive(dev7, D3DPT_TRIANGLELIST, FVF2, (void *)v, NVERTS, x, NINDICES, 0); }
 static HRESULT texture7(int n) { return IDirect3DDevice7_SetTexture(dev7, 0, n < 0 ? NULL : tex7[n]); }
 
 static HRESULT clear6(void)
@@ -266,6 +274,7 @@ static HRESULT clear6(void)
 static HRESULT begin6(void) { return IDirect3DDevice3_BeginScene(dev3); }
 static HRESULT end6(void) { return IDirect3DDevice3_EndScene(dev3); }
 static HRESULT draw6(const struct vtx *v, DWORD n) { return IDirect3DDevice3_DrawPrimitive(dev3, D3DPT_TRIANGLELIST, FVF, (void *)v, n * 3, 0); }
+static HRESULT mesh6(const struct vtx2 *v, WORD *x) { return IDirect3DDevice3_DrawIndexedPrimitive(dev3, D3DPT_TRIANGLELIST, FVF2, (void *)v, NVERTS, x, NINDICES, 0); }
 static HRESULT texture6(int n) { return IDirect3DDevice3_SetTexture(dev3, 0, n < 0 ? NULL : tex6[n]); }
 
 /* the states are the same numbers in all three */
@@ -285,8 +294,8 @@ static HRESULT mode7(int z, int blend) { MODE(RS7, TS7); return S_OK; }
 #define TS6(s, v) IDirect3DDevice3_SetTextureStageState(dev3, 0, s, v)
 static HRESULT mode6(int z, int blend) { MODE(RS6, TS6); return S_OK; }
 
-const struct api dx6 = { "dx6", open6, close67, clear6, begin6, end6, draw6, texture6, mode6, fill7, read7, show7 };
-const struct api dx7 = { "dx7", open7, close67, clear7, begin7, end7, draw7, texture7, mode7, fill7, read7, show7 };
+const struct api dx6 = { "dx6", open6, close67, clear6, begin6, end6, draw6, mesh6, texture6, mode6, fill7, read7, show7 };
+const struct api dx7 = { "dx7", open7, close67, clear7, begin7, end7, draw7, mesh7, texture7, mode7, fill7, read7, show7 };
 
 /* ------------------------------------------------------------- DirectX 8: */
 /* d3d8.h and d3d.h do not go into one file; see d3bench8.c */
@@ -294,7 +303,7 @@ const struct api dx7 = { "dx7", open7, close67, clear7, begin7, end7, draw7, tex
 HRESULT open8(HWND w);
 void close8(void);
 HRESULT clear8(void), begin8(void), end8(void), show8(void);
-HRESULT draw8(const struct vtx *v, DWORD n), texture8(int n), mode8(int z, int blend);
+HRESULT draw8(const struct vtx *v, DWORD n), mesh8(const struct vtx2 *v, WORD *indices), texture8(int n), mode8(int z, int blend);
 HRESULT lock8(int tex, void **p, LONG *pitch), unlock8(int tex);      /* tex -1: the back buffer */
 
 static HRESULT fill8(int n, DWORD seed)
@@ -328,12 +337,15 @@ static HRESULT open8f(HWND w)
     return hr;
 }
 
-const struct api dx8 = { "dx8", open8f, close8, clear8, begin8, end8, draw8, texture8, mode8, fill8, read8, show8 };
+const struct api dx8 = { "dx8", open8f, close8, clear8, begin8, end8, draw8, mesh8, texture8, mode8, fill8, read8, show8 };
 
 /* ---------------------------------------------------------------- scenes */
 
 #define SMALL 1800
 static struct vtx quads[10][6], small[SMALL][3];
+#define MESHES 4
+static struct vtx2 net[NVERTS];
+static WORD net_x[2][NINDICES];
 
 static void put(struct vtx *v, float x, float y, float z, DWORD c, float u, float t)
 {
@@ -359,6 +371,24 @@ static void build(void)
     /* 900 squares of 10x10 in 36 columns: two triangles of 50 pixels each */
     for (int i = 0; i < SMALL / 2; i++)
         rect(small[i * 2], (float)(i % 36) * 17 + 2, (float)(i / 36) * 19 + 2, 10, 10, 0.5f, 0x80C0C0C0 + i * 0x51, 1);
+    for (int i = 0; i < NVERTS; i++) {
+        int x = i % (SIDE + 1), y = i / (SIDE + 1);
+        put(&net[i].v, 100 + x * 20.0f + y * 3.0f, 60 + y * 18.0f - x * 2.0f, 0.5f, 0x80C0C0C0 + i * 0x51, x / 4.0f, y / 4.0f);
+        net[i].u2 = net[i].v.u + 0.01f;
+        net[i].v2 = net[i].v.v;
+    }
+    for (int i = 0; i < SIDE * SIDE; i++) {
+        WORD at = (WORD)(i / SIDE * (SIDE + 1) + i % SIDE), *x = net_x[0] + i * 6;
+        x[0] = at;                      /* each triangle brings one new vertex */
+        x[1] = x[3] = (WORD)(at + SIDE + 1);
+        x[2] = x[5] = (WORD)(at + 1);
+        x[4] = (WORD)(at + SIDE + 2);
+        x = net_x[1] + i * 6;           /* two and one by turns */
+        x[0] = x[3] = at;
+        x[1] = (WORD)(at + 1);
+        x[2] = x[4] = (WORD)(at + SIDE + 2);
+        x[5] = (WORD)(at + SIDE + 1);
+    }
 }
 
 static HRESULT fill_scene(const struct api *a, int tex, int z, int blend)
@@ -397,6 +427,26 @@ static HRESULT s_switch(const struct api *a)          /* another texture for eve
     return S_OK;
 }
 
+static HRESULT s_states(const struct api *a)          /* every second square blended */
+{
+    a->texture(0);
+    for (int i = 0; i < SMALL; i += 2) {
+        a->mode(1, i / 2 & 1);
+        TRY(a->draw(small[i], 2));
+    }
+    return S_OK;
+}
+
+static HRESULT s_mesh(const struct api *a)            /* triangles that share their vertices, two sets of coordinates */
+{
+    a->texture(0);
+    for (int i = 0; i < MESHES; i++) {
+        a->mode(1, i & 1);
+        TRY(a->mesh(net, net_x[i / 2]));
+    }
+    return S_OK;
+}
+
 static DWORD seed;
 
 static HRESULT s_upload(const struct api *a)          /* new contents for all textures, each drawn once */
@@ -420,6 +470,8 @@ static const struct scene { const char *name; HRESULT (*draw)(const struct api *
     { "tri_tex_z", s_tritex, SMALL, "triangles/s" },
     { "small_draws", s_draws, SMALL / 2, "draws/s" },
     { "texture_switch", s_switch, SMALL / 2, "draws/s" },
+    { "state_switch", s_states, SMALL / 2, "draws/s" },
+    { "mesh", s_mesh, MESHES * NINDICES / 3, "triangles/s" },
     { "texture_upload", s_upload, NTEX * TEXSIZE * TEXSIZE * 2 / 1024, "KB/s" },
 };
 

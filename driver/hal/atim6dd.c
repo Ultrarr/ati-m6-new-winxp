@@ -224,6 +224,12 @@ static DWORD WINAPI GetBltStatus(STATUSDATA *d)
     return HANDLED;
 }
 
+static DWORD fourcc_of(LPDDRAWI_DDRAWSURFACE_LCL s)
+{
+    const DDPIXELFORMAT *p = format_of(s);
+    return p->dwFlags & DDPF_FOURCC ? p->dwFourCC : 0;
+}
+
 static DWORD WINAPI Blt(LPDDHAL_BLTDATA d)
 {
     LPDDRAWI_DDRAWSURFACE_GBL dst = d->lpDDDestSurface->lpGbl, src;
@@ -255,6 +261,7 @@ static DWORD WINAPI Blt(LPDDHAL_BLTDATA d)
     if (!fills && !depth) {
         /* the pixels of a depth buffer are not where the 2D engine looks */
         if (d->bltFX.dwROP != SRCCOPY || !d->lpDDSrcSurface || bytes_of(d->lpDDSrcSurface) != bytes ||
+            fourcc_of(d->lpDDSrcSurface) != fourcc_of(d->lpDDDestSurface) ||
             (d->lpDDSrcSurface->ddsCaps.dwCaps | d->lpDDDestSurface->ddsCaps.dwCaps) & DDSCAPS_ZBUFFER)
             return NOTHANDLED;
         src = d->lpDDSrcSurface->lpGbl;

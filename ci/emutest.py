@@ -24,7 +24,7 @@ from pathlib import Path
 PART = "@@32256"            # the disk's only partition starts at sector 63
 DRIVER_FILES = ("atim6.drv", "atim6.vxd", "atim6dd.dll", "atim6gl.dll", "atim6.inf")
 BENCH_FILES = ("DDTEST.EXE", "D3DTEST.EXE", "D3DOLD.EXE", "D3BENCH.EXE", "GDITEST.EXE", "OVTEST.EXE",
-               "D3D8TEST.EXE", "GLTEST.EXE")
+               "D3D8TEST.EXE", "GLTEST.EXE", "DOSVGA.COM")
 # D3BENCH's pictures as the driver and the model drew them on 26. and 27.12.2026
 PICTURES = {"tri ": "e28a63dc", "tri_tex_z": "7151b117", "small_draws": "7151b117",
             "texture_switch": "13961df2", "state_switch": "bca47305", "mesh": "8492f815", "texture_upload": "baf73281"}
@@ -221,6 +221,8 @@ def main():
         ("gltest32s", [r"C:\GLTEST.EXE /B 32 /S"], ["ATIM6GL", "32 bpp", "GLTEST: PASS"], 240),
         ("overlay16", [r"C:\OVTEST.EXE /B 16 /S 3000"], ["OVTEST: PASS"], 240),
         ("overlay32", [r"C:\OVTEST.EXE /B 32 /S 3000"], ["OVTEST: PASS"], 240),
+        ("dosvga", [r"C:\DOSVGA.COM", r"C:\DOSVGA.COM /F", r"C:\DOSVGA.COM", r"C:\DDTEST.EXE /B 16 /N 500"],
+         ["DOSVGA: PASS", "DDTEST: PASS"], 180),
         ("haltest", [r"C:\TESTS\HALTEST.EXE /T"], ["checks: PASS"], 600),
     ]
     if a.only:
@@ -230,7 +232,7 @@ def main():
         for name, ok, m in pool.map(lambda t: test(a, base, *t), tests):
             print(f"\n{'PASS' if ok else 'FAIL'} {name}, {m.seconds:.0f} s")
             log = m.text().splitlines()
-            show = [s for s in log if s.startswith(("RUN", "DDTEST", "GDITEST", "HALTEST", "D3DTEST: PASS", "D3DOLD: PASS", "D3D8TEST: PASS", "D3BENCH", "OVTEST", "GLTEST")) or "FAIL" in s or "PANIC" in s]
+            show = [s for s in log if s.startswith(("RUN", "DOSVGA", "DDTEST", "GDITEST", "HALTEST", "D3DTEST: PASS", "D3DOLD: PASS", "D3D8TEST: PASS", "D3BENCH", "OVTEST", "GLTEST")) or "FAIL" in s or "PANIC" in s]
             print("\n".join("  " + s for s in (show[-40:] if ok or show else log[-60:])))
             failed += not ok
             m.disk.unlink()

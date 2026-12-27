@@ -1,9 +1,9 @@
 # Tests and benchmarks for Windows 98: MinGW-w64, no C runtime beyond MSVCRT
-# and, for a Pentium MMX, not MinGW's start code
+# and, for a Pentium MMX, not MinGW's start code. DOSVGA.COM: Open Watcom
 CC = i686-w64-mingw32-gcc
 CFLAGS = -O2 -march=pentium -mtune=pentium-mmx -std=gnu11 -Wall -Wextra -Wno-unused-parameter -Wno-cast-function-type -D__USE_MINGW_ANSI_STDIO=0
 LINK = -s -mwindows -nostartfiles -Wl,--subsystem,windows:4.0,--disable-runtime-pseudo-reloc
-all: D3BENCH.EXE D3DTEST.EXE D3DOLD.EXE DDTEST.EXE GDITEST.EXE CURTEST.EXE OVTEST.EXE CUBETEST.EXE D3D8TEST.EXE GLTEST.EXE GLBENCH.EXE
+all: D3BENCH.EXE D3DTEST.EXE D3DOLD.EXE DDTEST.EXE GDITEST.EXE CURTEST.EXE OVTEST.EXE CUBETEST.EXE D3D8TEST.EXE GLTEST.EXE GLBENCH.EXE DOSVGA.COM
 D3BENCH.EXE: d3bench.c d3bench8.c start.c
 	$(CC) $(CFLAGS) $(LINK) -o $@ $^ -lddraw -ldxguid -luuid
 D3DTEST.EXE: d3dtest.c start.c
@@ -26,5 +26,8 @@ GDITEST.EXE: gditest.c start.c
 	$(CC) $(CFLAGS) $(LINK) -o $@ $^ -lddraw
 CURTEST.EXE: curtest.c start.c
 	$(CC) $(CFLAGS) $(LINK) -o $@ $^
+DOSVGA.COM: dosvga.asm
+	wasm -q -fo=dosvga.obj $<
+	wlink op quiet disable 1014 format dos com file dosvga.obj name $@
 clean:
-	rm -f D3BENCH.EXE D3DTEST.EXE D3DOLD.EXE DDTEST.EXE GDITEST.EXE CURTEST.EXE OVTEST.EXE CUBETEST.EXE D3D8TEST.EXE GLTEST.EXE GLBENCH.EXE
+	rm -f D3BENCH.EXE D3DTEST.EXE D3DOLD.EXE DDTEST.EXE GDITEST.EXE CURTEST.EXE OVTEST.EXE CUBETEST.EXE D3D8TEST.EXE GLTEST.EXE GLBENCH.EXE DOSVGA.COM dosvga.obj

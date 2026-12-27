@@ -11,6 +11,10 @@
 #include "vxd.h"
 #include "vxd_lib.h"
 #include "vxd_vdd.h"
+#define IO_IN8
+#define IO_OUT8
+#define IO_IN16
+#define IO_OUT16
 #define IO_IN32
 #define IO_OUT32
 #include "io32.h"
@@ -29,6 +33,12 @@ DDB VXD_DDB = {
 /* registers as PUSHAD leaves them */
 typedef struct { DWORD edi, esi, ebp, esp, ebx, edx, ecx, eax; } REGS;
 
+/* index and data in the block of ports: MM_INDEX and MM_DATA (every register),
+ * CLOCK_CNTL_INDEX (bit 7: write) and CLOCK_CNTL_DATA */
+typedef struct { BYTE index, index_len, data, data_len, no_write; } PORTPAIR;
+static const PORTPAIR pairs[] = { { 0x00, 4, 0x04, 4, 0 }, { 0x08, 1, 0x0C, 4, 0x80 }, { 0 } };
+#include "dosports.h"
+
 /* M6: Mobility Radeon LY and LZ; RV100 (Radeon 7000), the same chip for the
  * desktop, which QEMU has */
 static const WORD ids[] = { 0x4C59, 0x4C5A, 0x5159, 0x515A, 0 };
@@ -38,6 +48,7 @@ static const WORD ids[] = { 0x4C59, 0x4C5A, 0x5159, 0x515A, 0 };
 static M6INFO *info;
 static DWORD *table;
 static DWORD table_len;
+static DWORD io_bar;            /* PCI base address 1: the block of ports */
 
 static DWORD pci(DWORD dev, DWORD reg)
 {
@@ -99,6 +110,8 @@ static BOOL init_card(void)
     info->version = M6_VERSION;
     info->chip = pci(dev, 0) >> 16;
     info->fb_phys = pci(dev, 0x10) & 0xFFFFFFF0ul;
+    if (pci(dev, 4) & 1)
+        io_bar = pci(dev, 0x14);
     aux = pci(dev, 0x18) & 0xFFFFF000ul;
     if (!aux)
         return FALSE;
@@ -145,7 +158,7 @@ DWORD __stdcall get_total_vram(REGS *r)
 DWORD __stdcall pre_hires_to_vga(REGS *r)
 {
     long n;
-    (void)r;
+    mode_change_on(r);
     for (n = 0; n < 2000000l && ((info->ring && reg(R_CP_RB_RPTR) != info->ring_at) || reg(R_RBBM_STATUS) & RBBM_ACTIVE); n++)
         ;
     if (info->bm_pages)     /* the ring stands still until the next start */
@@ -169,6 +182,8 @@ ENTRY(register_display_driver)
 ENTRY(get_chip_id)
 ENTRY(get_total_vram)
 ENTRY(pre_hires_to_vga)
+ENTRY(mode_change_on)
+ENTRY(mode_change_off)
 
 static void get_dispatch_table(void)
 {
@@ -191,6 +206,10 @@ DWORD __stdcall device_init(void)
     table[GET_CHIP_ID] = (DWORD)get_chip_id_entry;
     table[GET_TOTAL_VRAM_SIZE] = (DWORD)get_total_vram_entry;
     table[PRE_HIRES_TO_VGA] = (DWORD)pre_hires_to_vga_entry;
+    table[PRE_VGA_TO_HIRES] = (DWORD)mode_change_on_entry;
+    table[POST_HIRES_TO_VGA] = table[POST_VGA_TO_HIRES] = (DWORD)mode_change_off_entry;
+    get_sys_vm();
+    trap_block(io_bar);
     return 1;
 }
 

@@ -41,7 +41,7 @@ $(B)/atim6.drv: $(OBJ) $(B)/dibeng.lib $(B)/atim6.res $(B)/fixlink drv/atim6.lnk
 	wrc -q $(B)/atim6.res $@
 	$(B)/fixlink -40 $@
 
-$(B)/atim6vxd.obj: vxd/atim6vxd.c m6info.h | $(B)
+$(B)/atim6vxd.obj: vxd/atim6vxd.c vxd/dosports.h m6info.h | $(B)
 	$(C32) -fo=$@ $<
 $(B)/vxd_lib.obj: $(V)/vxd_lib.c | $(B)
 	$(C32) -fo=$@ $<

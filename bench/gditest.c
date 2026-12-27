@@ -45,6 +45,8 @@ static void say(const char *fmt, ...)
         for (const char *p = line; *p; p++)
             if (*p != '\r')
                 __asm__ volatile("outb %0, $0xE9" : : "a"(*p));
+    if (!(GetVersion() & 0x80000000))
+        OutputDebugStringA(line);
 }
 
 static unsigned seed = 1;
@@ -184,6 +186,58 @@ static HBRUSH brush(char *what)
     return CreateSolidBrush(color());
 }
 
+/* GDI is that of ReactOS: its lines in memory do not know SetROP2, and take
+ * another pixel half way between two than the systems of Microsoft */
+static BOOL reactos;
+
+/* the 16 ways to mix a pen with the screen, against the arithmetic */
+static void pens(void)
+{
+    static const COLORREF c[4] = { 0, 0xFFFFFF, 0xFF00FF, 0x00FF00 };
+
+    for (int k = R2_BLACK; k <= R2_WHITE; k++)
+        for (int i = 0; i < 16; i++) {
+            COLORREF pen = c[i & 3], under = c[i >> 2], want = 0, got, slow;
+            HPEN p = CreatePen(PS_SOLID, 1, pen);
+            for (int bit = 0; bit < 24; bit++)
+                want |= (COLORREF)(k - 1) >> ((pen >> bit & 1) * 2 + (under >> bit & 1)) << bit & 1u << bit;
+            for (int j = 0; j < 2; j++) {
+                HDC dc = j ? mdc : sdc;
+                HGDIOBJ old = SelectObject(dc, p);
+                SetPixel(dc, 5, 5, under);
+                SetROP2(dc, k);
+                MoveToEx(dc, 4, 5, NULL);
+                LineTo(dc, 7, 5);
+                SetROP2(dc, R2_COPYPEN);
+                SelectObject(dc, old);
+            }
+            DeleteObject(p);
+            GdiFlush();
+            got = GetPixel(sdc, 5, 5);
+            slow = GetPixel(mdc, 5, 5);
+            if (slow != want)
+                reactos = TRUE;
+            if (got != want) {
+                say("FAIL pen %lx, raster operation %d, on %lx: %lx, want %lx", pen, k, under, got, want);
+                bad++;
+                return;
+            }
+        }
+    say("16 raster operations of pens right%s", reactos ? ", but not in memory" : "");
+}
+
+/* does a line go through the middle between two pixels? */
+static BOOL half_way(int dx, int dy)
+{
+    int a = max(abs(dx), abs(dy)), b = min(abs(dx), abs(dy)), t, major = a;
+    while (b) {
+        t = a % b;
+        a = b;
+        b = t;
+    }
+    return a && !(major / a % 2);
+}
+
 static void compare(int count)
 {
     char what[100] = "start";
@@ -232,6 +286,8 @@ static void compare(int count)
             k = rnd(2) ? R2_COPYPEN : 1 + rnd(16);
             if (work != sdc && (w < 2 || h < 2))    /* GDI32 and the DIB engine of win98rw differ in NOT and the like */
                 k = R2_COPYPEN;
+            if (reactos)
+                k = R2_COPYPEN;
             for (int i = 0; i < 2; i++) {
                 HGDIOBJ old = SelectObject(dcs[i], hollow ? GetStockObject(HOLLOW_BRUSH) : b);
                 HGDIOBJ pen = SelectObject(dcs[i], bare ? GetStockObject(NULL_PEN) : p);
@@ -245,6 +301,8 @@ static void compare(int count)
             DeleteObject(b);
         } else {
             HPEN p = CreatePen(PS_SOLID, 1, color());
+            while (reactos && n % 4 != 1 && n % 4 != 2 && half_way(u - x, v - y))
+                u = (u + 1) % W;
             sprintf(what, "line from %d,%d to %d,%d", x, y, n % 4 == 2 ? x : u, n % 4 == 1 ? y : v);
             for (int i = 0; i < 2; i++) {
                 HGDIOBJ old = SelectObject(dcs[i], p);
@@ -380,6 +438,8 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show)
         want = atoi(p + 2);
     f = fopen("C:\\GDITEST.LOG", "wb");
     if (!f)
+        f = fopen("NUL", "wb");             /* a system on a CD */
+    if (!f)
         return 255;
 
     if (want) {
@@ -430,6 +490,8 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show)
         say("FAIL no DirectDraw surface");
         return 255;
     }
+    if (count && bpp > 8)
+        pens();
     if (count)
         compare(count);
     if (ms)

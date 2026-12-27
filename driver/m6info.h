@@ -72,12 +72,17 @@ typedef struct {
 #define   BUS_MASTER_DIS     0x00000040ul
 #define R_CRTC_STATUS        0x005C
 #define   CRTC_VBLANK        0x00000001ul
+#define R_CRTC_EXT_CNTL      0x0054
+#define   CRTC_BLANK         0x00000700ul   /* no picture, no syncs */
+#define R_PALETTE_INDEX      0x00B0
+#define R_PALETTE_DATA       0x00B4     /* red, green, blue; then the index goes on by one */
 #define R_RBBM_SOFT_RESET    0x00F0
 #define   RESET_ENGINE       0x0000007Ful
 #define R_CRTC_GEN_CNTL      0x0050
 #define   CRTC_DBL_SCAN      0x00000001ul
 #define   CRTC_CUR_EN        0x00010000ul
 #define   CRTC_CUR_MODE      0x00700000ul   /* 0: black, white, clear and inverting */
+#define   CUR_ARGB           0x00200000ul   /* four bytes a pixel, the colours already multiplied by alpha */
 #define R_CONFIG_MEMSIZE     0x00F8
 #define R_HOST_PATH_CNTL     0x0130
 #define   HDP_INVALIDATE     0x08000000ul   /* the CPU's reads must not come from an old buffer */
@@ -97,6 +102,12 @@ typedef struct {
 #define R_CUR_HORZ_VERT_OFF  0x0268
 #define R_CUR_CLR0           0x026C
 #define R_CUR_CLR1           0x0270
+#define R_FP_HORZ_STRETCH    0x028C     /* the panel's width / 8 - 1 in bits 16-24 */
+#define R_FP_VERT_STRETCH    0x0290     /* its height - 1 in bits 12-23 */
+#define R_LVDS_GEN_CNTL      0x02D0
+#define   LVDS_ON            0x00000001ul
+#define   LVDS_BLANK         0x00000002ul
+#define   LVDS_BACKLIGHT     0x00080000ul
 #define R_OV0_SCALE_CNTL     0x0420     /* the video overlay; 0: none */
 #define R_CP_RB_BASE         0x0700     /* the command processor's ring */
 #define R_CP_RB_CNTL         0x0704
@@ -125,11 +136,15 @@ typedef struct {
 #define R_DST_HEIGHT_WIDTH   0x143C     /* starts the blit */
 #define R_DP_GUI_MASTER_CNTL 0x146C
 #define   GMC_PITCH_OFFSETS  0x00000003ul   /* both surfaces have registers of their own */
+#define   GMC_DST_CLIPPING   0x00000008ul   /* SC_* is the clip, else there is none */
 #define   GMC_BRUSH_8X8_MONO 0x00000000ul
 #define   GMC_LEFT_IS_BIT0   0x00004000ul   /* the order of the pixels in a byte of it */
 #define   GMC_BRUSH_SOLID    0x000000D0ul
 #define   GMC_BRUSH_NONE     0x000000F0ul
 #define   GMC_SRC_COLOR      0x00003000ul
+#define   GMC_SRC_MONO       0x00000000ul
+#define   GMC_SRC_MONO_CLEAR 0x00001000ul   /* where a bit is clear nothing is drawn */
+#define   GMC_SRC_HOST       0x03000000ul   /* the pixels come through HOST_DATA */
 #define   GMC_SRC_MEMORY     0x02000000ul
 #define   GMC_CLR_CMP_DIS    0x10000000ul
 #define   GMC_WR_MSK_DIS     0x40000000ul
@@ -141,6 +156,8 @@ typedef struct {
 #define   CLR_CMP_SRC_KEY    0x01000004ul   /* source pixels equal to the colour are not drawn */
 #define R_CLR_CMP_CLR_SRC    0x15C4
 #define R_CLR_CMP_MASK       0x15CC
+#define R_DP_SRC_FRGD_CLR    0x15D8     /* of a monochrome source */
+#define R_DP_SRC_BKGD_CLR    0x15DC
 #define R_SCRATCH_REG0       0x15E0
 #define R_DP_CNTL            0x16C0         /* 1: left to right, 2: top to bottom */
 #define R_DP_WRITE_MASK      0x16CC
@@ -150,6 +167,8 @@ typedef struct {
 #define R_DSTCACHE_CTLSTAT   0x1714
 #define   DC_FLUSH_ALL       0x0000000Ful
 #define   DC_BUSY            0x80000000ul
+#define R_HOST_DATA0         0x17C0     /* to HOST_DATA7 */
+#define R_HOST_DATA_LAST     0x17E0     /* the last dword of a blit */
 #define R_WAIT_UNTIL         0x1720
 #define   WAIT_DMA_GUI_IDLE  0x00000200ul
 #define   WAIT_3D_IDLE       0x00008000ul

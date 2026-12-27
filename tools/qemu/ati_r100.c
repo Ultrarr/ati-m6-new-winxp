@@ -1,7 +1,8 @@
 /*
  * Test model of parts of the Radeon R100/RV100 that QEMU's ati-vga leaves
  * out: page flips and the vertical blank, the 2D engine's source colour key,
- * brushes of 8 x 8 bits and all raster operations,
+ * brushes of 8 x 8 bits, all raster operations, pixels that the CPU sends,
+ * the pointer with four bytes a pixel,
  * the command processor with the PCI GART, and the 3D engine.
  *
  * R100_NOCP in the environment: the command processor never starts.
@@ -182,6 +183,170 @@ bool ati_r100_2d(ATIVGAState *s, int bpp, uint8_t *dst, unsigned dst_x,
     return true;
 }
 
+/* ------------------------------------------ 2D: pixels from the CPU */
+
+#define REG(r) (s->r100[(r) / 4])
+
+/* a pixel of the brush */
+static uint32_t brush_at(ATIVGAState *s, uint32_t cntl, unsigned x, unsigned y)
+{
+    uint8_t row;
+
+    if ((cntl >> 4 & 15) != 0) {
+        return s->regs.dp_brush_frgd_clr;
+    }
+    row = REG(0x1480 + (y & 4)) >> (y & 3) * 8;
+    return row >> (cntl & 1 << 14 ? x & 7 : 7 - (x & 7)) & 1 ?
+           s->regs.dp_brush_frgd_clr : s->regs.dp_brush_bkgd_clr;
+}
+
+static void host_pixel(ATIVGAState *s, uint32_t S)
+{
+    uint32_t cntl = REG(0x146c), tl = REG(0x16ec), br = REG(0x16f0);
+    int by = (cntl >> 8 & 15) == 2 ? 1 : (cntl >> 8 & 15) == 4 ? 2 : 4;
+    int x = s->regs.dst_x + s->host_x, y = s->regs.dst_y + s->host_y, i;
+    uint8_t *d = s->vga.vram_ptr + s->regs.dst_offset +
+                 (uint64_t)y * s->regs.dst_pitch + x * by;
+    uint8_t rop = cntl >> 16;
+    uint32_t D, P, v = 0;
+
+    if (++s->host_x == s->regs.dst_width) {
+        s->host_x = 0;
+        s->host_y++;
+    }
+    /* the clip's right and lower edge are outside */
+    if (cntl & 8 && (x < (tl & 0x3fff) || y < (tl >> 16 & 0x3fff) ||
+                     x >= (br & 0x3fff) || y >= (br >> 16 & 0x3fff))) {
+        return;
+    }
+    if (d + by > s->vga.vram_ptr + s->vga.vram_size) {
+        qemu_log_mask(LOG_GUEST_ERROR, "r100: host data outside vram\n");
+        return;
+    }
+    D = by == 1 ? *d : by == 2 ? lduw_le_p(d) : ldl_le_p(d);
+    P = brush_at(s, cntl, x, y);
+    for (i = 0; i < 8; i++) {
+        if (rop >> i & 1) {
+            v |= (i & 4 ? P : ~P) & (i & 2 ? S : ~S) & (i & 1 ? D : ~D);
+        }
+    }
+    memcpy(d, &(uint32_t){ cpu_to_le32(v) }, by);
+}
+
+static void host_begin(ATIVGAState *s, uint32_t height_width)
+{
+    uint32_t cntl = REG(0x146c), brush = cntl >> 4 & 15;
+
+    s->regs.dst_width = height_width & 0x3fff;
+    s->regs.dst_height = height_width >> 16 & 0x3fff;
+    s->host_x = s->host_y = 0;
+    s->host_on = s->regs.dst_width && s->regs.dst_height;
+    if ((cntl & 3) != 3 || (s->regs.dp_cntl & 3) != 3 ||
+        (brush != 0 && brush != 13 && brush != 15) || REG(0x1474)) {
+        qemu_log_mask(LOG_UNIMP, "r100: host blit %08x\n", cntl);
+        s->host_on = false;
+    }
+}
+
+/* Each row begins with a new dword; what is left of the last one is lost. */
+static void host_data(ATIVGAState *s, uint32_t data)
+{
+    uint32_t cntl = REG(0x146c), row = s->host_y;
+    int i, n, bits;
+
+    if (!s->host_on) {
+        qemu_log_mask(LOG_GUEST_ERROR, "r100: host data without a blit\n");
+        return;
+    }
+    switch (cntl >> 12 & 3) {
+    case 0:
+    case 1:
+        for (i = 0; i < 32 && s->host_y == row; i++) {
+            /* bytes from the low one on, their bits as bit 14 says */
+            int bit = cntl & 1 << 14 ? i : i ^ 7;
+            if (data >> bit & 1) {
+                host_pixel(s, REG(0x15d8));
+            } else if (cntl >> 12 & 1) {
+                uint32_t tl = REG(0x16ec);
+                REG(0x16ec) = 0x3fff3fff;       /* clear: nothing is drawn */
+                REG(0x146c) |= 8;
+                host_pixel(s, 0);
+                REG(0x16ec) = tl;
+                REG(0x146c) = cntl;
+            } else {
+                host_pixel(s, REG(0x15dc));
+            }
+        }
+        break;
+    case 3:
+        bits = (cntl >> 8 & 15) == 2 ? 8 : (cntl >> 8 & 15) == 4 ? 16 : 32;
+        n = 32 / bits;
+        for (i = 0; i < n && s->host_y == row; i++) {
+            host_pixel(s, bits == 32 ? data : data >> i * bits & ((1u << bits) - 1));
+        }
+        break;
+    default:
+        qemu_log_mask(LOG_UNIMP, "r100: host blit %08x\n", cntl);
+    }
+    if (s->host_y >= s->regs.dst_height) {
+        s->host_on = false;
+        memory_region_set_dirty(&s->vga.vram, 0, s->vga.vram_size);
+    }
+}
+
+/* the packet: the same registers at once, then the pixels */
+static void host_packet(ATIVGAState *s, const uint32_t *d, uint32_t n)
+{
+    static const uint16_t to[8] = { 0x146c, 0x142c, 0x16ec, 0x16f0,
+                                    0x15d8, 0x15dc, 0x1438, 0x143c };
+    uint32_t i;
+
+    if (n < 9 || d[8] != n - 9) {
+        qemu_log_mask(LOG_GUEST_ERROR, "r100: host packet of %u\n", n);
+        return;
+    }
+    for (i = 0; i < 8; i++) {
+        ati_r100_mmio(s, to[i], d[i]);
+    }
+    for (i = 9; i < n; i++) {
+        host_data(s, d[i]);
+    }
+    if (s->host_on) {
+        qemu_log_mask(LOG_GUEST_ERROR, "r100: host packet is short\n");
+        s->host_on = false;
+    }
+}
+
+/* --------------------------------------------------- the coloured pointer */
+
+/* a line of the screen, 32 bits a pixel; the pointer's colours are already
+ * multiplied by its alpha. FALSE: it is a black and white one. */
+bool ati_r100_cursor(ATIVGAState *s, uint32_t *line, int y)
+{
+    int x0 = s->regs.cur_hv_pos >> 16 & 0x3fff, y0 = s->regs.cur_hv_pos & 0xffff;
+    int cut_x = s->regs.cur_hv_offs >> 16 & 63, cut_y = s->regs.cur_hv_offs & 63;
+    int w = ((s->regs.crtc_h_total_disp >> 16) + 1) * 8, i, k;
+    /* CUR_OFFSET is already past the lines above the screen */
+    uint32_t at = (s->regs.cur_offset & 0x07fffff0) + (y - y0) * 256;
+
+    if (s->dev_id != PCI_DEVICE_ID_ATI_RADEON_QY ||
+        (s->regs.crtc_gen_cntl >> 20 & 7) != 2) {
+        return false;
+    }
+    if (y < y0 || y >= y0 + 64 - cut_y || at + 256 > s->vga.vram_size) {
+        return true;
+    }
+    for (i = cut_x; i < 64 && x0 + i - cut_x < w; i++) {
+        uint32_t p = ldl_le_p(s->vga.vram_ptr + at + i * 4), a = 255 - (p >> 24);
+        uint32_t *d = &line[x0 + i - cut_x], v = 0;
+        for (k = 0; k < 24; k += 8) {
+            v |= MIN((p >> k & 255) + ((*d >> k & 255) * a + 127) / 255, 255) << k;
+        }
+        *d = v | 0xff000000;
+    }
+    return true;
+}
+
 /* ------------------------------------------------------- the chip's memory */
 
 #define MC_FB_LOCATION  0x0148
@@ -192,8 +357,6 @@ bool ati_r100_2d(ATIVGAState *s, int bpp, uint8_t *dst, unsigned dst_x,
 #define BUS_CNTL        0x0030
 
 #define FB_BASE         0xd0000000u     /* where the BIOS put it */
-
-#define REG(r) (s->r100[(r) / 4])
 
 /* video memory at an address of the chip; NULL: not all of it is there */
 static uint8_t *video(ATIVGAState *s, uint32_t addr, uint32_t len)
@@ -1443,6 +1606,8 @@ static void cp_run(ATIVGAState *s)
             }
         } else if (h >> 30 == 3 && (h >> 8 & 0xff) == 0x29 && n >= 2) {
             draw(s, d[0], d[1], d + 2, n - 2);
+        } else if (h >> 30 == 3 && (h >> 8 & 0xff) == 0x94) {
+            host_packet(s, d, n);
         } else if (h >> 30 != 3 || (h >> 8 & 0xff) != 0x10) {
             qemu_log_mask(LOG_GUEST_ERROR, "r100: packet %08x\n", h);
         }
@@ -1647,9 +1812,21 @@ bool ati_r100_write(ATIVGAState *s, hwaddr addr, uint32_t data)
         s->regs.crtc_offset = data & 0x87ffffff;
         flip_timer(s);
         return true;
+    case DST_HEIGHT_WIDTH:
+        if ((REG(0x146c) >> 24 & 7) == 3) {
+            host_begin(s, data);
+            return true;
+        }
+        if (REG(0x146c) & 8) {
+            qemu_log_mask(LOG_UNIMP, "r100: clip for a blit\n");
+        }
+        break;
     }
     REG(addr) = data;
     switch (addr) {
+    case 0x17c0 ... 0x17e0:             /* HOST_DATA0 to 7 and _LAST */
+        host_data(s, data);
+        return true;
     case SE_PORT_DATA0 ... SE_PORT_DATA0 + 0x3c:
         port_data(s, data);
         return true;
@@ -1704,6 +1881,7 @@ void ati_r100_reset(ATIVGAState *s)
     timer_del(&s->flip_timer);
     s->flip_waits = false;
     s->rptr = s->ucode = s->nport = 0;
+    s->host_on = false;
     memset(s->r100, 0, sizeof(s->r100));
     memset(s->ov0, 0, sizeof(s->ov0));
     s->ov0_waits = s->ov0_shown = false;

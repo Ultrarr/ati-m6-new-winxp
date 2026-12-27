@@ -15,7 +15,7 @@ DDTEST.EXE: ddtest.c start.c
 OVTEST.EXE: ovtest.c start.c
 	$(CC) $(CFLAGS) $(LINK) -o $@ $^ -lddraw
 GDITEST.EXE: gditest.c start.c
-	$(CC) $(CFLAGS) $(LINK) -o $@ $^
+	$(CC) $(CFLAGS) $(LINK) -o $@ $^ -lddraw
 CURTEST.EXE: curtest.c start.c
 	$(CC) $(CFLAGS) $(LINK) -o $@ $^
 clean:

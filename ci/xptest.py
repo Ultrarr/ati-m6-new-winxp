@@ -175,18 +175,13 @@ def test(a, name, mode, lines, want):
 
 
 def main():
-    p = argparse.ArgumentParser()
-    for o in ("qemu", "iso", "run", "driver", "bench", "out"):
-        p.add_argument("--" + o, type=Path, required=True)
-    p.add_argument("--only", help="names of tests, with commas between them")
-    p.add_argument("--timeout", type=int, default=300, help="seconds for a test")
-    a = p.parse_args()
+    if __package__:
+        from .selection import select_tests
+    else:
+        from selection import select_tests
 
-    a.out.mkdir(parents=True, exist_ok=True)
-    a.tree = a.out / "tree"
-    shutil.rmtree(a.tree, ignore_errors=True)
-    subprocess.run(["7z", "x", "-y", f"-o{a.tree}", a.iso], check=True, stdout=subprocess.DEVNULL)
-    shutil.rmtree(a.tree / "[BOOT]", ignore_errors=True)
+    p = argparse.ArgumentParser()
+    p.add_argument("--timeout", type=int, default=300, help="seconds for a test")
 
     small, wide = (640, 480), (1024, 768)
     tests = [
@@ -197,8 +192,12 @@ def main():
         ("xp_rest16", (*wide, 16), ["XPTEST.EXE"], ["1024x768, 16 bpp", "LOOK color", "XPTEST: PASS"]),
         ("xp_rest32", (*small, 32), ["XPTEST.EXE"], ["640x480, 32 bpp", "LOOK alpha", "XPTEST: PASS"]),
     ]
-    if a.only:
-        tests = [t for t in tests if t[0] in a.only.split(",")]
+    a, tests = select_tests(p, tests, ("qemu", "iso", "run", "driver", "bench", "out"))
+    a.out.mkdir(parents=True, exist_ok=True)
+    a.tree = a.out / "tree"
+    shutil.rmtree(a.tree, ignore_errors=True)
+    subprocess.run(["7z", "x", "-y", f"-o{a.tree}", a.iso], check=True, stdout=subprocess.DEVNULL)
+    shutil.rmtree(a.tree / "[BOOT]", ignore_errors=True)
     failed = 0
     with ThreadPoolExecutor(min(len(tests), os.cpu_count() or 1)) as pool:
         for name, ok, m in pool.map(lambda t: test(a, *t), tests):

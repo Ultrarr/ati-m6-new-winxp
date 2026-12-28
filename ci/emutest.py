@@ -212,13 +212,12 @@ def test(a, base, name, lines, want, timeout):
 
 
 def main():
-    p = argparse.ArgumentParser()
-    for o in ("qemu", "image", "runner", "driver", "bench", "out"):
-        p.add_argument("--" + o, type=Path, required=True)
-    p.add_argument("--only", help="names of tests, with commas between them")
-    a = p.parse_args()
+    if __package__:
+        from .selection import select_tests
+    else:
+        from selection import select_tests
 
-    base = install(a)
+    p = argparse.ArgumentParser()
     tests = [
         ("ddtest16", [r"C:\DDTEST.EXE /B 16 /N 3000"], ["DDTEST: PASS, 16 bpp"], 300),
         ("ddtest32", [r"C:\DDTEST.EXE /B 32 /N 3000"], ["DDTEST: PASS, 32 bpp"], 300),
@@ -244,8 +243,8 @@ def main():
          ["DOSVGA: PASS", "DDTEST: PASS"], 180),
         ("haltest", [r"C:\TESTS\HALTEST.EXE /T"], ["checks: PASS"], 600),
     ]
-    if a.only:
-        tests = [t for t in tests if t[0] in a.only.split(",")]
+    a, tests = select_tests(p, tests, ("qemu", "image", "runner", "driver", "bench", "out"))
+    base = install(a)
     failed = 0
     with ThreadPoolExecutor(min(len(tests), os.cpu_count() or 1)) as pool:
         for name, ok, m in pool.map(lambda t: test(a, base, *t), tests):

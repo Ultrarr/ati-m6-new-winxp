@@ -52,11 +52,12 @@
 #define START_X                 8           /* the overlay's column 0 lies there */
 
 static struct {
-    LPDDRAWI_DDRAWSURFACE_LCL lcl;          /* what is shown; its address changes with flips */
+    LPDDRAWI_DDRAWSURFACE_LCL lcl;          /* what is shown; on Windows 98 its address changes with flips */
     LPDDRAWI_DDRAWSURFACE_LCL under;
     RECT from, to;
     BOOL keyed;
     DWORD format, row;                      /* the first row */
+    DWORD at;                               /* the address of what is shown */
     BOOL ready;                             /* the registers that never change are set */
 } ov;
 
@@ -84,6 +85,7 @@ BOOL yuv_can_create(LPDDSURFACEDESC s)
     return format != PLANAR || (s->ddsCaps.dwCaps & DDSCAPS_OVERLAY && !(s->dwHeight & 1));
 }
 
+#ifndef ATIM6XP                          /* there GDI does it, xp/ddraw.c */
 /* DDRAW does not know how much memory these take, and win98rw's asks the
  * driver to place the pages of an overlay itself. */
 void yuv_place(LPDDHAL_CREATESURFACEDATA d, LPVIDMEM heap)
@@ -113,6 +115,7 @@ void yuv_place(LPDDHAL_CREATESURFACEDATA d, LPVIDMEM heap)
     d->lpDDSurfaceDesc->lPitch = d->lplpSList[0]->lpGbl->lPitch;
     d->lpDDSurfaceDesc->dwFlags |= DDSD_PITCH;
 }
+#endif
 
 /* The scaler runs at the pixel clock or a half or quarter of it, as the BIOS
  * has set, and then steps once for 2 or 4 pixels. */
@@ -148,12 +151,20 @@ BOOL overlay_settled(void)
     return !ov.lcl || rd(R_OV0_REG_LOAD_CNTL) & LOAD_DONE;
 }
 
+/* Windows XP does not say whether a flip exchanges the addresses of the pages
+ * or their names. */
+static BOOL is_shown(LPDDRAWI_DDRAWSURFACE_LCL l)
+{
+    return ov.lcl && l && (ov.lcl == l || ov.at == l->lpGbl->fpVidMem);
+}
+
 static void address(DWORD lin)
 {
     LPDDRAWI_DDRAWSURFACE_GBL g = ov.lcl->lpGbl;
-    const DWORD pitch = (DWORD)g->lPitch, base = card & ~0x3FFFFFul, at = card - base + (lin - m6->fb_lin), left = (DWORD)ov.from.left;
+    const DWORD pitch = (DWORD)g->lPitch, base = card & ~0x3FFFFFul, at = card - base + (lin - VIDMEM_BASE), left = (DWORD)ov.from.left;
     DWORD y, u, v;
 
+    ov.at = lin;
     if (ov.format == PLANAR) {
         const DWORD n = ov.row / 2 * (pitch / 2) + (left & ~31u) / 2;
         y = at + ov.row * pitch + (left & ~15u);
@@ -273,7 +284,7 @@ static void show(void)
 
 void overlay_hide(LPDDRAWI_DDRAWSURFACE_LCL l)
 {
-    if (!ov.lcl || (l && l != ov.lcl && l != ov.under))
+    if (!ov.lcl || (l && !is_shown(l) && l != ov.under))
         return;
     wr(R_OV0_SCALE_CNTL, 0);
     ov.lcl = NULL;
@@ -289,12 +300,15 @@ void overlay_lost(void)
 }
 
 /* a flip; the change comes with the next vertical blank */
-void overlay_flip(DWORD lin)
+void overlay_flip(LPDDRAWI_DDRAWSURFACE_LCL to)
 {
     if (ov.lcl) {
         lock();
-        address(lin);
+        address(to->lpGbl->fpVidMem);
         unlock();
+#ifdef ATIM6XP
+        ov.lcl = to;
+#endif
     }
 }
 
@@ -306,13 +320,13 @@ DWORD WINAPI UpdateOverlay(LPDDHAL_UPDATEOVERLAYDATA d)
 
     d->ddRVal = DD_OK;
     if (d->dwFlags & DDOVER_HIDE) {
-        if (ov.lcl == l)
+        if (is_shown(l))
             overlay_hide(l);
         return HANDLED;
     }
-    if (!(d->dwFlags & DDOVER_SHOW) && ov.lcl != l)
+    if (!(d->dwFlags & DDOVER_SHOW) && !is_shown(l))
         return HANDLED;
-    if (ov.lcl && ov.lcl != l) {
+    if (ov.lcl && !is_shown(l)) {
         d->ddRVal = DDERR_OUTOFCAPS;
         return HANDLED;
     }
@@ -338,7 +352,8 @@ DWORD WINAPI UpdateOverlay(LPDDHAL_UPDATEOVERLAYDATA d)
 DWORD WINAPI SetOverlayPosition(OVERLAYPOSDATA *d)
 {
     d->ddRVal = DD_OK;
-    if (ov.lcl == d->lpDDSrcSurface && ov.lcl) {
+    if (is_shown(d->lpDDSrcSurface)) {
+        ov.lcl = d->lpDDSrcSurface;
         ov.to.right += d->lXPos - ov.to.left;
         ov.to.bottom += d->lYPos - ov.to.top;
         ov.to.left = d->lXPos;

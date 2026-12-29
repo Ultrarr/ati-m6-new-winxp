@@ -145,6 +145,7 @@ class Machine:
                 shown = [s.split("LOOK ")[1].split()[0] for s in log.splitlines() if "LOOK " in s]
                 if len(shown) > looks:      # it stays for 3 seconds
                     looks = len(shown)
+                    time.sleep(0.5)         # the overlay changes with the next blank, after the text
                     self.screen(shown[-1])
                 if "kdb:>" in log:
                     self.ask_debugger("bt")

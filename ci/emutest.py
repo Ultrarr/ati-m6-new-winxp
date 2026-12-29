@@ -102,6 +102,7 @@ class Machine:
                 shown = [s.split()[-1] for s in log.splitlines() if s.startswith("OVTEST: look ")]
                 if len(shown) > looks:      # it stays for 3 seconds
                     looks = len(shown)
+                    time.sleep(0.5)         # the overlay changes with the next blank, after the text
                     self.screen(shown[-1])
                 if "PANIC" in log:
                     break

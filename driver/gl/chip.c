@@ -213,7 +213,9 @@ void chip_layout(int sets, int dims)
 
 /* ---------------------------------------------------------- surfaces */
 
-static BYTE handles[1024];              /* our own, where DirectDraw gives none */
+#define OWN_HANDLES 0x10000             /* far from DirectDraw's */
+static BYTE handles[16384];             /* our own, where it gives none */
+static int next_handle = 1;             /* those before it are taken */
 
 /* The driver knows surfaces by numbers. DDRAW of Windows 98 tells it about
  * each new one; where nobody has, it is done here. */
@@ -223,11 +225,12 @@ static DWORD introduce(IDirectDrawSurface7 *s)
     struct _DDHAL_CREATESURFACEEXDATA d = { 0, ((LPDDRAWI_DIRECTDRAW_INT)dd)->lpLcl, l, DD_OK };
 
     if (!l->lpSurfMore->dwSurfaceHandle) {
-        int i = 1;
+        int i = next_handle;
         while (i < COUNT(handles) - 1 && handles[i])
             i++;
         handles[i] = 1;
-        l->lpSurfMore->dwSurfaceHandle = 0x4000 + (DWORD)i;
+        next_handle = i;
+        l->lpSurfMore->dwSurfaceHandle = OWN_HANDLES + (DWORD)i;
         ENTER();
         hal->CreateSurfaceEx((void *)&d);
         LEAVE();
@@ -239,8 +242,11 @@ static void forget_surface(IDirectDrawSurface7 *s)
 {
     LPDDRAWI_DDRAWSURFACE_LCL l = ((LPDDRAWI_DDRAWSURFACE_INT)s)->lpLcl;
     DWORD h = l->lpSurfMore->dwSurfaceHandle;
-    if (h - 0x4000 < COUNT(handles)) {
-        handles[h - 0x4000] = 0;
+    if (h - OWN_HANDLES < COUNT(handles)) {
+        h -= OWN_HANDLES;
+        handles[h] = 0;
+        if ((int)h < next_handle)
+            next_handle = (int)h;
         l->lpSurfMore->dwSurfaceHandle = 0;
     }
 }

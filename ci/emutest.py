@@ -184,8 +184,8 @@ def scene_sums(m, log):
     rows = re.findall(r"^D3DTEST: (?:ok|FAIL) (\w+): [^\r\n]*, sum ([\da-fA-F]{8})\r?$", log, re.M)
     sums = dict(rows)
     (m.dir / "sums.txt").write_text("".join(f"{scene} {value.lower()}\n" for scene, value in sorted(sums.items())))
-    if len(rows) != 92 or len(sums) != len(rows):
-        print(f"{m.name}: got {len(rows)} picture sums for {len(sums)} distinct scenes, expected 92 of each")
+    if len(rows) != 93 or len(sums) != len(rows):
+        print(f"{m.name}: got {len(rows)} picture sums for {len(sums)} distinct scenes, expected 93 of each")
         return False
     return True
 

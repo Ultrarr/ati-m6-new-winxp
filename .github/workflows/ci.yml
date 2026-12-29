@@ -43,11 +43,12 @@ jobs:
 
       - name: Collect emulator inputs
         run: |
-          mkdir -p out/driver
+          mkdir -p out/driver/test
           cp bench/*.EXE bench/*.COM out/
           # a Pentium MMX has no CMOV
           for f in out/*.EXE; do ! i686-w64-mingw32-objdump -d $f | grep -m1 cmov; done
           cp driver/build/atim6.{drv,vxd,inf} driver/build/atim6{dd,gl}.dll driver/build/atim6{mp.sys,xp.dll,xp.inf} out/driver/
+          cp driver/build/test/atim6xp.dll out/driver/test/     # for XPDD
           cp driver/build/atim6{,xp}.zip out/
 
       - uses: actions/upload-artifact@v4
@@ -165,7 +166,7 @@ jobs:
       - name: Summary
         if: always()
         run: |
-          { echo '```'; grep -E '^(PASS|FAIL)|^  (GDITEST|XPTEST)' result.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY" || true
+          { echo '```'; grep -E '^(PASS|FAIL)|^  (GDITEST|XPTEST|XPDD)' result.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY" || true
 
       - uses: actions/upload-artifact@v4
         if: always()

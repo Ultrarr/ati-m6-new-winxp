@@ -5,6 +5,7 @@
  * SPDX-License-Identifier: MIT */
 #include "xpdrv.h"
 #include "atim6xp.h"
+#include "m6hal.h"
 
 M6INFO *m6;
 volatile DWORD *regs;
@@ -25,7 +26,7 @@ void *memset(void *to, int v, size_t n)
     return to;
 }
 
-static BOOL ask(HANDLE miniport, DWORD code, void *in, DWORD in_bytes, void *to, DWORD to_bytes)
+BOOL ask(HANDLE miniport, DWORD code, void *in, DWORD in_bytes, void *to, DWORD to_bytes)
 {
     DWORD done;
     return !EngDeviceIoControl(miniport, code, in, in_bytes, to, to_bytes, &done);
@@ -261,6 +262,7 @@ static BOOL enter_mode(PDEV *p)
     regs = (volatile DWORD *)m6->regs_lin;
     if (!ask(p->miniport, IOCTL_VIDEO_SET_CURRENT_MODE, &v, sizeof v, NULL, 0))
         return FALSE;
+    flips_lost();
     if (p->fb)
         memset(p->fb, 0, p->mode.ScreenStride * p->mode.VisScreenHeight);
     if (p->mode.BitsPerPlane == 8)
@@ -353,6 +355,12 @@ static const DRVFN functions[] = {
     { INDEX_DrvStrokePath, (PFN)DrvStrokePath },
     { INDEX_DrvRealizeBrush, (PFN)DrvRealizeBrush },
     { INDEX_DrvSynchronize, (PFN)DrvSynchronize },
+    { INDEX_DrvGetDirectDrawInfo, (PFN)DrvGetDirectDrawInfo },
+    { INDEX_DrvEnableDirectDraw, (PFN)DrvEnableDirectDraw },
+    { INDEX_DrvDisableDirectDraw, (PFN)DrvDisableDirectDraw },
+#ifdef ATIM6_TEST
+    { INDEX_DrvEscape, (PFN)DrvEscape },
+#endif
 };
 
 /* the entry point */

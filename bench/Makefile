@@ -3,7 +3,7 @@
 CC = i686-w64-mingw32-gcc
 CFLAGS = -O2 -march=pentium -mtune=pentium-mmx -std=gnu11 -Wall -Wextra -Wno-unused-parameter -Wno-cast-function-type -D__USE_MINGW_ANSI_STDIO=0
 LINK = -s -mwindows -nostartfiles -Wl,--subsystem,windows:4.0,--disable-runtime-pseudo-reloc
-all: D3BENCH.EXE D3DTEST.EXE D3DOLD.EXE DDTEST.EXE GDITEST.EXE CURTEST.EXE OVTEST.EXE CUBETEST.EXE D3D8TEST.EXE GLTEST.EXE GLBENCH.EXE XPTEST.EXE DOSVGA.COM
+all: D3BENCH.EXE D3DTEST.EXE D3DOLD.EXE DDTEST.EXE GDITEST.EXE CURTEST.EXE OVTEST.EXE CUBETEST.EXE D3D8TEST.EXE GLTEST.EXE GLBENCH.EXE XPTEST.EXE XPDD.EXE DOSVGA.COM
 D3BENCH.EXE: d3bench.c d3bench8.c start.c
 	$(CC) $(CFLAGS) $(LINK) -o $@ $^ -lddraw -ldxguid -luuid
 D3DTEST.EXE: d3dtest.c start.c
@@ -28,6 +28,8 @@ CURTEST.EXE: curtest.c start.c
 	$(CC) $(CFLAGS) $(LINK) -o $@ $^
 XPTEST.EXE: xptest.c xptext.c start.c ../driver/xp/text.c ../driver/xp/xpdrv.h
 	$(CC) $(CFLAGS) -I../driver/xp -I../driver/hal -I../driver -o $@ $(LINK) $(filter-out ../%,$^)
+XPDD.EXE: xpdd.c start.c ../driver/xp/ddtest.h
+	$(CC) $(CFLAGS) -I../driver/xp -o $@ $(LINK) $(filter-out ../%,$^)
 # Launchers used by ci/emutest.py and ci/xptest.py.
 .PHONY: runners
 runners: RUNNER.EXE XPRUN.EXE
@@ -40,4 +42,4 @@ DOSVGA.COM: dosvga.asm
 	wasm -q -fo=dosvga.obj $<
 	wlink op quiet disable 1014 format dos com file dosvga.obj name $@
 clean:
-	rm -f D3BENCH.EXE D3DTEST.EXE D3DOLD.EXE DDTEST.EXE GDITEST.EXE CURTEST.EXE OVTEST.EXE CUBETEST.EXE D3D8TEST.EXE GLTEST.EXE GLBENCH.EXE XPTEST.EXE DOSVGA.COM dosvga.obj RUNNER.EXE XPRUN.EXE
+	rm -f D3BENCH.EXE D3DTEST.EXE D3DOLD.EXE DDTEST.EXE GDITEST.EXE CURTEST.EXE OVTEST.EXE CUBETEST.EXE D3D8TEST.EXE GLTEST.EXE GLBENCH.EXE XPTEST.EXE XPDD.EXE DOSVGA.COM dosvga.obj RUNNER.EXE XPRUN.EXE

@@ -453,6 +453,37 @@ static BOOLEAN NTAPI start_io(PVOID ext, PVIDEO_REQUEST_PACKET q)
         TAKES(VIDEO_MEMORY)
         s = VideoPortUnmapMemory(c, ((VIDEO_MEMORY *)q->InputBuffer)->RequestedVirtualAddress, 0);
         break;
+    case IOCTL_VIDEO_SHARE_VIDEO_MEMORY: {      /* for a program with DirectDraw */
+        VIDEO_SHARE_MEMORY v;
+        VIDEO_SHARE_MEMORY_INFORMATION *r = q->OutputBuffer;
+        ULONG space = VIDEO_MEMORY_SPACE_USER_MODE | VIDEO_MEMORY_SPACE_P6CACHE, bytes;
+        PHYSICAL_ADDRESS at = c->fb;
+        PVOID p;
+        TAKES(VIDEO_SHARE_MEMORY)
+        GIVES(sizeof *r)
+        v = *(VIDEO_SHARE_MEMORY *)q->InputBuffer;      /* the same buffer */
+        if (v.ViewOffset > c->fb_bytes || v.ViewSize > c->fb_bytes - v.ViewOffset) {
+            s = ERROR_INVALID_PARAMETER;
+            break;
+        }
+        p = v.ProcessHandle;                    /* this is where the call takes it */
+        at.LowPart += v.ViewOffset;
+        bytes = v.ViewSize;
+        s = VideoPortMapMemory(c, at, &bytes, &space, &p);
+        if (s != NO_ERROR)
+            break;
+        r->SharedViewOffset = v.ViewOffset;
+        r->SharedViewSize = bytes;
+        r->VirtualAddress = p;
+        done = sizeof *r;
+        break;
+    }
+    case IOCTL_VIDEO_UNSHARE_VIDEO_MEMORY: {
+        VIDEO_SHARE_MEMORY *v = q->InputBuffer;
+        TAKES(VIDEO_SHARE_MEMORY)
+        s = VideoPortUnmapMemory(c, v->RequestedVirtualAddress, v->ProcessHandle);
+        break;
+    }
     case IOCTL_VIDEO_ATIM6_INFO:
         GIVES(sizeof(M6INFO *))
         *(M6INFO **)q->OutputBuffer = &c->info;

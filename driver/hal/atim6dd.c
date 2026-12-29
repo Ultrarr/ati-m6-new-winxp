@@ -6,42 +6,25 @@
  * processes. It imports only from KERNEL32. The calls come with the Win16 lock
  * held.
  *
+ * On Windows XP the same file is in ATIM6XP.DLL, in the kernel; xp/ddraw.c
+ * tells the system about these functions.
+ *
  * Registers from the headers of the MIT-licensed DRM and X.org drivers.
  * SPDX-License-Identifier: MIT */
 #include "m6hal.h"
 
-/* missing in MinGW's ddrawi.h */
-typedef struct {
-    LPDDRAWI_DIRECTDRAW_GBL lpDD;
-    LPDDRAWI_DDRAWSURFACE_LCL lpDDSurface;
-    DWORD dwFlags;
-    HRESULT ddRVal;
-    void *cb;
-} STATUSDATA;                   /* GetBltStatus and GetFlipStatus */
-typedef struct {
-    LPDDRAWI_DIRECTDRAW_GBL lpDD;
-    DWORD dwFlags, bIsInVB, hEvent;
-    HRESULT ddRVal;
-    void *cb;
-} VBLANKDATA;
-typedef struct {
-    LPDDRAWI_DIRECTDRAW_GBL lpDD;
-    DWORD dwToGDI, dwReserved;
-    HRESULT ddRVal;
-    void *cb;
-} TOGDIDATA;
-#define DDWAITVB_I_TESTVB 0x80000006
-
+#ifndef ATIM6XP
 M6INFO *m6;
 volatile DWORD *regs;
 static HINSTANCE self;
+#endif
 
 /* Pitch and offset register of a surface in video memory, and in *x the
  * pixels before it: the engine's offsets are in KB. 0: the engine cannot
  * draw there. */
 DWORD place(DWORD lin, DWORD pitch, DWORD bytes, int *x)
 {
-    DWORD off = lin - m6->fb_lin, rest = off & 1023;
+    DWORD off = lin - VIDMEM_BASE, rest = off & 1023;
     if (off >= m6->vram || rest % bytes || !pitch || pitch % M6_PITCH || pitch > 1023 * M6_PITCH)
         return 0;
     *x = (int)(rest / bytes);
@@ -92,7 +75,7 @@ BOOL still_shown(DWORD lin)
  * driver of Linux does it: with the lock until the chip has noticed. */
 static void show(DWORD lin)
 {
-    DWORD off = lin - m6->fb_lin;
+    DWORD off = lin - VIDMEM_BASE;
     int n;
     wr(R_CRTC_OFFSET, off | CRTC_OFFSET_LOCK);
     for (n = 0; n < 100 && !(rd(R_CRTC_OFFSET) & CRTC_FLIP_WAITS); n++)
@@ -100,9 +83,8 @@ static void show(DWORD lin)
     wr(R_CRTC_OFFSET, off);
 }
 
-static DWORD WINAPI Flip(LPDDHAL_FLIPDATA d)
+DWORD WINAPI Flip(LPDDHAL_FLIPDATA d)
 {
-    DWORD to = d->lpSurfTarg->lpGbl->fpVidMem;
     int which = d->lpSurfCurr->ddsCaps.dwCaps & DDSCAPS_OVERLAY ? OVERLAY : SCREEN;
 
     /* the page must be drawn and the last flip done; DDRAW calls again */
@@ -111,16 +93,16 @@ static DWORD WINAPI Flip(LPDDHAL_FLIPDATA d)
         return HANDLED;
     }
     if (which == OVERLAY)
-        overlay_flip(to);
+        overlay_flip(d->lpSurfTarg);
     else
-        show(to);
+        show(d->lpSurfTarg->lpGbl->fpVidMem);
     flip_from[which] = d->lpSurfCurr->lpGbl->fpVidMem;
     flip_pending |= 1 << which;
     d->ddRVal = DD_OK;
     return HANDLED;
 }
 
-static DWORD WINAPI GetFlipStatus(STATUSDATA *d)
+DWORD WINAPI GetFlipStatus(STATUSDATA *d)
 {
     BOOL wait = flip_waits(d->lpDDSurface && d->lpDDSurface->ddsCaps.dwCaps & DDSCAPS_OVERLAY ? OVERLAY : SCREEN);
     if (d->dwFlags == DDGFS_CANFLIP)
@@ -129,11 +111,11 @@ static DWORD WINAPI GetFlipStatus(STATUSDATA *d)
     return HANDLED;
 }
 
-static DWORD WINAPI FlipToGDISurface(TOGDIDATA *d)
+DWORD WINAPI FlipToGDISurface(TOGDIDATA *d)
 {
     if (d->dwToGDI) {
         engine_wait();
-        show(m6->fb_lin);
+        show(VIDMEM_BASE);
         flip_pending &= ~(1 << SCREEN);
     }
     d->ddRVal = DD_OK;
@@ -144,12 +126,12 @@ static DWORD WINAPI FlipToGDISurface(TOGDIDATA *d)
  * ever, the screen may be off */
 static void wait_blank(DWORD in)
 {
-    DWORD t = GetTickCount();
-    while ((rd(R_CRTC_STATUS) & CRTC_VBLANK) != in && GetTickCount() - t < 50)
+    DWORD t = milliseconds();
+    while ((rd(R_CRTC_STATUS) & CRTC_VBLANK) != in && milliseconds() - t < 50)
         ;
 }
 
-static DWORD WINAPI WaitForVerticalBlank(VBLANKDATA *d)
+DWORD WINAPI WaitForVerticalBlank(VBLANKDATA *d)
 {
     d->ddRVal = DD_OK;
     switch (d->dwFlags) {
@@ -170,7 +152,7 @@ static DWORD WINAPI WaitForVerticalBlank(VBLANKDATA *d)
 
 /* ----------------------------------------------------------- surfaces */
 
-static DWORD WINAPI CanCreateSurface(LPDDHAL_CANCREATESURFACEDATA d)
+DWORD WINAPI CanCreateSurface(LPDDHAL_CANCREATESURFACEDATA d)
 {
     LPDDSURFACEDESC s = d->lpDDSurfaceDesc;
 
@@ -189,7 +171,7 @@ static DWORD WINAPI CanCreateSurface(LPDDHAL_CANCREATESURFACEDATA d)
 }
 
 /* The CPU gets a surface when the engine has finished with it. */
-static DWORD WINAPI Lock(LPDDHAL_LOCKDATA d)
+DWORD WINAPI Lock(LPDDHAL_LOCKDATA d)
 {
     DWORD lin = d->lpDDSurface->lpGbl->fpVidMem;
 
@@ -205,7 +187,7 @@ static DWORD WINAPI Lock(LPDDHAL_LOCKDATA d)
     return NOTHANDLED;              /* DDRAW computes the address */
 }
 
-static DWORD WINAPI Unlock(LPDDHAL_UNLOCKDATA d)
+DWORD WINAPI Unlock(LPDDHAL_UNLOCKDATA d)
 {
     if (d->lpDDSurface->ddsCaps.dwCaps & DDSCAPS_TEXTURE)
         blocks_for_lock(d->lpDDSurface, FALSE);
@@ -213,7 +195,7 @@ static DWORD WINAPI Unlock(LPDDHAL_UNLOCKDATA d)
     return NOTHANDLED;
 }
 
-static DWORD WINAPI GetBltStatus(STATUSDATA *d)
+DWORD WINAPI GetBltStatus(STATUSDATA *d)
 {
     BOOL wait;
     if (d->dwFlags == DDGBS_CANBLT)
@@ -230,7 +212,7 @@ static DWORD fourcc_of(LPDDRAWI_DDRAWSURFACE_LCL s)
     return p->dwFlags & DDPF_FOURCC ? p->dwFourCC : 0;
 }
 
-static DWORD WINAPI Blt(LPDDHAL_BLTDATA d)
+DWORD WINAPI Blt(LPDDHAL_BLTDATA d)
 {
     LPDDRAWI_DDRAWSURFACE_GBL dst = d->lpDDDestSurface->lpGbl, src;
     const DWORD known = DDBLT_COLORFILL | DDBLT_DEPTHFILL | DDBLT_ROP | DDBLT_KEYSRCOVERRIDE |
@@ -319,16 +301,22 @@ static DWORD WINAPI Blt(LPDDHAL_BLTDATA d)
     return HANDLED;
 }
 
+void flips_lost(void)
+{
+    flip_pending = 0;
+    overlay_lost();
+}
+
 /* --------------------------------------------------------------- start */
 
+#ifndef ATIM6XP
 __declspec(dllexport) DWORD WINAPI DriverInit(M6INFO *info)
 {
     if (!info || info->version != M6_VERSION)
         return 0;
     m6 = info;
     regs = (volatile DWORD *)info->regs_lin;
-    flip_pending = 0;
-    overlay_lost();
+    flips_lost();
     info->reinit = 1;
     info->cb.hInstance            = (DWORD)self;
     info->cb.CanCreateSurface     = (DWORD)CanCreateSurface;
@@ -354,3 +342,4 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD why, LPVOID reserved)
     self = inst;
     return TRUE;
 }
+#endif

@@ -24,6 +24,7 @@ typedef struct {
     BYTE *fb;                           /* the video memory; NULL: not mapped */
     HSURF surface, plain;               /* the screen, and once more without our functions */
     SURFOBJ *pso_plain;                 /* what the CPU draws on */
+    VIDEOMEMORY *heap;                  /* the rest of it: DXG.SYS's list, NULL while there is no DirectDraw */
 } PDEV;
 
 /* pointer.c */
@@ -35,6 +36,8 @@ VOID APIENTRY DrvMovePointer(SURFOBJ *pso, LONG x, LONG y, RECTL *area);
 
 /* draw.c */
 #define HOOKS   (HOOK_BITBLT | HOOK_COPYBITS | HOOK_TEXTOUT | HOOK_LINETO | HOOK_STROKEPATH | HOOK_SYNCHRONIZE)
+void gdi_registers_lost(void);          /* DirectDraw or Direct3D has used the 2D engine */
+void leave_3d(void);                    /* hal/atim6d3d.c */
 PDEV *screen(SURFOBJ *pso);             /* NULL: it is not our screen */
 SURFOBJ *for_cpu(SURFOBJ *pso);         /* what Eng* gets for it */
 BOOL ask(HANDLE miniport, DWORD code, void *in, DWORD in_bytes, void *to, DWORD to_bytes);   /* disp.c */

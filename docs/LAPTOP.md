@@ -74,3 +74,9 @@
 9. `DDTEST` и `OVTEST` в 16 и 32 битах, `dxdiag` (вкладка «Дисплей», проверка DirectDraw), фильм в
    проигрывателе: видны ли картинка и переключение страниц (`xp/ddraw.c`, в `hal/atim6ov.c`
    функция `is_shown`). Смена режима и Alt+Tab, пока программа с DirectDraw занимает весь экран.
+10. `D3DTEST` (ещё с `/T` и `/D`), `D3DOLD`, `D3D8TEST`, `CUBETEST`; `dxdiag`, проверки Direct3D 7, 8 и 9.
+   Если текстуры с уровнями видны только вблизи, система создаёт уровни по одному: см.
+   `DDHAL_PRIVATECAP_ATOMICSURFACECREATION` в `xp/ddraw.c`. Если текстур нет совсем, смотреть
+   `HeapVidMemAllocAligned` и список памяти из `DrvGetDirectDrawInfo`.
+11. Игра с Direct3D: Alt+Tab, смена режима, выход через диспетчер задач, вторая игра рядом в окне.
+12. `D3BENCH` и 3DMark2000 на штатном драйвере ATI и на этом.

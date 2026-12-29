@@ -1,5 +1,6 @@
-/* What bench/xpdd.c asks xp/ddtest.c, the way into the DirectDraw part of a
- * test build of ATIM6XP.DLL: ExtEscape(DDT_ESCAPE) with a DDT, which comes
+/* What bench/xpdd.c and bench/xpd3d.h ask xp/ddtest.c, the way into the
+ * DirectDraw and Direct3D parts of a test build of ATIM6XP.DLL:
+ * ExtEscape(DDT_ESCAPE) with a DDT, or DDT_ESCAPE3D with a DDT3D, which come
  * back changed.
  * SPDX-License-Identifier: MIT */
 #ifndef DDTEST_H
@@ -34,5 +35,37 @@ typedef struct {
     HRESULT result;                     /* its ddRVal */
     DWORD out[8];
 } DDT;
+
+#define DDT_ESCAPE3D 0x6D37
+#define DDT_SURFACES3D 12000            /* counted for themselves; the handles are 1 more */
+#define DDT_LEVELS  12
+
+enum {
+    /* after DDT_START; out: the texture formats, operations of DirectX 7 and of DirectX 8, how many formats DirectX 8
+     * is told of, bits of what failed */
+    DDT3D_START,
+    DDT3D_CREATE,   /* a: number of the largest level, the others follow; memory: its address in system memory, or 0;
+                     * out: where each level is, pitch: their pitches */
+    DDT3D_DESTROY,  /* a: number of the largest level; levels */
+    DDT3D_LOCK, DDT3D_UNLOCK,   /* a: number */
+    DDT3D_FILL,     /* a: number; r, color; flags: DDBLT_* */
+    DDT3D_KEY,      /* a: number; color: the key */
+    DDT3D_OPEN,     /* a: the target; b: the depth buffer; flags: the version of DirectX, 3 for 7; out: the context */
+    DDT3D_CLOSE,    /* a: the context */
+    DDT3D_DRAW,     /* a: the context; b: the number of the commands' surface; bytes, vertices, count, fvf, states */
+};
+
+typedef struct {
+    DWORD op, a, b, flags;
+    DWORD levels, caps, caps2, width, height;
+    DDPIXELFORMAT format;
+    DWORD memory, pitch[DDT_LEVELS];    /* pitch: also what the program has chosen in system memory */
+    RECTL r;
+    DWORD color;
+    DWORD bytes, vertices, count, fvf, states;
+    DWORD handled;
+    HRESULT result;
+    DWORD out[DDT_LEVELS];
+} DDT3D;
 
 #endif

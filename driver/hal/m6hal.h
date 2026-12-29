@@ -1,6 +1,6 @@
 /* What the parts of ATIM6DD.DLL share: atim6dd.c (DirectDraw), atim6ov.c
  * (video), atim6cp.c (the way to the engine) and atim6d3d.c (Direct3D).
- * ATIM6XP.DLL has the first three too. Windows XP hands its drivers other
+ * ATIM6XP.DLL has all of them too. Windows XP hands its drivers other
  * structures, but the members that are used here have the same names.
  * SPDX-License-Identifier: MIT */
 #ifndef M6HAL_H
@@ -18,14 +18,39 @@ typedef PDD_UNLOCKDATA LPDDHAL_UNLOCKDATA;
 typedef PDD_BLTDATA LPDDHAL_BLTDATA;
 typedef PDD_FLIPDATA LPDDHAL_FLIPDATA;
 typedef PDD_UPDATEOVERLAYDATA LPDDHAL_UPDATEOVERLAYDATA;
+typedef PDD_DIRECTDRAW_GLOBAL LPDDRAWI_DIRECTDRAW_GBL;
+typedef PDD_DIRECTDRAW_LOCAL LPDDRAWI_DIRECTDRAW_LCL;
+typedef PDD_ATTACHLIST LPATTACHLIST;
+typedef PDD_GETDRIVERINFODATA LPDDHAL_GETDRIVERINFODATA;
+typedef PDD_CREATESURFACEEXDATA LPDDHAL_CREATESURFACEEXDATA;
+typedef PDD_GETDRIVERSTATEDATA LPDDHAL_GETDRIVERSTATEDATA;
+typedef PDD_DESTROYDDLOCALDATA LPDDHAL_DESTROYDDLOCALDATA;
+typedef DD_MISCELLANEOUS2CALLBACKS DDHAL_DDMISCELLANEOUS2CALLBACKS;
+typedef PVIDEOMEMORY LPVIDMEM;
+#include <d3dhal.h>                     /* its structures get the types above */
 #define VIDMEM_BASE 0ul                 /* fpVidMem of the first byte of video memory */
+#define HAS_FORMAT(s) ((s)->lpGbl->ddpfSurface.dwFlags != 0)
+#define SYSTEM_LCL_STAYS FALSE
+#define GetCurrentProcessId() ((DWORD)(ULONG_PTR)EngGetCurrentProcessId())
+#define OF_PROCESS(a, b) ((void)(b), TRUE)         /* another one's mode change can take the surfaces away */
+/* The system does not look at these addresses. Indices reach 16 MB far. */
+#define MAY_BE_USERS(p) ((DWORD)(p) < 0x7EFF0000)
+#define HEAP(dd) (((PDEV *)(dd)->dhpdev)->heap)
 DWORD milliseconds(void);               /* xp/ddraw.c */
 #else
 #include <windows.h>
 #include <ddraw.h>
 #include <ddrawi.h>
+#include <d3dhal.h>
 #include "m6eng.h"
 #define VIDMEM_BASE (m6->fb_lin)
+#define HAS_FORMAT(s) ((s)->dwFlags & DDRAWISURF_HASPIXELFORMAT)
+#define SYSTEM_LCL_STAYS TRUE
+#define OF_PROCESS(a, b) ((a) == (b))
+#define MAY_BE_USERS(p) TRUE
+#define HEAP(dd) (&(dd)->vmiData.pvmList[0])
+#define fpu_begin() TRUE
+#define fpu_end()
 #define milliseconds GetTickCount
 #endif
 
@@ -103,16 +128,24 @@ BOOL copy_blocks(LPDDRAWI_DDRAWSURFACE_LCL to, const RECTL *d, LPDDRAWI_DDRAWSUR
 BOOL d3d_can_create(LPDDSURFACEDESC s);
 DWORD WINAPI CreateSurface(LPDDHAL_CREATESURFACEDATA d);
 DWORD WINAPI DestroySurface(LPDDHAL_DESTROYSURFACEDATA d);
+DWORD WINAPI GetDriverInfo(LPDDHAL_GETDRIVERINFODATA d);
+void answer(LPDDHAL_GETDRIVERINFODATA d, const void *data, DWORD size);
+const D3DHAL_GLOBALDRIVERDATA *d3d_global(const D3DHAL_CALLBACKS **functions);
 #ifndef ATIM6XP
 void d3d_init(M6CB32 *cb);
+#else
+/* xp/ddraw.c. A driver in the kernel must leave the FPU as it was. */
+BOOL fpu_begin(void);
+void fpu_end(void);
+/* f(d), or FAULT when it touches memory that is not there */
+#define FAULT 0xFFFFFFFF
+DWORD guarded(DWORD (*f)(LPD3DHAL_DRAWPRIMITIVES2DATA), LPD3DHAL_DRAWPRIMITIVES2DATA d);
 #endif
 
 /* atim6ov.c */
 DWORD yuv_format(const DDPIXELFORMAT *p);   /* the chip's number, or 0 */
 BOOL yuv_can_create(LPDDSURFACEDESC s);
-#ifndef ATIM6XP
-void yuv_place(LPDDHAL_CREATESURFACEDATA d, LPVIDMEM heap);
-#endif
+DWORD yuv_place(LPDDHAL_CREATESURFACEDATA d, LPVIDMEM heap);     /* what CreateSurface returns */
 void overlay_hide(LPDDRAWI_DDRAWSURFACE_LCL l); /* if it is this one, or lies over this one */
 void overlay_lost(void);
 void overlay_flip(LPDDRAWI_DDRAWSURFACE_LCL to);
@@ -125,11 +158,16 @@ DWORD WINAPI SetColorKey(COLORKEYDATA *d);
 #define PACKED_YUY2 11
 #define PACKED_UYVY 12
 
-#ifndef ATIM6XP
-/* DDRAW's heap manager (dmemmgr.h) */
+/* DDRAW's or the kernel's heap manager (dmemmgr.h) */
 typedef struct { DWORD start, pitch, reserved[2]; } ALIGNMENT;
-DECLSPEC_IMPORT FLATPTR WINAPI HeapVidMemAllocAligned(LPVIDMEM heap, DWORD w, DWORD h, ALIGNMENT *a, LPLONG pitch);
-DECLSPEC_IMPORT void WINAPI VidMemFree(LPVMEMHEAP heap, FLATPTR p);
+#ifdef ATIM6_TEST                       /* ReactOS has none: xp/ddtest.c */
+#define HeapVidMemAllocAligned test_alloc
+#define VidMemFree test_free
+#define DECLSPEC_HEAP
+#else
+#define DECLSPEC_HEAP DECLSPEC_IMPORT
 #endif
+DECLSPEC_HEAP FLATPTR WINAPI HeapVidMemAllocAligned(LPVIDMEM heap, DWORD w, DWORD h, ALIGNMENT *a, LPLONG pitch);
+DECLSPEC_HEAP void WINAPI VidMemFree(LPVMEMHEAP heap, FLATPTR p);
 
 #endif

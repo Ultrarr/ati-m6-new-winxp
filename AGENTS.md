@@ -35,12 +35,12 @@
 |---|---|
 | Windows 98 | `driver/vxd/` — PCI и виртуальные машины DOS, `driver/drv/` — 16-битный GDI. Запускай `gditest16`, `gditest32`, `gdibitmap16`, `dosvga` по задаче |
 | DirectDraw, Direct3D, OpenGL | `driver/hal/`, `driver/gl/`, программы в `bench/`. Подбери режимы по [таблице CI](docs/CI.md), включая глубину и трафарет |
-| XP | `driver/xp/atim6mp.c` — минипорт, остальные части в `driver/xp/`. Проверяй `xp_gdi16`, `xp_gdi32`, `xp_rest16`, `xp_rest32`, `xp_dd16`, `xp_dd32` на ReactOS |
+| XP | `driver/xp/atim6mp.c` — минипорт, остальные части в `driver/xp/`. Проверяй `xp_gdi16`, `xp_gdi32`, `xp_rest16`, `xp_rest32`, `xp_dd16`, `xp_dd32`, `xp_d3d`, `xp_d3d_32`, `xp_d3d_stencil` на ReactOS |
 | Общий код | `driver/m6info.h`, `driver/line.h`, `driver/hal/` кроме `atim6d3d.c`. Проверяй обе ОС. Сверяй разрядность, выравнивание и соглашения о вызове |
 | Эмуляция | `tools/qemu/` — расширенная модель Radeon. Сравнивай с независимым эталоном, особенно при одновременном изменении модели и драйвера |
 
 Сохраняй совместимость с Pentium MMX, форматы NE/LE и PE32 и ограничения импортов из `ci/checkdrv.py`.
-Для кода ядра XP сохраняй сборку без FPU. У Win98 и XP разные правила округления линий.
+Для кода ядра XP сохраняй сборку без FPU. Исключение — `hal/atim6d3d.c`: числа с плавающей точкой там разрешены только между `fpu_begin()` и `fpu_end()`. У Win98 и XP разные правила округления линий.
 Версии образов и Open Watcom меняются в `ci/versions.env`. Личные пути, ROM, образы и сборки в Git не добавляй.
 
 ## Слияние

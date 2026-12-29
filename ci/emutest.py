@@ -102,6 +102,7 @@ class Machine:
                 shown = [s.split()[-1] for s in log.splitlines() if s.startswith("OVTEST: look ")]
                 if len(shown) > looks:      # it stays for 3 seconds
                     looks = len(shown)
+                    time.sleep(0.5)         # the overlay changes with the next blank, after the text
                     self.screen(shown[-1])
                 if "PANIC" in log:
                     break
@@ -180,12 +181,21 @@ def overlays(m):
 
 
 def scene_sums(m, log):
-    """Keep the HAL pictures comparable even when software rasterizers differ."""
-    rows = re.findall(r"^D3DTEST: (?:ok|FAIL) (\w+): [^\r\n]*, sum ([\da-fA-F]{8})\r?$", log, re.M)
+    """Are D3DTEST's pictures those of ci/d3dsums.txt? The software device it
+    compares with allows small differences; these allow none."""
+    rows = re.findall(r"D3DTEST: (?:ok|FAIL) (\w+): [^\r\n]*, sum ([\da-fA-F]{8})\r*$", log, re.M)
+    rows = {(scene, value.lower()) for scene, value in rows}
     sums = dict(rows)
-    (m.dir / "sums.txt").write_text("".join(f"{scene} {value.lower()}\n" for scene, value in sorted(sums.items())))
-    if len(rows) != 93 or len(sums) != len(rows):
-        print(f"{m.name}: got {len(rows)} picture sums for {len(sums)} distinct scenes, expected 93 of each")
+    (m.dir / "sums.txt").write_text("".join(f"{scene} {value}\n" for scene, value in sorted(sums.items())))
+    mode = 2 if m.name.endswith("_32") else 3 if m.name.endswith("_stencil") else 1
+    table = [s.split() for s in Path(__file__).with_name("d3dsums.txt").read_text().splitlines() if not s.startswith("#")]
+    want = {s[0]: s[mode] for s in table}
+    other = want.pop("viewport_xp")
+    if m.name.startswith("xp"):
+        want["viewport"] = other
+    wrong = sorted(scene for scene in want.keys() | sums.keys() if want.get(scene) != sums.get(scene))
+    if wrong or len(rows) != len(sums):
+        print(f"{m.name}: {len(wrong)} of {len(want)} pictures are not those of d3dsums.txt: {' '.join(wrong)}")
         return False
     return True
 

@@ -76,14 +76,20 @@ LXP = -s -shared -nostdlib -Wl,--subsystem,native:5.1,--major-os-version,5,--min
 DDK = $(shell $(MCC) -print-sysroot)/usr/i686-w64-mingw32/include/ddk
 $(B)/atim6mp.sys: xp/atim6mp.c xp/atim6xp.h m6info.h | $(B)
 	$(MCC) $(CXP) -I$(DDK) $(LXP) -o $@ xp/atim6mp.c -lvideoprt -lgcc -Wl,-e,_DriverEntry@8,--image-base,0x10000
+# Direct3D works with floats, between fpu_begin() and fpu_end()
+CXPF = $(filter-out -mno-80387 -msoft-float,$(CXP))
 XPC = xp/disp.c xp/draw.c xp/text.c xp/pointer.c xp/ddraw.c hal/atim6cp.c hal/atim6dd.c hal/atim6ov.c
-XPH = xp/xpdrv.h xp/atim6xp.h xp/ddrawint.h xp/d3dnthal.h hal/m6hal.h hal/m6eng.h hal/m6ucode.h m6info.h line.h
-$(B)/atim6xp.dll: $(XPC) $(XPH) | $(B)
-	$(MCC) $(CXP) -DATIM6XP $(LXP) -o $@ $(XPC) -lwin32k -lgcc -Wl,-e,_DrvEnableDriver@12,--image-base,0x10000
-# the same with a way in for bench/xpddraw.c: only for tests, it trusts every program
-$(B)/test/atim6xp.dll: $(XPC) xp/ddtest.c xp/ddtest.h $(XPH) | $(B)
+XPH = xp/xpdrv.h xp/atim6xp.h xp/ddrawint.h xp/d3dnthal.h hal/m6hal.h hal/m6eng.h hal/m6ucode.h m6info.h m6glhal.h line.h
+$(B)/xpd3d.o: hal/atim6d3d.c $(XPH) | $(B)
+	$(MCC) $(CXPF) -DATIM6XP -c -o $@ $<
+$(B)/test/xpd3d.o: hal/atim6d3d.c $(XPH) | $(B)
 	mkdir -p $(B)/test
-	$(MCC) $(CXP) -DATIM6XP -DATIM6_TEST $(LXP) -o $@ $(XPC) xp/ddtest.c -lwin32k -lgcc -Wl,-e,_DrvEnableDriver@12,--image-base,0x10000
+	$(MCC) $(CXPF) -DATIM6XP -DATIM6_TEST -c -o $@ $<
+$(B)/atim6xp.dll: $(XPC) $(B)/xpd3d.o $(XPH) | $(B)
+	$(MCC) $(CXP) -DATIM6XP $(LXP) -o $@ $(XPC) $(B)/xpd3d.o -lwin32k -lgcc -Wl,-e,_DrvEnableDriver@12,--image-base,0x10000
+# the same with a way in for bench/xpdd.c and bench/xpd3d.h: only for tests, it trusts every program
+$(B)/test/atim6xp.dll: $(XPC) $(B)/test/xpd3d.o xp/ddtest.c xp/ddtest.h $(XPH) | $(B)
+	$(MCC) $(CXP) -DATIM6XP -DATIM6_TEST $(LXP) -o $@ $(XPC) xp/ddtest.c $(B)/test/xpd3d.o -lwin32k -lgcc -Wl,-e,_DrvEnableDriver@12,--image-base,0x10000
 $(B):
 	mkdir -p $@
 clean:

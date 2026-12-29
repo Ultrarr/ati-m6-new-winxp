@@ -21,6 +21,9 @@
 #include <ddraw.h>
 #include <d3d.h>
 #include <stdarg.h>
+#ifdef XPD3D
+#include "xpd3d.h"              /* the same scenes for the driver of Windows XP */
+#endif
 
 #define W 256
 #define H 128
@@ -38,7 +41,10 @@ enum { T565, T1555, T4444, T8888, TLIGHT, TMIPS, TKEYED, TSMALL, TSTRIPES, TWIDE
 static struct dev {
     IDirect3DDevice7 *d;
     IDirectDrawSurface7 *rt, *zb, *tex[NTEX], *drawn;
-} hw, sw;
+} hw;
+#ifndef XPD3D
+static struct dev sw;
+#endif
 static IDirect3DDevice7 *dev;
 static struct dev *on;
 
@@ -53,9 +59,13 @@ static void say(const char *fmt, ...)
     lstrcatA(b, "\r\n");
     if (log_file != INVALID_HANDLE_VALUE)
         WriteFile(log_file, b, (DWORD)lstrlenA(b), &n, NULL);
+#ifdef XPD3D
+    OutputDebugStringA(b);
+#else
     for (const char *p = b; *p; p++)
-        if (*p != '\r')
+        if (*p != '\r' && GetVersion() & 0x80000000)      /* Windows XP keeps programs from ports */
             __asm__ volatile("outb %0, $0xe9" : : "a"(*p));
+#endif
 }
 
 #define TRY(x) do { HRESULT hr_ = (x); if (FAILED(hr_)) { say("D3DTEST: %s = %lx", #x, hr_); return hr_; } } while (0)
@@ -976,6 +986,7 @@ static HRESULT render(struct dev *v, int s, WORD (*out)[W])
     return IDirectDrawSurface7_Unlock(v->rt, NULL);
 }
 
+#ifndef XPD3D
 static int distance(WORD a, WORD b)
 {
     int r = ((a >> 11) - (b >> 11)) * 8, g = ((a >> 5 & 63) - (b >> 5 & 63)) * 4, l = ((a & 31) - (b & 31)) * 8;
@@ -984,6 +995,7 @@ static int distance(WORD a, WORD b)
     l = l < 0 ? -l : l;
     return r > g ? r > l ? r : l : g > l ? g : l;
 }
+#endif
 
 static DWORD sum(void)                  /* of the driver's picture, to compare systems and drivers */
 {
@@ -994,6 +1006,42 @@ static DWORD sum(void)                  /* of the driver's picture, to compare s
     return c;
 }
 
+#ifdef XPD3D
+/* No device to compare with: the sums of the pictures are to be those that
+ * the same scenes have on Windows 98 (ci/xptest.py). */
+static HRESULT run(void)
+{
+    const int scenes_in_all = (int)(sizeof scenes / sizeof *scenes);
+    static DWORD drawn[sizeof scenes / sizeof *scenes];
+    const char *wrong;
+    DWORD first;
+    TRY(open_dev(&hw, &IID_IDirect3DHALDevice, DDSCAPS_VIDEOMEMORY));
+    for (int s = 0; s < scenes_in_all; s++) {
+        TRY(render(&hw, s, picture[0]));
+        drawn[s] = sum();
+        say("D3DTEST: ok %s: drawn, sum %08lx", scenes[s].name + 2, drawn[s]);
+    }
+    /* once more: the kernel's own messages can break a line */
+    for (int s = 0; s < scenes_in_all; s++)
+        say("D3DTEST: ok %s: again, sum %08lx", scenes[s].name + 2, drawn[s]);
+    TRY(render(&hw, 1, picture[0]));
+    first = sum();
+    wrong = x_buffers();
+    if (!wrong)
+        wrong = x_depth_fill();
+    if (!wrong)
+        wrong = x_gdi();
+    if (!wrong)
+        wrong = x_bad_calls();
+    TRY(render(&hw, 1, picture[0]));
+    if (!wrong && sum() != first)
+        wrong = "the next picture is another one";
+    if (wrong)
+        say("D3DTEST: FAIL %s", wrong);
+    say("D3DTEST: %s, %d scenes drawn", wrong ? "FAIL" : "PASS", scenes_in_all);
+    return S_OK;
+}
+#else
 static HRESULT run(void)
 {
     int failed = 0;
@@ -1019,6 +1067,7 @@ static HRESULT run(void)
     say("D3DTEST: %s, %d of %d scenes failed", failed ? "FAIL" : "PASS", failed, (int)(sizeof scenes / sizeof *scenes));
     return S_OK;
 }
+#endif
 
 int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show)
 {
@@ -1045,7 +1094,11 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show)
     c.lpszClassName = "D3DTEST";
     RegisterClassA(&c);
     w = CreateWindowExA(WS_EX_TOPMOST, "D3DTEST", "D3DTEST", WS_POPUP | WS_VISIBLE, 0, 0, 640, 480, NULL, NULL, inst, NULL);
+#ifdef XPD3D
+    create = x_create;
+#else
     create = (void *)GetProcAddress(LoadLibraryA("DDRAW.DLL"), "DirectDrawCreateEx");
+#endif
     hr = create ? create(NULL, (void **)&dd, &IID_IDirectDraw7, NULL) : E_NOTIMPL;
     if (SUCCEEDED(hr))
         hr = IDirectDraw7_SetCooperativeLevel(dd, w, DDSCL_EXCLUSIVE | DDSCL_FULLSCREEN | DDSCL_FPUSETUP);
@@ -1059,7 +1112,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show)
         say("D3DTEST: FAIL, error %lx", hr);
     if (dd) {
         IDirectDraw7_RestoreDisplayMode(dd);
-        IDirectDraw7_SetCooperativeLevel(dd, NULL, DDSCL_NORMAL);
+        (void)IDirectDraw7_SetCooperativeLevel(dd, NULL, DDSCL_NORMAL);
     }
     return FAILED(hr);
 }

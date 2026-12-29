@@ -313,6 +313,43 @@ static void many_textures(void)
         glEnd();
     }
 }
+/* A crowd in Half-Life: strips of 20 triangles, each with a texture of its
+ * own and a palette of its own for that. The same without palettes before. */
+static GLuint skin[32];
+static void crowd(BOOL palettes)
+{
+    static BYTE pal[32][768];
+    static PFNGLCOLORTABLEEXTPROC ColorTable;
+    if (!skin[0]) {
+        ColorTable = (PFNGLCOLORTABLEEXTPROC)wglGetProcAddress("glColorTableEXT");
+        glGenTextures(32, skin);
+        for (int i = 0; i < 32; i++) {
+            glBindTexture(GL_TEXTURE_2D, skin[i]);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            for (int k = 0; k < 768; k++)
+                pal[i][k] = (BYTE)(k * (i + 3));
+            if (ColorTable)
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_COLOR_INDEX8_EXT, 64, 64, 0, GL_COLOR_INDEX, GL_UNSIGNED_BYTE, texels + i * 512);
+        }
+    }
+    if (palettes && !ColorTable)
+        return;
+    glEnable(GL_TEXTURE_2D);
+    for (int i = 0; i < 160; i++) {
+        float x = (float)(i % 16) / 16 - 0.5f, y = (float)(i / 16) / 10 - 0.5f;
+        if (palettes)
+            ColorTable(GL_SHARED_TEXTURE_PALETTE_EXT, GL_RGB, 256, GL_RGB, GL_UNSIGNED_BYTE, pal[i & 31]);
+        glBindTexture(GL_TEXTURE_2D, (palettes ? skin : tex)[i & 31]);
+        glBegin(GL_TRIANGLE_STRIP);
+        for (int k = 0; k < 22; k++) {
+            glColor3f(1, 1, 1);
+            glTexCoord2f((float)(k & 1), (float)k / 22); glVertex2f(x + (float)(k & 1) * 0.05f, y + (float)k * 0.004f);
+        }
+        glEnd();
+    }
+}
+static void crowd_plain(void) { crowd(FALSE); }
+static void crowd_palettes(void) { crowd(TRUE); }
 static void many_states(void)
 {
     for (int i = 0; i < 576; i++) {
@@ -394,7 +431,8 @@ static const struct { const char *name; void (*f)(void); } tests[] = {
     { "clipped", clipped }, { "display list", list }, { "many textures", many_textures }, { "many states", many_states },
     { "small uploads", upload }, { "large upload", large_upload }, { "text", text }, { "lines", lines }, { "points", points },
     { "glDrawPixels", draw_pixels }, { "glReadPixels", read_pixels }, { "walls, 2 textures", walls },
-    { "corridors", floors } };
+    { "corridors", floors },
+    { "crowd", crowd_plain }, { "crowd, palettes", crowd_palettes } };
 
 int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show)
 {

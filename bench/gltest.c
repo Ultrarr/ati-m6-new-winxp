@@ -1257,6 +1257,72 @@ static void s_palette(void)
     glDeleteTextures(1, &n);
     ERR(0);
 }
+/* a palette for each texture, and one that keeps changing */
+static void shared_colours(PFNGLCOLORTABLEEXTPROC table, int n)
+{
+    static BYTE pal[1024];
+    for (int i = 0; i < 256; i++) {
+        pal[4 * i] = (BYTE)(n % 32 * 8), pal[4 * i + 1] = (BYTE)(n / 32 * 8);
+        pal[4 * i + 2] = (BYTE)(i == 255 ? 255 : 0), pal[4 * i + 3] = 255;
+    }
+    if (n & 1)
+        for (int i = 0; i < 256; i++)
+            MoveMemory(pal + 3 * i, pal + 4 * i, 3);
+    table(GL_SHARED_TEXTURE_PALETTE_EXT, GL_RGB, 256, n & 1 ? GL_RGB : GL_RGBA, GL_UNSIGNED_BYTE, pal);
+}
+static void s_palettes(void)
+{
+    PFNGLCOLORTABLEEXTPROC ColorTable = (PFNGLCOLORTABLEEXTPROC)wglGetProcAddress("glColorTableEXT");
+    static GLuint n[100];
+    BYTE t[64], red[64 * 3], last[64];
+    if (!has("GL_EXT_paletted_texture") || !has("GL_EXT_shared_texture_palette") || !ColorTable) {
+        say("%s: not offered", scene);
+        return;
+    }
+    for (int i = 0; i < 64; i++)
+        t[i] = 0, last[i] = 255, red[3 * i] = 255, red[3 * i + 1] = red[3 * i + 2] = 0;
+    glEnable(GL_TEXTURE_2D);
+    glGenTextures(100, n);
+    for (int i = 0; i < 100; i++) {
+        glBindTexture(GL_TEXTURE_2D, n[i]);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_COLOR_INDEX8_EXT, 8, 8, 0, GL_COLOR_INDEX, GL_UNSIGNED_BYTE, t);
+    }
+    for (int pass = 0; pass < 3; pass++) {
+        glClear(GL_COLOR_BUFFER_BIT);
+        for (int i = 0; i < 100; i++) {
+            int x = i % 10 * 12, y = i / 10 * 12;
+            shared_colours(ColorTable, i * 5 + pass);
+            glBindTexture(GL_TEXTURE_2D, n[i]);
+            quad((float)x, (float)y, (float)x + 12, (float)y + 12, 0);
+        }
+        for (int i = 0; i < 100; i += 9)
+            see(i % 10 * 12 + 6, i / 10 * 12 + 6, (i * 5 + pass) % 32 * 8, (i * 5 + pass) / 32 * 8, 0, "a palette for each texture");
+    }
+    glBindTexture(GL_TEXTURE_2D, n[0]);
+    for (int i = 0; i < 1000; i++) {
+        shared_colours(ColorTable, i);
+        quad((float)(i % 40 * 4), 130 + (float)(i / 40 * 4), (float)(i % 40 * 4 + 4), 134 + (float)(i / 40 * 4), 0);
+    }
+    for (int i = 0; i < 1000; i += 37)
+        see(i % 40 * 4 + 2, 132 + i / 40 * 4, i % 32 * 8, i / 32 * 8, 0, "a palette that changes all the time");
+    glBindTexture(GL_TEXTURE_2D, n[1]);
+    shared_colours(ColorTable, 7);
+    quad(200, 0, 220, 20, 0);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 4, 0, 4, 8, GL_COLOR_INDEX, GL_UNSIGNED_BYTE, last);
+    quad(220, 0, 240, 20, 0);
+    see(210, 10, 56, 0, 0, "before a part is changed");
+    see(225, 10, 56, 0, 0, "the part that stays"); see(235, 10, 56, 0, 255, "the part that is new");
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, 8, 8, 0, GL_RGB, GL_UNSIGNED_BYTE, red);
+    quad(200, 20, 220, 40, 0);
+    see(210, 30, 255, 0, 0, "without a palette");
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_COLOR_INDEX8_EXT, 8, 8, 0, GL_COLOR_INDEX, GL_UNSIGNED_BYTE, last);
+    quad(200, 40, 220, 60, 0);
+    see(210, 50, 56, 0, 255, "with a palette again");
+    glDeleteTextures(100, n);
+    ERR(0);
+}
 static void s_long(void)
 {
     /* more vertices than any buffer: pieces have to fit */
@@ -2269,7 +2335,7 @@ static const struct { const char *name; void (*f)(void); } scenes[] = {
     { "masks", s_mask }, { "swap", s_swap }, { "floor", s_floor }, { "dark", s_dark }, { "passes", s_passes },
     { "combine", s_combine }, { "q", s_q }, { "reflection", s_reflect }, { "cube maps", s_cube }, { "DXT", s_dxt }, { "wrapping", s_wrap },
     { "stencil", s_stencil }, { "polygon offset", s_offset }, { "colour masks", s_colour_masks }, { "sizes", s_sizes }, { "anisotropy", s_aniso }, { "texture names", s_names },
-    { "thin triangles", s_thin }, { "shared palette", s_shared } };
+    { "thin triangles", s_thin }, { "shared palette", s_shared }, { "many palettes", s_palettes } };
 
 static void save(int n)
 {

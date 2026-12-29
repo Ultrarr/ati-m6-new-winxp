@@ -1371,9 +1371,55 @@ API(void, ClientActiveTextureARB)(GLenum u)
         FAIL(GL_INVALID_ENUM);
     gc->client = (int)(u - (u >= GL_TEXTURE0_ARB ? GL_TEXTURE0_ARB : 0x835E));
 }
+/* Half-Life gives the shared palette other colours before each texture of a
+ * model, again and again the same few hundred sets. Equal colours get equal
+ * numbers, so that they need not go to the chip again. */
+#define SETS 512
+typedef struct { DWORD id; WORD next, sum; DWORD c[256]; } SET;
+static SET sets[SETS];
+static WORD set_list[256];              /* by their sum: the first, + 1 */
+static DWORD changes;
+
+/* 256 colours of size (3 or 4) bytes, as the program gives them */
+static const SET *set_of(const BYTE *c, DWORD size)
+{
+    static int next;
+    DWORD sum = 0;
+    SET *s;
+    int i;
+    for (i = 0; i < 255; i += 6)        /* colour 255 may end where the memory does */
+        sum = sum * 33 + (*(const DWORD *)(c + (DWORD)i * size) & 0xFFFFFF);
+    sum = (sum ^ sum >> 8 ^ sum >> 16 ^ sum >> 24) & 255;
+    for (i = set_list[sum] - 1; i >= 0; i = s->next - 1) {
+        const BYTE *p = c;
+        const DWORD alpha = size == 3 ? 0xFF000000 : 0;
+        DWORD k = 0;
+        s = &sets[i];
+        while (k < 255 && (*(const DWORD *)p | alpha) == s->c[k])
+            k++, p += size;
+        if (k == 255 && ((p[0] | (DWORD)p[1] << 8 | (DWORD)p[2] << 16 | (size == 3 ? alpha : (DWORD)p[3] << 24)) == s->c[k]))
+            return s;
+    }
+    i = next;
+    next = (next + 1) % SETS;
+    s = &sets[i];
+    if (s->id) {                        /* the oldest goes */
+        WORD *link = &set_list[s->sum];
+        while (*link != i + 1)
+            link = &sets[*link - 1].next;
+        *link = s->next;
+    }
+    for (int k = 0; k < 256; k++, c += size)
+        s->c[k] = c[0] | (DWORD)c[1] << 8 | (DWORD)c[2] << 16 | (size == 3 ? 255u : c[3]) << 24;
+    s->sum = (WORD)sum;
+    s->next = set_list[sum];
+    set_list[sum] = (WORD)(i + 1);
+    s->id = ++changes;
+    return s;
+}
+
 API(void, ColorTableEXT)(GLenum target, GLenum internal, GLsizei n, GLenum format, GLenum type, const GLvoid *data)
 {
-    static DWORD changes;
     TEX *t = NULL;
     BYTE *c;
     STORE had;
@@ -1382,6 +1428,17 @@ API(void, ColorTableEXT)(GLenum target, GLenum internal, GLsizei n, GLenum forma
         return;
     if (n < 1 || n > 256 || n & (n - 1))
         FAIL(GL_INVALID_VALUE);
+    if (n == 256 && data && type == GL_UNSIGNED_BYTE && (format == GL_RGB || format == GL_RGBA) && plain_transfer()) {
+        const SET *s = set_of(data, format == GL_RGB ? 3 : 4);
+        DWORD *id = t ? &t->pal_id : &gc->pal_id;
+        if (*id == s->id)
+            return;
+        *id = s->id;
+        *(t ? &t->npal : &gc->npal) = 256;
+        CopyMemory(t ? t->pal : gc->pal, s->c, 1024);
+        gc->dirty |= D_STATE;
+        return;
+    }
     had = gc->unpack;
     ZeroMemory(&gc->unpack, sizeof had);
     gc->unpack.align = 1;

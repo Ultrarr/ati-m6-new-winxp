@@ -269,7 +269,7 @@ void chip_upload(TEX *t)
 {
     static DWORD argb_shared[256], argb_own[256], shared_id;
     chip_flush();                       /* what waits is to be drawn with the old ones */
-    if (t->format == F_P8 && !gc->s.on[E_SHARED_PALETTE])
+    if (t->format == F_P8 && !shared_palette(t))
         to_argb(argb_own, t->pal[0]);
     else if (t->format == F_P8 && shared_id != gc->pal_id) {
         shared_id = gc->pal_id;
@@ -290,7 +290,7 @@ void chip_upload(TEX *t)
             for (int y = 0; y < (l->h + 3) / 4; y++)
                 CopyMemory(at + y * pitch, l->data + (DWORD)y * row, row);
         else if (t->format == F_P8) {
-            const DWORD *pal = gc->s.on[E_SHARED_PALETTE] ? argb_shared : argb_own;
+            const DWORD *pal = shared_palette(t) ? argb_shared : argb_own;
             for (int y = l->y0; y < l->y1; y++) {
                 const BYTE *from = l->data + (DWORD)y * row;
                 DWORD *to = (DWORD *)(at + y * pitch);
@@ -319,7 +319,7 @@ static DWORD surface_of(TEX *t)
         while (levels < LEVELS && t->level[levels].data && (t->level[levels - 1].w > 1 || t->level[levels - 1].h > 1))
             levels++;
     if (t->format == F_P8) {
-        DWORD id = gc->s.on[E_SHARED_PALETTE] ? gc->pal_id : t->pal_id;
+        DWORD id = shared_palette(t) ? gc->pal_id : t->pal_id;
         if (t->pal_shown != id) {
             t->pal_shown = id;
             all_rows(t);

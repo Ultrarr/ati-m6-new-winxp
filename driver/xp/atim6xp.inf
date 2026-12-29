@@ -15,6 +15,7 @@ M6.Miniport=12
 [SourceDisksFiles]
 atim6mp.sys=1
 atim6xp.dll=1
+atim6ogl.dll=1
 
 [Manufacturer]
 %Mfg%=Models
@@ -28,12 +29,21 @@ atim6xp.dll=1
 [M6]
 FeatureScore=F8
 CopyFiles=M6.Miniport,M6.Display
+AddReg=M6.OpenGL
 
 [M6.Miniport]
 atim6mp.sys
 
 [M6.Display]
 atim6xp.dll
+atim6ogl.dll
+
+[M6.OpenGL]
+; OPENGL32.DLL finds the DLL here by the name that the display driver gives
+HKLM,"SOFTWARE\Microsoft\Windows NT\CurrentVersion\OpenGLDrivers\ATIM6XP",Dll,,atim6ogl.dll
+HKLM,"SOFTWARE\Microsoft\Windows NT\CurrentVersion\OpenGLDrivers\ATIM6XP",Version,0x00010001,2
+HKLM,"SOFTWARE\Microsoft\Windows NT\CurrentVersion\OpenGLDrivers\ATIM6XP",DriverVersion,0x00010001,1
+HKLM,"SOFTWARE\Microsoft\Windows NT\CurrentVersion\OpenGLDrivers\ATIM6XP",Flags,0x00010001,1
 
 [M6.SoftwareSettings]
 AddReg=M6.Settings

@@ -284,6 +284,8 @@ typedef struct {
     BOOL dirty; int y0, y1;             /* rows that the video memory has not */
 } LEVEL;
 
+typedef struct SURF SURF;               /* in the video memory: dev.h */
+
 typedef struct TEX {
     GLuint name;
     struct TEX *link;                   /* in the hash */
@@ -298,7 +300,7 @@ typedef struct TEX {
     BYTE pal[256][4]; int npal;
     DWORD pal_id, pal_shown;            /* a new number for each change; the one that the texels were made with */
     /* in the video memory (chip.c) */
-    struct IDirectDrawSurface7 *surface[LEVELS];        /* levels, or the sides of a cube map */
+    SURF *surface[LEVELS];                 /* levels, or the sides of a cube map */
     int nsurface;
     DWORD handle, used;
     struct TEX *older, *newer;          /* those with surfaces */
@@ -352,7 +354,7 @@ typedef struct WIN {
     HWND wnd;
     int w, h, bpp;
     int zbits;                          /* 0, 16, or 24 with a stencil */
-    struct IDirectDrawSurface7 *back, *z;
+    SURF *back, *z;
     DWORD context;                      /* the HAL's */
     int interval;                       /* of wglSwapIntervalEXT */
     LONGLONG shown;                     /* when the last frame was, by QueryPerformanceCounter */

@@ -87,7 +87,18 @@ class Machine:
         subprocess.run(["hivexregedit", "--merge", hive, reg], check=True)
         shutil.copy(a.driver / "atim6mp.sys", root / "system32/drivers/atim6mp.sys")
         # the build that lets XPDD and XPD3D in; the others get what people install
-        shutil.copy(a.driver / ("test" if name.startswith(("xp_dd", "xp_d3d")) else "") / "atim6xp.dll", root / "system32/atim6xp.dll")
+        shutil.copy(a.driver / ("test" if name.startswith(("xp_dd", "xp_d3d", "xp_gl")) else "") / "atim6xp.dll", root / "system32/atim6xp.dll")
+        # OpenGL: what atim6xp.inf writes for OPENGL32.DLL
+        shutil.copy(a.driver / "atim6ogl.dll", root / "system32/atim6ogl.dll")
+        hive = root / "system32/config/software"
+        data = hive.read_bytes()
+        hive.unlink()
+        hive.write_bytes(data)
+        reg.write_text("\n".join(["Windows Registry Editor Version 5.00", "",
+                                  r"[\Microsoft\Windows NT\CurrentVersion\OpenGLDrivers]", "",
+                                  r"[\Microsoft\Windows NT\CurrentVersion\OpenGLDrivers\ATIM6XP]", '"Dll"="atim6ogl.dll"',
+                                  '"Version"=dword:00000002', '"DriverVersion"=dword:00000001', '"Flags"=dword:00000001', ""]))
+        subprocess.run(["hivexregedit", "--merge", hive, reg], check=True)
         shutil.copy(a.run, tree / "XPRUN.EXE")
         for f in a.bench.glob("*.EXE"):
             shutil.copy(f, tree / f.name)
@@ -204,6 +215,10 @@ def main():
         ("xp_d3d", (*small, 16), ["XPD3D.EXE"], ["D3DTEST: PASS"]),
         ("xp_d3d_32", (*small, 32), ["XPD3D.EXE /T"], ["D3DTEST: PASS"]),
         ("xp_d3d_stencil", (*small, 16), ["XPD3D.EXE /D"], ["D3DTEST: PASS"]),
+        ("xp_gl16", (*small, 16), ["GLTEST.EXE /B 16"], ["ATIM6GL", "16 bpp", "GLTEST: PASS"]),
+        ("xp_gl32", (*small, 32), ["GLTEST.EXE /B 32"], ["ATIM6GL", "32 bpp", "GLTEST: PASS"]),
+        ("xp_gl16s", (*small, 16), ["GLTEST.EXE /B 16 /S"], ["ATIM6GL", "16 bpp", "GLTEST: PASS"]),
+        ("xp_glwin", (*wide, 16), ["XPGL.EXE"], ["ATIM6GL", "XPGL: PASS"]),
     ]
     a, tests = select_tests(p, tests, ("qemu", "iso", "run", "driver", "bench", "out"))
     a.out.mkdir(parents=True, exist_ok=True)
@@ -216,7 +231,7 @@ def main():
         for name, ok, m in pool.map(lambda t: test(a, *t), tests):
             print(f"\n{'PASS' if ok else 'FAIL'} {name}, {m.seconds:.0f} s")
             log = m.text().splitlines()
-            show = [s for s in log if any(k in s for k in ("RUN ", "TEST: ", "XPDD: ", "FAIL", "Fatal", "atim6"))]
+            show = [s for s in log if any(k in s for k in ("RUN ", "TEST: ", "XPDD: ", "XPGL: ", "FAIL", "Fatal", "atim6"))]
             print("\n".join("  " + s for s in (show[-40:] if ok or show else log[-60:])))
             failed += not ok
     shutil.rmtree(a.tree)

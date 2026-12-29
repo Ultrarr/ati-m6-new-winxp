@@ -3,38 +3,13 @@
  * called without Direct3D in between, thousands of triangles and all changes
  * of states between them at a time.
  *
- * Surfaces come from DirectDraw. So does the copy of a finished picture to
- * the window, with DirectDraw's clipper.
+ * Surfaces come from dev98.c or devxp.c, as the system has it; so does the
+ * copy of a finished picture to the window.
  * SPDX-License-Identifier: MIT */
-#include <initguid.h>
-#include "gl.h"
-#include <ddraw.h>
-#include <ddrawi.h>
-#include <d3dhal.h>
-#include "../m6glhal.h"
-
-struct _DDHAL_CREATESURFACEEXDATA {     /* missing in MinGW's headers */
-    DWORD dwFlags;
-    LPDDRAWI_DIRECTDRAW_LCL lpDDLcl;
-    LPDDRAWI_DDRAWSURFACE_LCL lpDDSLcl;
-    HRESULT ddRVal;
-};
-
-/* The driver's calls come with the Win16 lock held, as DDRAW makes them. The
- * three functions have no names, only numbers. */
-DECLSPEC_IMPORT void WINAPI GetpWin16Lock(void **lock);
-DECLSPEC_IMPORT void WINAPI _EnterSysLevel(void *lock);
-DECLSPEC_IMPORT void WINAPI _LeaveSysLevel(void *lock);
-static void *win16_lock;
-#define ENTER() _EnterSysLevel(win16_lock)
-#define LEAVE() _LeaveSysLevel(win16_lock)
+#include "dev.h"
 
 struct CHIP chip;
 
-static const M6GLHAL *hal;
-static IDirectDraw7 *dd;
-static IDirectDrawSurface7 *primary;
-static IDirectDrawClipper *clipper;
 static WIN *windows;
 static WIN *target;                     /* whose context the commands are for */
 static BOOL lost;                       /* the surfaces are gone: a mode was set */
@@ -159,9 +134,7 @@ static void set_transforms(void)
 /* to the driver with everything so far */
 void chip_flush(void)
 {
-    static DDRAWI_DDRAWSURFACE_LCL lcl;
-    static DDRAWI_DDRAWSURFACE_GBL gbl;
-    D3DHAL_DRAWPRIMITIVES2DATA d;
+    HRESULT hr;
 
     close_list();
     states_end = NULL;
@@ -170,25 +143,10 @@ void chip_flush(void)
     if (cmd == commands)
         return;
     if (target && target->back && !lost) {
-        gbl.fpVidMem = (FLATPTR)commands;
-        lcl.lpGbl = &gbl;
-        for (;;) {
-            ZeroMemory(&d, sizeof d);
-            d.dwhContext = target->context;
-            d.dwFlags = D3DHALDP2_USERMEMVERTICES;
-            d.dwVertexType = vertex_type;
-            d.lpDDCommands = &lcl;
-            d.dwCommandLength = (DWORD)(cmd - commands);
-            d.lpVertices = chip.vb;
-            d.dwVertexLength = VB_SIZE;
-            d.dwVertexSize = (DWORD)chip.stride;
-            ENTER();
-            hal->DrawPrimitives2(&d);
-            LEAVE();
-            if (d.ddrval != DDERR_WASSTILLDRAWING)
-                break;
-        }
-        if (d.ddrval == DDERR_SURFACELOST)
+        do
+            hr = dev_draw(target->context, vertex_type, commands, (DWORD)(cmd - commands), chip.vb, (DWORD)chip.stride);
+        while (hr == DDERR_WASSTILLDRAWING);
+        if (hr == DDERR_SURFACELOST)
             lost = TRUE;
     }
     cmd = commands;
@@ -212,69 +170,6 @@ void chip_layout(int sets, int dims)
 }
 
 /* ---------------------------------------------------------- surfaces */
-
-#define OWN_HANDLES 0x10000             /* far from DirectDraw's */
-static BYTE handles[16384];             /* our own, where it gives none */
-static int next_handle = 1;             /* those before it are taken */
-
-/* The driver knows surfaces by numbers. DDRAW of Windows 98 tells it about
- * each new one; where nobody has, it is done here. */
-static DWORD introduce(IDirectDrawSurface7 *s)
-{
-    LPDDRAWI_DDRAWSURFACE_LCL l = ((LPDDRAWI_DDRAWSURFACE_INT)s)->lpLcl;
-    struct _DDHAL_CREATESURFACEEXDATA d = { 0, ((LPDDRAWI_DIRECTDRAW_INT)dd)->lpLcl, l, DD_OK };
-
-    if (!l->lpSurfMore->dwSurfaceHandle) {
-        int i = next_handle;
-        while (i < COUNT(handles) - 1 && handles[i])
-            i++;
-        handles[i] = 1;
-        next_handle = i;
-        l->lpSurfMore->dwSurfaceHandle = OWN_HANDLES + (DWORD)i;
-        ENTER();
-        hal->CreateSurfaceEx((void *)&d);
-        LEAVE();
-    }
-    return l->lpSurfMore->dwSurfaceHandle;
-}
-
-static void forget_surface(IDirectDrawSurface7 *s)
-{
-    LPDDRAWI_DDRAWSURFACE_LCL l = ((LPDDRAWI_DDRAWSURFACE_INT)s)->lpLcl;
-    DWORD h = l->lpSurfMore->dwSurfaceHandle;
-    if (h - OWN_HANDLES < COUNT(handles)) {
-        h -= OWN_HANDLES;
-        handles[h] = 0;
-        if ((int)h < next_handle)
-            next_handle = (int)h;
-        l->lpSurfMore->dwSurfaceHandle = 0;
-    }
-}
-
-/* zbits: 0, or of a depth buffer 16 or 24 */
-static IDirectDrawSurface7 *plain_surface(int w, int h, DWORD caps, int zbits)
-{
-    DDSURFACEDESC2 d;
-    IDirectDrawSurface7 *s = NULL;
-    ZeroMemory(&d, sizeof d);
-    d.dwSize = sizeof d;
-    d.dwFlags = DDSD_CAPS | DDSD_WIDTH | DDSD_HEIGHT;
-    d.dwWidth = (DWORD)w;
-    d.dwHeight = (DWORD)h;
-    d.ddsCaps.dwCaps = caps | DDSCAPS_VIDEOMEMORY;
-    if (zbits) {
-        d.dwFlags |= DDSD_PIXELFORMAT;
-        d.ddpfPixelFormat.dwSize = sizeof d.ddpfPixelFormat;
-        d.ddpfPixelFormat.dwFlags = DDPF_ZBUFFER | (zbits == 24 ? DDPF_STENCILBUFFER : 0);
-        d.ddpfPixelFormat.dwZBufferBitDepth = zbits == 24 ? 32 : 16;
-        d.ddpfPixelFormat.dwZBitMask = zbits == 24 ? 0xFFFFFF : 0xFFFF;
-        if (zbits == 24) {
-            d.ddpfPixelFormat.dwStencilBitDepth = 8;
-            d.ddpfPixelFormat.dwStencilBitMask = 0xFF000000;
-        }
-    }
-    return SUCCEEDED(IDirectDraw7_CreateSurface(dd, &d, &s, NULL)) ? s : NULL;
-}
 
 /* the texture not used for the longest time, unless the commands that wait need it */
 static BOOL evict(void)
@@ -319,8 +214,7 @@ void chip_drop(TEX *t)
         return;
     chip_flush();                       /* what waits may need it */
     for (int i = t->nsurface; i--;) {
-        forget_surface(t->surface[i]);
-        IDirectDrawSurface7_Release(t->surface[i]);
+        dev_free(t->surface[i]);
         t->surface[i] = NULL;
     }
     leave_queue(t);
@@ -332,102 +226,33 @@ void chip_drop(TEX *t)
     all_rows(t);
 }
 
-static void describe_format(DDPIXELFORMAT *p, int format)
-{
-    static const struct { DWORD flags, bits, a, r, g, b; } f[] = {
-        { 0, 0, 0, 0, 0, 0 }, { DDPF_RGB, 16, 0, 0xF800, 0x7E0, 0x1F }, { DDPF_RGB, 16, 0x8000, 0x7C00, 0x3E0, 0x1F },
-        { DDPF_RGB, 16, 0xF000, 0xF00, 0xF0, 0xF }, { DDPF_RGB, 32, 0xFF000000, 0xFF0000, 0xFF00, 0xFF },
-        { DDPF_RGB, 32, 0xFF000000, 0xFF0000, 0xFF00, 0xFF },   /* the chip has no palettes */
-        { DDPF_LUMINANCE, 8, 0, 0xFF, 0, 0 }, { DDPF_ALPHA, 8, 0, 0, 0, 0 }, { DDPF_LUMINANCE, 16, 0xFF00, 0xFF, 0, 0 } };
-    ZeroMemory(p, sizeof *p);
-    p->dwSize = sizeof *p;
-    if (F_BLOCKS(format)) {
-        p->dwFlags = DDPF_FOURCC;
-        p->dwFourCC = format == F_DXT1 ? MAKEFOURCC('D', 'X', 'T', '1') : format == F_DXT3 ? MAKEFOURCC('D', 'X', 'T', '3') : MAKEFOURCC('D', 'X', 'T', '5');
-        return;
-    }
-    p->dwFlags = f[format].flags | (f[format].a ? DDPF_ALPHAPIXELS : 0);
-    p->dwRGBBitCount = f[format].bits;  /* DDPF_ALPHA has its depth in the same place */
-    p->dwRBitMask = f[format].r;
-    p->dwGBitMask = f[format].g;
-    p->dwBBitMask = f[format].b;
-    p->dwRGBAlphaBitMask = f[format].a;
-}
-
-static void describe_texture(DDSURFACEDESC2 *d, int format, int w, int h, int levels, BOOL cube)
-{
-    ZeroMemory(d, sizeof *d);
-    d->dwSize = sizeof *d;
-    d->dwFlags = DDSD_CAPS | DDSD_WIDTH | DDSD_HEIGHT | DDSD_PIXELFORMAT;
-    d->dwWidth = (DWORD)w;
-    d->dwHeight = (DWORD)h;
-    d->ddsCaps.dwCaps = DDSCAPS_TEXTURE | DDSCAPS_VIDEOMEMORY;
-    if (levels > 1) {
-        d->dwFlags |= DDSD_MIPMAPCOUNT;
-        d->dwMipMapCount = (DWORD)levels;
-        d->ddsCaps.dwCaps |= DDSCAPS_MIPMAP | DDSCAPS_COMPLEX;
-    }
-    if (cube) {
-        d->ddsCaps.dwCaps |= DDSCAPS_COMPLEX;
-        d->ddsCaps.dwCaps2 = DDSCAPS2_CUBEMAP | DDSCAPS2_CUBEMAP_ALLFACES;
-    }
-    describe_format(&d->ddpfPixelFormat, format);
-}
-
-/* which textures DirectDraw knows: that depends on the system */
+/* which textures there are: that depends on the system */
 static void what_can_be(void)
 {
     static const struct { BYTE format, can; } k[] = {
         { F_L8, CAN_L8 }, { F_A8, CAN_A8 }, { F_A8L8, CAN_A8L8 }, { F_DXT1, CAN_DXT }, { F_565, CAN_CUBE } };
     chip.can = 0;
     for (int i = 0; i < COUNT(k); i++) {
-        DDSURFACEDESC2 d;
-        IDirectDrawSurface7 *s = NULL, *face = NULL;
-        DDSCAPS2 c = { .dwCaps = DDSCAPS_TEXTURE, .dwCaps2 = DDSCAPS2_CUBEMAP | DDSCAPS2_CUBEMAP_NEGATIVEZ };
-        describe_texture(&d, k[i].format, 8, 8, 1, k[i].can == CAN_CUBE);
-        if (FAILED(IDirectDraw7_CreateSurface(dd, &d, &s, NULL)))
-            continue;
-        if (k[i].can != CAN_CUBE)
+        SURF *s[LEVELS];
+        const BOOL cube = k[i].can == CAN_CUBE;
+        int n = dev_texture(s, k[i].format, 8, 8, 1, cube);
+        if (n == (cube ? 6 : 1))
             chip.can |= k[i].can;
-        else if (SUCCEEDED(IDirectDrawSurface7_GetAttachedSurface(s, &c, &face)) && face) {
-            chip.can |= k[i].can;
-            IDirectDrawSurface7_Release(face);
-        }
-        IDirectDrawSurface7_Release(s);
+        while (n > 0)
+            dev_free(s[--n]);
     }
 }
 
 static BOOL create_texture(TEX *t, int levels)
 {
-    DDSURFACEDESC2 d;
-    IDirectDrawSurface7 *s = NULL;
-    const BOOL cube = t->target == 2;
-
-    describe_texture(&d, t->format, t->level[0].w, t->level[0].h, levels, cube);
-    for (;;) {
-        HRESULT hr = IDirectDraw7_CreateSurface(dd, &d, &s, NULL);
-        if (SUCCEEDED(hr))
-            break;
-        if (hr != DDERR_OUTOFVIDEOMEMORY || !evict()) {
-            lacks(hr == DDERR_OUTOFVIDEOMEMORY ? "a texture: no video memory" : "a texture: DirectDraw refuses it");
+    int n;
+    while ((n = dev_texture(t->surface, t->format, t->level[0].w, t->level[0].h, levels, t->target == 2)) <= 0)
+        if (!n || !evict()) {
+            lacks(n ? "a texture: no video memory" : "a texture: the system refuses it");
             return FALSE;
         }
-    }
-    t->surface[0] = s;
-    t->nsurface = 1;
-    while (cube && t->nsurface < 6) {
-        DDSCAPS2 c = { .dwCaps = DDSCAPS_TEXTURE, .dwCaps2 = DDSCAPS2_CUBEMAP | (DDSCAPS2_CUBEMAP_POSITIVEX << t->nsurface) };
-        if (FAILED(IDirectDrawSurface7_GetAttachedSurface(s, &c, &t->surface[t->nsurface])))
-            break;
-        t->nsurface++;
-    }
-    while (t->nsurface < levels) {
-        DDSCAPS2 c = { .dwCaps = DDSCAPS_TEXTURE | DDSCAPS_MIPMAP };
-        if (FAILED(IDirectDrawSurface7_GetAttachedSurface(s, &c, &t->surface[t->nsurface])))
-            break;
-        s = t->surface[t->nsurface++];
-    }
-    t->handle = introduce(t->surface[0]);
+    t->nsurface = n;
+    t->handle = dev_handle(t->surface[0]);
     join_queue(t);
     all_rows(t);
     return TRUE;
@@ -452,35 +277,36 @@ void chip_upload(TEX *t)
     }
     for (int i = 0; i < t->nsurface; i++) {
         LEVEL *l = t->target == 2 ? level_of(t, i, 0) : &t->level[i];
-        DDSURFACEDESC2 d;
-        DWORD row = (DWORD)(l->w * F_BYTES(t->format));
+        const DWORD row = F_BLOCKS(t->format) ? picture_bytes(t->format, l->w, 4) : (DWORD)(l->w * F_BYTES(t->format));
+        BYTE *at;
+        int pitch;
         if (!l->dirty || !l->data)
             continue;
-        d.dwSize = sizeof d;
-        if (FAILED(IDirectDrawSurface7_Lock(t->surface[i], NULL, &d, DDLOCK_WAIT | DDLOCK_WRITEONLY, NULL))) {
+        if (!(at = dev_lock(t->surface[i], &pitch, TRUE, F_BLOCKS(t->format) ? row : 0))) {
             lost = TRUE;
             return;
         }
-        if (F_BLOCKS(t->format))        /* they lie close together, whatever the pitch says */
-            CopyMemory(d.lpSurface, l->data, picture_bytes(t->format, l->w, l->h));
+        if (F_BLOCKS(t->format))
+            for (int y = 0; y < (l->h + 3) / 4; y++)
+                CopyMemory(at + y * pitch, l->data + (DWORD)y * row, row);
         else if (t->format == F_P8) {
             const DWORD *pal = gc->s.on[E_SHARED_PALETTE] ? argb_shared : argb_own;
             for (int y = l->y0; y < l->y1; y++) {
                 const BYTE *from = l->data + (DWORD)y * row;
-                DWORD *to = (DWORD *)((BYTE *)d.lpSurface + y * d.lPitch);
+                DWORD *to = (DWORD *)(at + y * pitch);
                 for (int x = 0; x < l->w; x++)
                     to[x] = pal[from[x]];
             }
         } else for (int y = l->y0; y < l->y1; y++) {
             const DWORD *from = (const DWORD *)(l->data + (DWORD)y * row);
-            DWORD *to = (DWORD *)((BYTE *)d.lpSurface + y * d.lPitch);
+            DWORD *to = (DWORD *)(at + y * pitch);
             if (row < 4)
                 CopyMemory(to, from, row);
             else
                 for (DWORD n = row / 4; n; n--)
                     *to++ = *from++;
         }
-        IDirectDrawSurface7_Unlock(t->surface[i], NULL);
+        dev_unlock(t->surface[i]);
         l->dirty = 0;
     }
 }
@@ -528,33 +354,11 @@ int chip_bpp(void)
 
 BOOL chip_start(void)
 {
-    M6GLHAL_GET start;
-    DDSURFACEDESC2 d;
-    HMODULE m;
+    static BOOL started;
 
-    if (hal)
+    if (started)
         return TRUE;
-    if (!win16_lock)
-        GetpWin16Lock(&win16_lock);
-    if (!dd) {
-        if (FAILED(DirectDrawCreateEx(NULL, (void **)&dd, &IID_IDirectDraw7, NULL)))
-            return FALSE;
-        IDirectDraw7_SetCooperativeLevel(dd, NULL, DDSCL_NORMAL | DDSCL_FPUPRESERVE);
-    }
-    ZeroMemory(&d, sizeof d);
-    d.dwSize = sizeof d;
-    d.dwFlags = DDSD_CAPS;
-    d.ddsCaps.dwCaps = DDSCAPS_PRIMARYSURFACE;
-    if (!primary && FAILED(IDirectDraw7_CreateSurface(dd, &d, &primary, NULL)))
-        return FALSE;
-    if (!clipper) {
-        IDirectDraw7_CreateClipper(dd, 0, &clipper, NULL);
-        if (clipper)
-            IDirectDrawSurface7_SetClipper(primary, clipper);
-    }
-    m = LoadLibraryA("ATIM6DD.DLL");
-    start = m ? (M6GLHAL_GET)GetProcAddress(m, "OpenGLCalls") : NULL;
-    if (!start || !(hal = start(M6GLHAL_VERSION)))
+    if (!dev_start())
         return FALSE;
     if (!commands) {
         commands = get(CMD_SIZE);
@@ -570,6 +374,7 @@ BOOL chip_start(void)
     if (!commands)
         return FALSE;
     what_can_be();
+    started = TRUE;
     return TRUE;
 }
 
@@ -591,49 +396,36 @@ static void release_window(WIN *w)
         target = NULL;
     }
     if (w->context) {
-        D3DHAL_CONTEXTDESTROYDATA d = { .dwhContext = w->context };
-        ENTER();
-        hal->ContextDestroy(&d);
-        LEAVE();
+        dev_context_free(w->context);
         w->context = 0;
     }
     if (w->back)
-        IDirectDrawSurface7_Release(w->back);
+        dev_free(w->back);
     if (w->z)
-        IDirectDrawSurface7_Release(w->z);
+        dev_free(w->z);
     w->back = w->z = NULL;
 }
 
 static BOOL surfaces_for(WIN *w)
 {
-    D3DHAL_CONTEXTCREATEDATA d;
     int tall = (w->w + 7) & ~7;
 
     chip_flush();
     for (;;) {
-        w->back = plain_surface(tall, w->h, DDSCAPS_OFFSCREENPLAIN | DDSCAPS_3DDEVICE, 0);
-        if (w->back && (!w->zbits || (w->z = plain_surface(tall, w->h, DDSCAPS_ZBUFFER, w->zbits))))
+        w->back = dev_plain(tall, w->h, 0);
+        if (w->back && (!w->zbits || (w->z = dev_plain(tall, w->h, w->zbits))))
             break;
         if (w->back)
-            IDirectDrawSurface7_Release(w->back);
+            dev_free(w->back);
         w->back = NULL;
         if (!evict())
             return FALSE;
     }
-    ZeroMemory(&d, sizeof d);
-    d.lpDDLcl = ((LPDDRAWI_DIRECTDRAW_INT)dd)->lpLcl;
-    d.lpDDSLcl = ((LPDDRAWI_DDRAWSURFACE_INT)w->back)->lpLcl;
-    d.lpDDSZLcl = w->z ? ((LPDDRAWI_DDRAWSURFACE_INT)w->z)->lpLcl : NULL;
-    d.dwPID = GetCurrentProcessId();
-    ENTER();
-    hal->ContextCreate(&d);
-    LEAVE();
-    if (d.ddrval != DD_OK) {
+    if (!(w->context = dev_context(w->back, w->z))) {
         lacks("this window: the driver takes no context");
         release_window(w);
         return FALSE;
     }
-    w->context = d.dwhContext;
     if (target == w)
         target = NULL;
     return TRUE;
@@ -654,8 +446,7 @@ static void restore(void)
     for (WIN *w = windows; w; w = w->link)
         release_window(w);
     target = NULL;
-    if (primary && FAILED(IDirectDrawSurface7_Restore(primary)))
-        IDirectDraw7_RestoreAllSurfaces(dd);
+    dev_restore();
     bpp = chip_bpp();
 }
 
@@ -695,7 +486,7 @@ WIN *chip_window(HWND wnd)
         w->link = windows;
         windows = w;
     }
-    if (lost || (primary && IDirectDrawSurface7_IsLost(primary) != DD_OK))
+    if (lost || dev_lost())
         restore();
     if (GetClientRect(wnd, &r) && r.right > 0 && r.bottom > 0 && (r.right != w->w || r.bottom != w->h || !w->back)) {
         if (r.right > 2048)
@@ -740,9 +531,7 @@ void chip_target(void)
 
 void chip_wait(void)
 {
-    ENTER();
-    hal->Wait();
-    LEAVE();
+    dev_wait();
 }
 
 /* wglSwapIntervalEXT(n): a frame stays for n refreshes. One that comes
@@ -757,9 +546,9 @@ static void wait_turn(WIN *w)
     if (mode != m) {
         LONGLONG from;
         mode = m;
-        IDirectDraw7_WaitForVerticalBlank(dd, DDWAITVB_BLOCKBEGIN, NULL);
+        dev_vblank();
         QueryPerformanceCounter((LARGE_INTEGER *)&from);
-        IDirectDraw7_WaitForVerticalBlank(dd, DDWAITVB_BLOCKBEGIN, NULL);
+        dev_vblank();
         QueryPerformanceCounter((LARGE_INTEGER *)&now);
         refresh = now - from;
         w->shown = now;
@@ -768,7 +557,7 @@ static void wait_turn(WIN *w)
     QueryPerformanceCounter((LARGE_INTEGER *)&now);
     if (now - w->shown < refresh * w->interval)
         do {
-            IDirectDraw7_WaitForVerticalBlank(dd, DDWAITVB_BLOCKBEGIN, NULL);
+            dev_vblank();
             QueryPerformanceCounter((LARGE_INTEGER *)&now);
         } while (now - w->shown < refresh * w->interval - refresh / 2);
     w->shown = now;
@@ -776,8 +565,6 @@ static void wait_turn(WIN *w)
 
 BOOL chip_swap(WIN *w)
 {
-    RECT to, from = { 0, 0, w->w, w->h };
-    POINT p = { 0, 0 };
     HRESULT hr = DD_OK;
 
     chip_flush();
@@ -785,13 +572,10 @@ BOOL chip_swap(WIN *w)
         chip_window(w->wnd);
         return TRUE;
     }
-    ClientToScreen(w->wnd, &p);
-    SetRect(&to, p.x, p.y, p.x + w->w, p.y + w->h);
-    IDirectDrawClipper_SetHWnd(clipper, 0, w->wnd);
     if (w->interval > 0)
         wait_turn(w);
     if (IsWindowVisible(w->wnd) && !IsIconic(w->wnd))
-        hr = IDirectDrawSurface7_Blt(primary, &to, w->back, &from, DDBLT_WAIT, NULL);
+        hr = dev_show(w);
     if (hr == DDERR_SURFACELOST)
         lost = TRUE;
     chip_window(w->wnd);                /* it may have another size now */
@@ -1331,21 +1115,16 @@ void chip_clear(GLbitfield mask)
 /* the CPU's look at the picture or the depths */
 BYTE *chip_lock(BOOL depth, int *pitch)
 {
-    DDSURFACEDESC2 d;
-    IDirectDrawSurface7 *s;
+    SURF *s;
     chip_target();
     chip_flush();
     if (!gc->win || !(s = depth ? gc->win->z : gc->win->back))
         return NULL;
-    d.dwSize = sizeof d;
-    if (FAILED(IDirectDrawSurface7_Lock(s, NULL, &d, DDLOCK_WAIT, NULL)))
-        return NULL;
-    *pitch = d.lPitch;
-    return d.lpSurface;
+    return dev_lock(s, pitch, FALSE, 0);
 }
 void chip_unlock(BOOL depth)
 {
-    IDirectDrawSurface7_Unlock(depth ? gc->win->z : gc->win->back, NULL);
+    dev_unlock(depth ? gc->win->z : gc->win->back);
 }
 
 void chip_end(void)
@@ -1354,14 +1133,5 @@ void chip_end(void)
         chip_window_gone(windows);
     while (oldest)
         chip_drop(oldest);
-    if (clipper)
-        IDirectDrawClipper_Release(clipper);
-    if (primary)
-        IDirectDrawSurface7_Release(primary);
-    if (dd)
-        IDirectDraw7_Release(dd);
-    clipper = NULL;
-    primary = NULL;
-    dd = NULL;
-    hal = NULL;
+    dev_end();
 }

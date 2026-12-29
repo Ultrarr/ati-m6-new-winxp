@@ -25,7 +25,8 @@ static void say(const char *fmt, ...)
     va_start(a, fmt);
     wvsprintfA(b, fmt, a);
     va_end(a);
-    fprintf(f, "%s\r\n", b);
+    if (f)
+        fprintf(f, "%s\r\n", b);
     fflush(f);
     if (GetVersion() & 0x80000000) {        /* Windows 9x lets programs use ports */
         for (const char *p = "GLBENCH: "; *p; p++)

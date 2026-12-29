@@ -140,6 +140,11 @@ void fpu_end(void);
 /* f(d), or FAULT when it touches memory that is not there */
 #define FAULT 0xFFFFFFFF
 DWORD guarded(DWORD (*f)(LPD3DHAL_DRAWPRIMITIVES2DATA), LPD3DHAL_DRAWPRIMITIVES2DATA d);
+/* atim6d3d.c for xp/gl.c */
+BOOL gl_context(DWORD id, LPDDRAWI_DIRECTDRAW_LCL dd);          /* there is one, and it is this program's */
+DWORD texture_row(LPDDRAWI_DDRAWSURFACE_LCL l);                 /* bytes, as the chip reads them */
+void gl_contexts_gone(LPDDRAWI_DIRECTDRAW_LCL dd);
+void gl_program_gone(LPDDRAWI_DIRECTDRAW_LCL dd);
 #endif
 
 /* atim6ov.c */

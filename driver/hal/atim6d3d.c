@@ -2798,6 +2798,7 @@ void d3d_init(M6CB32 *cb)
     cb->d3d_global = (DWORD)d3d_global(&functions);
     cb->d3d_callbacks = (DWORD)functions;
 }
+#endif
 
 /* ------------------------------------------------------------- OpenGL */
 
@@ -2815,5 +2816,26 @@ const M6GLHAL *WINAPI OpenGLCalls(DWORD version)
 {
     static const M6GLHAL calls = { create_for_opengl, ContextDestroy, DrawPrimitives2, CreateSurfaceEx, wait_for_chip };
     return version == M6GLHAL_VERSION && m6 ? &calls : NULL;
+}
+
+#ifdef ATIM6XP
+/* for xp/gl.c, which is what DXG.SYS is for Direct3D */
+BOOL gl_context(DWORD id, LPDDRAWI_DIRECTDRAW_LCL dd)
+{
+    const CONTEXT3D *c = find_context(id);
+    return c && c->dd == dd;
+}
+DWORD texture_row(LPDDRAWI_DDRAWSURFACE_LCL l) { return row_of(l->lpGbl->wWidth, find_format(format_of(l))); }
+void gl_contexts_gone(LPDDRAWI_DIRECTDRAW_LCL dd)
+{
+    for (int i = 0; i < CONTEXTS; i++)
+        if (contexts[i].id && contexts[i].dd == dd)
+            free_context(&contexts[i]);
+}
+void gl_program_gone(LPDDRAWI_DIRECTDRAW_LCL dd)
+{
+    DD_DESTROYDDLOCALDATA d = { .pDDLcl = dd };
+    gl_contexts_gone(dd);
+    DestroyDDLocal(&d);
 }
 #endif

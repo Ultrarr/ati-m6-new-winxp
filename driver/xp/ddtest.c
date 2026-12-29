@@ -363,18 +363,25 @@ static BOOL escape3d(PDEV *p, DDT3D *t)
     return TRUE;
 }
 
-ULONG APIENTRY DrvEscape(SURFOBJ *pso, ULONG number, ULONG in_bytes, PVOID in, ULONG to_bytes, PVOID to)
+/* a heap for OpenGL, which has no DDT_START */
+void test_heap(PDEV *p)
 {
-    PDEV *p = screen(pso);
+    DWORD heaps = 0, codes = 0, fourcc[16];
+    if (!p->heap && DrvGetDirectDrawInfo((DHPDEV)p, &hal, &heaps, NULL, &codes, NULL) && heaps == 1)
+        DrvGetDirectDrawInfo((DHPDEV)p, &hal, &heaps, &heap, &codes, fourcc);
+}
+
+ULONG test_escape(PDEV *p, ULONG number, ULONG in_bytes, PVOID in, ULONG to_bytes, PVOID to)
+{
     DDT *t = to;
     DD_SURFACE_LOCAL *a, *b;
 
-    if (number == DDT_ESCAPE3D && p && dd.dhpdev && in_bytes >= sizeof(DDT3D) && to_bytes >= sizeof(DDT3D)) {
+    if (number == DDT_ESCAPE3D && dd.dhpdev && in_bytes >= sizeof(DDT3D) && to_bytes >= sizeof(DDT3D)) {
         if (in != to)
             memcpy(to, in, sizeof(DDT3D));
         return escape3d(p, to);
     }
-    if (number != DDT_ESCAPE || !p || in_bytes < sizeof *t || to_bytes < sizeof *t)
+    if (number != DDT_ESCAPE || in_bytes < sizeof *t || to_bytes < sizeof *t)
         return 0;
     if (in != to)
         memcpy(to, in, sizeof *t);

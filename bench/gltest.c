@@ -28,14 +28,20 @@ static void say(const char *fmt, ...)
     va_start(a, fmt);
     wvsprintfA(b, fmt, a);
     va_end(a);
-    fprintf(f, "%s\r\n", b);
-    fflush(f);
+    if (f) {                                /* a live CD has no C: */
+        fprintf(f, "%s\r\n", b);
+        fflush(f);
+    }
     if (GetVersion() & 0x80000000) {        /* Windows 9x lets programs use ports */
         for (const char *p = "GLTEST: "; *p; p++)
             __asm__ volatile("outb %0, $0xE9" : : "a"(*p));
         for (const char *p = b; *p; p++)
             __asm__ volatile("outb %0, $0xE9" : : "a"(*p));
         __asm__ volatile("outb %0, $0xE9" : : "a"((char)10));
+    } else {
+        char line[420];
+        wsprintfA(line, "GLTEST: %s\n", b);
+        OutputDebugStringA(line);
     }
 }
 static void fail(void) { bad++; scene_bad++; }
@@ -2268,6 +2274,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show)
     DestroyWindow(win);
     ChangeDisplaySettingsA(NULL, 0);
     say(bad ? "FAIL, %d checks, %d bad" : "PASS, %d checks", checks, bad);
-    fclose(f);
+    if (f)
+        fclose(f);
     return bad != 0;
 }

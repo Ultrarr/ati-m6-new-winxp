@@ -281,7 +281,8 @@ PROC WINAPI DrvGetProcAddress(LPCSTR name)
 static const GLubyte *extensions(void)
 {
     /* Not GL_SGIS_multitexture: with it Half-Life leaves out the doubling of
-     * its light maps. Its functions are there. */
+     * its light maps. Not GL_EXT_point_parameters: with it Quake II draws its
+     * sparks as squares. The functions of both are there. */
     static const struct { BYTE needs; const char *names; } part[] = {
         { 0, "GL_ARB_multitexture GL_ARB_texture_border_clamp GL_ARB_texture_env_add GL_ARB_texture_env_combine "
              "GL_ARB_texture_env_crossbar GL_ARB_texture_env_dot3 GL_ARB_texture_mirrored_repeat " },
@@ -289,7 +290,7 @@ static const GLubyte *extensions(void)
         { CAN_DXT, "GL_ARB_texture_compression GL_EXT_texture_compression_s3tc " },
         { 0, "GL_ATI_texture_env_combine3 " },
         { 0, "GL_EXT_abgr GL_EXT_bgra GL_EXT_compiled_vertex_array GL_EXT_copy_texture GL_EXT_draw_range_elements "
-             "GL_EXT_packed_pixels GL_EXT_paletted_texture GL_EXT_point_parameters GL_EXT_rescale_normal "
+             "GL_EXT_packed_pixels GL_EXT_paletted_texture GL_EXT_rescale_normal "
              "GL_EXT_separate_specular_color GL_EXT_shared_texture_palette GL_EXT_stencil_wrap GL_EXT_subtexture GL_EXT_texture "
              "GL_EXT_texture_edge_clamp GL_EXT_texture_env_add GL_EXT_texture_env_combine GL_EXT_texture_env_dot3 "
              "GL_EXT_texture_filter_anisotropic GL_EXT_texture_lod_bias GL_EXT_texture_object GL_EXT_vertex_array "

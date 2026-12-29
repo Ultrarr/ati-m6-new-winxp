@@ -863,6 +863,40 @@ static void changes(DWORD seed)
             draw(D3DPT_TRIANGLESTRIP, v, 4);
         }
 }
+/* More surfaces than the driver could once tell apart: each level of a chain
+ * is one. Those that came first are drawn after the last has come. */
+#define SURFACES 9600
+static HRESULT many(IDirectDrawSurface7 **t, int n)
+{
+    for (int i = 0; i < n; i++) {
+        DDSURFACEDESC2 d;
+        TRY(surface(DDSCAPS_TEXTURE | (on == &hw ? DDSCAPS_VIDEOMEMORY : DDSCAPS_SYSTEMMEMORY), 0, 8, 8, &formats[T565], 4, &t[i]));
+        ZeroMemory(&d, sizeof d);
+        d.dwSize = sizeof d;
+        TRY(IDirectDrawSurface7_Lock(t[i], NULL, &d, DDLOCK_WAIT, NULL));
+        for (DWORD y = 0; y < 8; y++)
+            for (DWORD x = 0; x < 8; x++)
+                ((WORD *)((BYTE *)d.lpSurface + (LONG)y * d.lPitch))[x] = (WORD)(i * 40503 + (int)(x / 4 + y / 4) * 0x4208);
+        TRY(IDirectDrawSurface7_Unlock(t[i], NULL));
+    }
+    return S_OK;
+}
+static void s_surfaces(void)
+{
+    static IDirectDrawSurface7 *t[SURFACES / 4];
+    ZeroMemory(t, sizeof t);
+    const int n = on == &hw ? SURFACES / 4 : 512;
+    many(t, n);
+    for (int i = 0; i < n + 512; i++) {         /* win98rw tells the driver of a texture when it is drawn */
+        const int k = i < n ? i : i - n;
+        IDirect3DDevice7_SetTexture(dev, 0, t[k]);
+        quad((float)(k % 32 * 8), (float)(k / 32 % 16 * 8), 8, 8, .5f, WHITE, WHITE, NONE, NONE);
+    }
+    tex(0, -1);
+    for (int i = 0; i < SURFACES / 4; i++)
+        if (t[i])
+            IDirectDrawSurface7_Release(t[i]);
+}
 static void s_changes(void) { changes(1); }
 static void s_more_changes(void) { changes(77); }
 
@@ -886,7 +920,7 @@ static const struct { const char *name; void (*draw)(void); int off; } scenes[] 
     S(s_table_linear, 18), S(s_table_exp, 18), S(s_table_exp2, 18), S(s_table_blend, 24),
     S(s_wire, 40), S(s_lines, 40), S(s_points, 14), S(s_viewport, 14), S(s_affine, 16),
     S(s_wide, 16), S(s_anisotropic, 16), S(s_zbias, 10), S(s_into_4444, 18),
-    S(s_dxt1, 18), S(s_dxt3, 18), S(s_dxt5, 18), S(s_yuy2, 18), S(s_uyvy, 18), S(s_changes, 34), S(s_more_changes, 34), S(s_odd_size, 18), S(s_after_blit, 16),
+    S(s_dxt1, 18), S(s_dxt3, 18), S(s_dxt5, 18), S(s_yuy2, 18), S(s_uyvy, 18), S(s_changes, 34), S(s_more_changes, 34), S(s_odd_size, 18), S(s_surfaces, 10), S(s_after_blit, 16),
     S(s_w_near, 10), S(s_w_far, 10),
 };
 

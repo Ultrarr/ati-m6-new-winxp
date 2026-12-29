@@ -2302,8 +2302,11 @@ static DWORD draw(LPD3DHAL_DRAWPRIMITIVES2DATA d)
         case D3DDP2OP_ZRANGE:
         case D3DDP2OP_SETPRIORITY:
         case D3DDP2OP_SETTEXLOD:
-        case D3DDP2OP_UPDATEPALETTE:
             q += n * 8;
+            break;
+        case D3DDP2OP_UPDATEPALETTE:    /* the colours follow; a game's texture in system memory can have some */
+            for (i = 0; i < n && q < end; i++)
+                q += sizeof(D3DHAL_DP2UPDATEPALETTE) + ((const D3DHAL_DP2UPDATEPALETTE *)q)->wNumEntries * 4;
             break;
         case D3DDP2OP_SETPALETTE:
             q += n * sizeof(D3DHAL_DP2SETPALETTE);

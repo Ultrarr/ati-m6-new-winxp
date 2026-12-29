@@ -16,7 +16,7 @@ OBJ = $(DRV:%=$(B)/%.obj) $(B)/u4d.obj $(B)/dibwait.obj $(B)/dibthunk.obj $(B)/s
 
 all: $(B)/atim6.drv $(B)/atim6.vxd $(B)/atim6dd.dll $(B)/atim6gl.dll $(B)/atim6.inf xp
 # Windows XP; MinGW-w64 alone builds it
-xp: $(B)/atim6mp.sys $(B)/atim6xp.dll $(B)/atim6xp.inf
+xp: $(B)/atim6mp.sys $(B)/atim6xp.dll $(B)/test/atim6xp.dll $(B)/atim6xp.inf
 
 $(B)/%.obj: drv/%.c m6info.h line.h drv/m6drv.h | $(B)
 	$(C16) -fo=$@ $<
@@ -76,9 +76,14 @@ LXP = -s -shared -nostdlib -Wl,--subsystem,native:5.1,--major-os-version,5,--min
 DDK = $(shell $(MCC) -print-sysroot)/usr/i686-w64-mingw32/include/ddk
 $(B)/atim6mp.sys: xp/atim6mp.c xp/atim6xp.h m6info.h | $(B)
 	$(MCC) $(CXP) -I$(DDK) $(LXP) -o $@ xp/atim6mp.c -lvideoprt -lgcc -Wl,-e,_DriverEntry@8,--image-base,0x10000
-XPC = xp/disp.c xp/draw.c xp/text.c xp/pointer.c hal/atim6cp.c
-$(B)/atim6xp.dll: $(XPC) xp/xpdrv.h xp/atim6xp.h xp/ddrawint.h xp/d3dnthal.h hal/m6eng.h hal/m6ucode.h m6info.h line.h | $(B)
-	$(MCC) $(CXP) $(LXP) -o $@ $(XPC) -lwin32k -lgcc -Wl,-e,_DrvEnableDriver@12,--image-base,0x10000
+XPC = xp/disp.c xp/draw.c xp/text.c xp/pointer.c xp/ddraw.c hal/atim6cp.c hal/atim6dd.c hal/atim6ov.c
+XPH = xp/xpdrv.h xp/atim6xp.h xp/ddrawint.h xp/d3dnthal.h hal/m6hal.h hal/m6eng.h hal/m6ucode.h m6info.h line.h
+$(B)/atim6xp.dll: $(XPC) $(XPH) | $(B)
+	$(MCC) $(CXP) -DATIM6XP $(LXP) -o $@ $(XPC) -lwin32k -lgcc -Wl,-e,_DrvEnableDriver@12,--image-base,0x10000
+# the same with a way in for bench/xpddraw.c: only for tests, it trusts every program
+$(B)/test/atim6xp.dll: $(XPC) xp/ddtest.c xp/ddtest.h $(XPH) | $(B)
+	mkdir -p $(B)/test
+	$(MCC) $(CXP) -DATIM6XP -DATIM6_TEST $(LXP) -o $@ $(XPC) xp/ddtest.c -lwin32k -lgcc -Wl,-e,_DrvEnableDriver@12,--image-base,0x10000
 $(B):
 	mkdir -p $@
 clean:

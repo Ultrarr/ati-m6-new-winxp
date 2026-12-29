@@ -37,6 +37,7 @@ VOID APIENTRY DrvMovePointer(SURFOBJ *pso, LONG x, LONG y, RECTL *area);
 #define HOOKS   (HOOK_BITBLT | HOOK_COPYBITS | HOOK_TEXTOUT | HOOK_LINETO | HOOK_STROKEPATH | HOOK_SYNCHRONIZE)
 PDEV *screen(SURFOBJ *pso);             /* NULL: it is not our screen */
 SURFOBJ *for_cpu(SURFOBJ *pso);         /* what Eng* gets for it */
+BOOL ask(HANDLE miniport, DWORD code, void *in, DWORD in_bytes, void *to, DWORD to_bytes);   /* disp.c */
 BOOL fill_solid(PDEV *p, CLIPOBJ *co, const RECTL *r, DWORD color);
 typedef struct { const BYTE *bits; LONG row; RECTL at; } MASK;      /* pixels from the high bit on */
 void draw_mask(PDEV *p, CLIPOBJ *co, const MASK *m, DWORD color);   /* where a bit is set */
@@ -48,6 +49,16 @@ BOOL APIENTRY DrvStrokePath(SURFOBJ *pso, PATHOBJ *po, CLIPOBJ *co, XFORMOBJ *xo
                             LINEATTRS *la, MIX mix);
 BOOL APIENTRY DrvRealizeBrush(BRUSHOBJ *bo, SURFOBJ *target, SURFOBJ *pattern, SURFOBJ *mask, XLATEOBJ *xlo, ULONG hatch);
 VOID APIENTRY DrvSynchronize(DHPDEV dhpdev, RECTL *r);
+
+/* ddraw.c */
+extern const DD_CALLBACKS dd_callbacks;
+extern const DD_SURFACECALLBACKS dd_surface_callbacks;
+BOOL APIENTRY DrvEnableDirectDraw(DHPDEV dhpdev, DD_CALLBACKS *cb, DD_SURFACECALLBACKS *surface, DD_PALETTECALLBACKS *palette);
+VOID APIENTRY DrvDisableDirectDraw(DHPDEV dhpdev);
+BOOL APIENTRY DrvGetDirectDrawInfo(DHPDEV dhpdev, DD_HALINFO *h, DWORD *heaps, VIDEOMEMORY *heap, DWORD *codes, DWORD *fourcc);
+
+/* ddtest.c, never in the driver that people get */
+ULONG APIENTRY DrvEscape(SURFOBJ *pso, ULONG number, ULONG in_bytes, PVOID in, ULONG to_bytes, PVOID to);
 
 /* text.c */
 BOOL APIENTRY DrvTextOut(SURFOBJ *pso, STROBJ *so, FONTOBJ *fo, CLIPOBJ *co, RECTL *extra, RECTL *opaque,

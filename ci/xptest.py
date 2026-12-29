@@ -21,6 +21,13 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+if __package__:
+    from .emutest import overlays
+    from .selection import select_tests
+else:
+    from emutest import overlays
+    from selection import select_tests
+
 VIDEO = "{4D36E968-E325-11CE-BFC1-08002BE10318}"
 SERVICE = r"[\ControlSet001\Services\atim6mp"
 
@@ -79,7 +86,8 @@ class Machine:
         reg.write_text("\n".join(registry(*mode)) + "\n")
         subprocess.run(["hivexregedit", "--merge", hive, reg], check=True)
         shutil.copy(a.driver / "atim6mp.sys", root / "system32/drivers/atim6mp.sys")
-        shutil.copy(a.driver / "atim6xp.dll", root / "system32/atim6xp.dll")
+        # the build that lets XPDD in; the others get what people install
+        shutil.copy(a.driver / ("test" if name.startswith("xp_dd") else "") / "atim6xp.dll", root / "system32/atim6xp.dll")
         shutil.copy(a.run, tree / "XPRUN.EXE")
         for f in a.bench.glob("*.EXE"):
             shutil.copy(f, tree / f.name)
@@ -164,10 +172,12 @@ def test(a, name, mode, lines, want):
     if model:
         print(f"{name}: the model of the chip complains {len(model)} times: {model[0]}")
     for s in [s.split()[-1] for s in log.splitlines() if "LOOK " in s]:
-        why = wrong_pointer(m.dir / f"{s}.ppm", POINTERS[s])
+        why = s in POINTERS and wrong_pointer(m.dir / f"{s}.ppm", POINTERS[s])
         if why:
             print(f"{name}: pointer {s}: {why}")
             ok = False
+    if name.startswith("xp_dd"):
+        ok = overlays(m) and ok
     ran = [s for s in log.splitlines() if "RUN exit" in s]
     ok = (ok and len(ran) == len(lines) and all(s.rstrip().endswith("RUN exit 0") for s in ran) and
           all(w in log for w in want) and "FAIL" not in log and not model)
@@ -175,11 +185,6 @@ def test(a, name, mode, lines, want):
 
 
 def main():
-    if __package__:
-        from .selection import select_tests
-    else:
-        from selection import select_tests
-
     p = argparse.ArgumentParser()
     p.add_argument("--timeout", type=int, default=300, help="seconds for a test")
 
@@ -191,6 +196,8 @@ def main():
          ["1024x768, 32 bpp", "clipped lines: 561", "GDITEST: PASS"]),
         ("xp_rest16", (*wide, 16), ["XPTEST.EXE"], ["1024x768, 16 bpp", "LOOK color", "XPTEST: PASS"]),
         ("xp_rest32", (*small, 32), ["XPTEST.EXE"], ["640x480, 32 bpp", "LOOK alpha", "XPTEST: PASS"]),
+        ("xp_dd16", (*wide, 16), ["XPDD.EXE /N 3000"], ["1024x768, 16 bpp", "XPDD: PASS"]),
+        ("xp_dd32", (*small, 32), ["XPDD.EXE /N 3000"], ["640x480, 32 bpp", "XPDD: PASS"]),
     ]
     a, tests = select_tests(p, tests, ("qemu", "iso", "run", "driver", "bench", "out"))
     a.out.mkdir(parents=True, exist_ok=True)
@@ -203,7 +210,7 @@ def main():
         for name, ok, m in pool.map(lambda t: test(a, *t), tests):
             print(f"\n{'PASS' if ok else 'FAIL'} {name}, {m.seconds:.0f} s")
             log = m.text().splitlines()
-            show = [s for s in log if any(k in s for k in ("RUN ", "TEST: ", "FAIL", "Fatal", "atim6"))]
+            show = [s for s in log if any(k in s for k in ("RUN ", "TEST: ", "XPDD: ", "FAIL", "Fatal", "atim6"))]
             print("\n".join("  " + s for s in (show[-40:] if ok or show else log[-60:])))
             failed += not ok
     shutil.rmtree(a.tree)

@@ -17,24 +17,20 @@ typedef struct {
 /* what DrvRealizeBrush leaves */
 typedef struct { DWORD fg, bg; BYTE bits[8]; } REALIZED;
 
-int in_3d;
-
 /* ------------------------------------------- the registers of the engine */
 
 static BOOL known;                      /* now holds what is in them */
 static struct { DWORD to, from, cntl, fg, bg, bits[2], way; } now;
 
-void registers_lost(void)
-{
-    known = FALSE;
-    in_3d = 0;
-}
+void gdi_registers_lost(void) { known = FALSE; }
 
 #define DOWN_RIGHT  3                   /* DP_CNTL */
 
 static void take(void)
 {
     take_engine();
+    if (in_3d)
+        leave_3d();
     if (known)
         return;
     known = TRUE;

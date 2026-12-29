@@ -1,5 +1,6 @@
 /* ATIM6XP.DLL, DirectDraw: what DXG.SYS asks about the card and its video
- * memory. The work itself is in hal/atim6dd.c and hal/atim6ov.c, which
+ * memory, and what a driver in the kernel has to take care of. The work
+ * itself is in hal/atim6dd.c, hal/atim6ov.c and hal/atim6d3d.c, which
  * Windows 98 has too; drv/dddrv.c describes the card there.
  *
  * Addresses of surfaces are offsets into the video memory here. DXG.SYS
@@ -21,26 +22,80 @@ DWORD milliseconds(void)
     return (DWORD)(t / each);
 }
 
+/* ---------------------------------------------- floats in the kernel */
+
+static void *fpu;                       /* what the program had in the FPU */
+static ULONG fpu_bytes;
+
+static BOOL fpu_room(void)
+{
+    if (!fpu) {
+        fpu_bytes = EngSaveFloatingPointState(NULL, 0);
+        if (fpu_bytes && fpu_bytes <= 4096)
+            fpu = EngAllocMem(FL_ZERO_MEMORY | FL_NONPAGED_MEMORY, fpu_bytes, TAG);
+    }
+    return fpu != NULL;
+}
+
+BOOL fpu_begin(void)
+{
+    if (!fpu)
+        return FALSE;
+    memset(fpu, 0, fpu_bytes);
+    if (!EngSaveFloatingPointState(fpu, fpu_bytes))
+        return FALSE;
+    __asm__ volatile("fninit");         /* no exceptions, whatever the program has set */
+    return TRUE;
+}
+
+void fpu_end(void)
+{
+    EngRestoreFloatingPointState(fpu);
+}
+
+/* ------------------------------------------------ the program's memory */
+
+/* Vertices, commands and textures lie in the program's memory, which can go
+ * away at any time, so that the kernel must be ready for a fault. This is what
+ * other compilers do for __try and __except: an entry in the list at fs:[0]
+ * for the time of the call. When a fault gets to it, it drops the stack of
+ * all that ran since and goes on behind the call. */
+__asm__(".text\n"
+        ".globl _guarded\n"
+        "_guarded:\n"
+        "    pushl %ebp\n"
+        "    movl %esp, %ebp\n"
+        "    pushl %ebx\n"
+        "    pushl %esi\n"
+        "    pushl %edi\n"
+        "    pushl $on_fault\n"
+        "    pushl %fs:0\n"
+        "    movl %esp, %fs:0\n"
+        "    pushl 12(%ebp)\n"
+        "    call *8(%ebp)\n"
+        "    addl $4, %esp\n"
+        "2:  popl %fs:0\n"
+        "    addl $4, %esp\n"
+        "    popl %edi\n"
+        "    popl %esi\n"
+        "    popl %ebx\n"
+        "    popl %ebp\n"
+        "    ret\n"
+        "on_fault:\n"                  /* (the exception, our entry, the CPU's state, ...) */
+        "    movl 4(%esp), %eax\n"
+        "    testl $6, 4(%eax)\n"      /* somebody else drops the stack */
+        "    movl $1, %eax\n"
+        "    jnz 1f\n"
+        "    movl 8(%esp), %esp\n"
+        "    cld\n"
+        "    movl $-1, %eax\n"         /* FAULT */
+        "    jmp 2b\n"
+        "1:  ret\n");
+
 /* ------------------------------------------------------------ surfaces */
 
-static DDPIXELFORMAT display;
-
-const DDPIXELFORMAT *format_of(LPDDRAWI_DDRAWSURFACE_LCL s)
-{
-    const DDPIXELFORMAT *f = &s->lpGbl->ddpfSurface;
-    return f->dwFlags ? f : &display;
-}
-
-DWORD bytes_of(LPDDRAWI_DDRAWSURFACE_LCL s)
-{
-    const DDPIXELFORMAT *f = format_of(s);
-    if (f->dwFlags & DDPF_FOURCC)
-        return yuv_format(f) && yuv_format(f) != PLANAR ? 2 : 0;
-    return f->dwRGBBitCount / 8;
-}
-
 /* DXG.SYS does not know how much memory these take. */
-DWORD WINAPI CreateSurface(LPDDHAL_CREATESURFACEDATA d)
+DWORD yuv_place(LPDDHAL_CREATESURFACEDATA d, VIDEOMEMORY *heap)
 {
     for (DWORD i = 0; i < d->dwSCnt; i++) {
         LPDDRAWI_DDRAWSURFACE_GBL g = d->lplpSList[i]->lpGbl;
@@ -55,30 +110,14 @@ DWORD WINAPI CreateSurface(LPDDHAL_CREATESURFACEDATA d)
         d->lpDDSurfaceDesc->lPitch = g->lPitch;
         d->lpDDSurfaceDesc->dwFlags |= DDSD_PITCH;
     }
-    d->ddRVal = DD_OK;
     return NOTHANDLED;                  /* DXG.SYS takes them from the heap */
 }
-
-DWORD WINAPI DestroySurface(LPDDHAL_DESTROYSURFACEDATA d)
-{
-    overlay_hide(d->lpDDSurface);
-    d->ddRVal = DD_OK;
-    return NOTHANDLED;
-}
-
-/* No Direct3D yet: its half of atim6dd.c's work. */
-void leave_3d(void) { in_3d = 0; }
-void texels_change(void) { }
-BOOL depth_fill(LPDDRAWI_DDRAWSURFACE_LCL z, const RECTL *r, DWORD value) { return FALSE; }
-void blocks_for_lock(LPDDRAWI_DDRAWSURFACE_LCL l, BOOL locked) { }
-BOOL copy_blocks(LPDDRAWI_DDRAWSURFACE_LCL to, const RECTL *d, LPDDRAWI_DDRAWSURFACE_LCL from, const RECTL *s) { return FALSE; }
-BOOL d3d_can_create(LPDDSURFACEDESC s) { return FALSE; }
 
 /* draw.c keeps in mind what it has put into the engine's registers */
 static DWORD WINAPI blt(LPDDHAL_BLTDATA d)
 {
     DWORD r = Blt(d);
-    registers_lost();
+    gdi_registers_lost();
     return r;
 }
 
@@ -113,27 +152,44 @@ static DWORD WINAPI set_exclusive(PDD_SETEXCLUSIVEMODEDATA d)
 
 /* ------------------------------------------------------------- the card */
 
+static BOOL same(const GUID *a, const GUID *b)
+{
+    const DWORD *x = (const DWORD *)a, *y = (const DWORD *)b;
+    return x[0] == y[0] && x[1] == y[1] && x[2] == y[2] && x[3] == y[3];
+}
+
 static DWORD WINAPI driver_info(PDD_GETDRIVERINFODATA d)
 {
     static const GUID nt = { 0x6FE9ECDE, 0xDF89, 0x11D1, { 0x9D, 0xB0, 0x00, 0x60, 0x08, 0x27, 0x71, 0xBA } };
-    DD_NTCALLBACKS cb = { .dwSize = sizeof cb, .dwFlags = DDHAL_NTCB32_SETEXCLUSIVEMODE | DDHAL_NTCB32_FLIPTOGDISURFACE,
-                          .SetExclusiveMode = set_exclusive, .FlipToGDISurface = FlipToGDISurface };
-    const DWORD *a = (const DWORD *)&d->guidInfo, *b = (const DWORD *)&nt;
+    static const GUID private = { 0xFAD16A23, 0x7B66, 0x11D2, { 0x83, 0xD7, 0x00, 0xC0, 0x4F, 0x7C, 0xE5, 0x8C } };
 
-    d->ddRVal = DDERR_CURRENTLYNOTAVAIL;
-    if (a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3]) {
-        d->dwActualSize = sizeof cb;
-        memcpy(d->lpvData, &cb, min(sizeof cb, d->dwExpectedSize));
-        d->ddRVal = DD_OK;
-    }
+    if (same(&d->guidInfo, &nt)) {
+        DD_NTCALLBACKS cb = { .dwSize = sizeof cb, .dwFlags = DDHAL_NTCB32_SETEXCLUSIVEMODE | DDHAL_NTCB32_FLIPTOGDISURFACE,
+                              .SetExclusiveMode = set_exclusive, .FlipToGDISurface = FlipToGDISurface };
+        answer(d, &cb, sizeof cb);
+    } else if (same(&d->guidInfo, &private)) {
+        /* CreateSurface gets all levels of a texture in one call: see there */
+        DD_NTPRIVATEDRIVERCAPS c = { sizeof c, DDHAL_PRIVATECAP_ATOMICSURFACECREATION };
+        answer(d, &c, sizeof c);
+    } else if (fpu)
+        return GetDriverInfo(d);
+    else
+        d->ddRVal = DDERR_CURRENTLYNOTAVAIL;
     return HANDLED;
 }
 
 /* Called twice: for the counts, then with room for the heap and the codes. */
 BOOL APIENTRY DrvGetDirectDrawInfo(DHPDEV dhpdev, DD_HALINFO *h, DWORD *heaps, VIDEOMEMORY *heap, DWORD *codes, DWORD *fourcc)
 {
-    static const DWORD formats[4] = { MAKEFOURCC('Y', 'U', 'Y', '2'), MAKEFOURCC('U', 'Y', 'V', 'Y'),
-                                      MAKEFOURCC('Y', 'V', '1', '2'), MAKEFOURCC('I', 'Y', 'U', 'V') };
+    static const DWORD formats[9] = { MAKEFOURCC('Y', 'U', 'Y', '2'), MAKEFOURCC('U', 'Y', 'V', 'Y'),
+                                      MAKEFOURCC('Y', 'V', '1', '2'), MAKEFOURCC('I', 'Y', 'U', 'V'),
+                                      /* only for textures */
+                                      MAKEFOURCC('D', 'X', 'T', '1'), MAKEFOURCC('D', 'X', 'T', '2'),
+                                      MAKEFOURCC('D', 'X', 'T', '3'), MAKEFOURCC('D', 'X', 'T', '4'),
+                                      MAKEFOURCC('D', 'X', 'T', '5') };
+    const D3DHAL_CALLBACKS *functions;
+    const D3DHAL_GLOBALDRIVERDATA *global = d3d_global(&functions);
+    const DWORD count = fpu_room() ? 9 : 4;
     PDEV *p = (PDEV *)dhpdev;
     const DWORD used = (p->mode.ScreenStride * p->mode.VisScreenHeight + 4095) & ~4095ul;
     const BOOL room = used + 4096 <= m6->vram;
@@ -157,7 +213,6 @@ BOOL APIENTRY DrvGetDirectDrawInfo(DHPDEV dhpdev, DD_HALINFO *h, DWORD *heaps, V
     v->ddpfDisplay.dwRBitMask = p->mode.RedMask;
     v->ddpfDisplay.dwGBitMask = p->mode.GreenMask;
     v->ddpfDisplay.dwBBitMask = p->mode.BlueMask;
-    display = v->ddpfDisplay;
     v->dwOffscreenAlign = v->dwOverlayAlign = v->dwTextureAlign = v->dwZBufferAlign = v->dwAlphaAlign = M6_PITCH;
 
     h->ddCaps.dwSize = sizeof h->ddCaps;
@@ -172,8 +227,18 @@ BOOL APIENTRY DrvGetDirectDrawInfo(DHPDEV dhpdev, DD_HALINFO *h, DWORD *heaps, V
     h->ddCaps.dwMaxVisibleOverlays = 1;
     h->ddCaps.dwMinOverlayStretch = 250;                /* thousandths */
     h->ddCaps.dwMaxOverlayStretch = 16000;
-    h->ddCaps.dwNumFourCCCodes = sizeof formats / sizeof *formats;
+    h->ddCaps.dwNumFourCCCodes = count;
     h->ddCaps.dwVidMemTotal = h->ddCaps.dwVidMemFree = room ? m6->vram - used : 0;
+
+    if (fpu) {
+        h->ddCaps.dwCaps |= DDCAPS_3D | DDCAPS_BLTDEPTHFILL;
+        h->ddCaps.dwCaps2 |= DDCAPS2_WIDESURFACES;
+        h->ddCaps.dwZBufferBitDepths = DDBD_16 | DDBD_32;
+        h->ddCaps.ddsCaps.dwCaps |= DDSCAPS_3DDEVICE | DDSCAPS_TEXTURE | DDSCAPS_ZBUFFER | DDSCAPS_MIPMAP;
+        h->lpD3DGlobalDriverData = (void *)global;
+        h->lpD3DHALCallbacks = (void *)functions;
+        h->dwFlags |= DDHALINFO_GETDRIVERINFO2;         /* DirectX 8's questions too */
+    }
 
     *heaps = room;                                      /* all the memory behind the screen */
     if (heap && room) {
@@ -181,10 +246,11 @@ BOOL APIENTRY DrvGetDirectDrawInfo(DHPDEV dhpdev, DD_HALINFO *h, DWORD *heaps, V
         heap->dwFlags = VIDMEM_ISLINEAR;
         heap->fpStart = used;
         heap->fpEnd = m6->vram - 1;
+        p->heap = heap;                 /* the system goes on to use the list at this address */
     }
-    *codes = sizeof formats / sizeof *formats;
+    *codes = count;
     if (fourcc)
-        memcpy(fourcc, formats, sizeof formats);
+        memcpy(fourcc, formats, count * sizeof *formats);
     return TRUE;
 }
 
@@ -226,4 +292,5 @@ VOID APIENTRY DrvDisableDirectDraw(DHPDEV dhpdev)
 {
     engine_wait();
     overlay_hide(NULL);
+    ((PDEV *)dhpdev)->heap = NULL;
 }

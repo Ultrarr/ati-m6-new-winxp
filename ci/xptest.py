@@ -22,10 +22,10 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 if __package__:
-    from .emutest import overlays
+    from .emutest import overlays, scene_sums
     from .selection import select_tests
 else:
-    from emutest import overlays
+    from emutest import overlays, scene_sums
     from selection import select_tests
 
 VIDEO = "{4D36E968-E325-11CE-BFC1-08002BE10318}"
@@ -86,8 +86,8 @@ class Machine:
         reg.write_text("\n".join(registry(*mode)) + "\n")
         subprocess.run(["hivexregedit", "--merge", hive, reg], check=True)
         shutil.copy(a.driver / "atim6mp.sys", root / "system32/drivers/atim6mp.sys")
-        # the build that lets XPDD in; the others get what people install
-        shutil.copy(a.driver / ("test" if name.startswith("xp_dd") else "") / "atim6xp.dll", root / "system32/atim6xp.dll")
+        # the build that lets XPDD and XPD3D in; the others get what people install
+        shutil.copy(a.driver / ("test" if name.startswith(("xp_dd", "xp_d3d")) else "") / "atim6xp.dll", root / "system32/atim6xp.dll")
         shutil.copy(a.run, tree / "XPRUN.EXE")
         for f in a.bench.glob("*.EXE"):
             shutil.copy(f, tree / f.name)
@@ -178,6 +178,8 @@ def test(a, name, mode, lines, want):
             ok = False
     if name.startswith("xp_dd"):
         ok = overlays(m) and ok
+    if name.startswith("xp_d3d"):
+        ok = scene_sums(m, log) and ok
     ran = [s for s in log.splitlines() if "RUN exit" in s]
     ok = (ok and len(ran) == len(lines) and all(s.rstrip().endswith("RUN exit 0") for s in ran) and
           all(w in log for w in want) and "FAIL" not in log and not model)
@@ -198,6 +200,9 @@ def main():
         ("xp_rest32", (*small, 32), ["XPTEST.EXE"], ["640x480, 32 bpp", "LOOK alpha", "XPTEST: PASS"]),
         ("xp_dd16", (*wide, 16), ["XPDD.EXE /N 3000"], ["1024x768, 16 bpp", "XPDD: PASS"]),
         ("xp_dd32", (*small, 32), ["XPDD.EXE /N 3000"], ["640x480, 32 bpp", "XPDD: PASS"]),
+        ("xp_d3d", (*small, 16), ["XPD3D.EXE"], ["D3DTEST: PASS"]),
+        ("xp_d3d_32", (*small, 32), ["XPD3D.EXE /T"], ["D3DTEST: PASS"]),
+        ("xp_d3d_stencil", (*small, 16), ["XPD3D.EXE /D"], ["D3DTEST: PASS"]),
     ]
     a, tests = select_tests(p, tests, ("qemu", "iso", "run", "driver", "bench", "out"))
     a.out.mkdir(parents=True, exist_ok=True)

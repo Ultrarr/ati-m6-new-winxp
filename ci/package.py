@@ -20,7 +20,7 @@ def main():
     build, bench = ROOT / "driver/build", ROOT / "bench"
     if xp:
         readme, driver = "README-XP.txt", ("atim6xp.inf", "atim6mp.sys", "atim6xp.dll")
-        tests = ("GDITEST", "XPTEST", "DDTEST", "OVTEST")
+        tests = ("GDITEST", "XPTEST", "DDTEST", "OVTEST", "D3DTEST", "D3DOLD", "D3D8TEST", "CUBETEST", "D3BENCH")
     else:
         readme, driver = "README.txt", ("atim6.inf", "atim6.drv", "atim6.vxd", "atim6dd.dll", "atim6gl.dll")
         tests = ("GDITEST", "DDTEST", "D3DTEST", "D3DOLD", "D3BENCH", "OVTEST", "CUBETEST", "D3D8TEST",

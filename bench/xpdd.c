@@ -112,7 +112,7 @@ static BOOL start(void)
 {
     if (ASK(.op = DDT_START) != DD_OK)
         return FALSE;
-    check(!t.out[5] && t.out[0] == 1 && t.out[3] == 4 && t.out[2] > t.out[1], "the description of the card");
+    check(!t.out[5] && t.out[0] == 1 && t.out[3] == 9 && t.out[2] > t.out[1], "the description of the card");
     say("%dx%d, %d bpp, heap %lx to %lx", W, H, bpp, t.out[1], t.out[2]);
     s[0].at = 0;
     s[0].w = (DWORD)W;
@@ -268,8 +268,8 @@ static void drawing(int count)
     check(!t.handled, "a copy with XOR is not for the driver");
     ASK(.op = DDT_CREATE, .a = 9, .b = DDSCAPS_OFFSCREENPLAIN, .from = { 0, 0, 64, 64 }, .key = bpp == 16 ? 32 : 16);
     check(t.result == DDERR_INVALIDPIXELFORMAT, "a surface with another format");
-    ASK(.op = DDT_CREATE, .a = 9, .b = DDSCAPS_TEXTURE, .from = { 0, 0, 64, 64 });
-    check(t.result == DDERR_INVALIDPIXELFORMAT, "a texture, before there is Direct3D");
+    ASK(.op = DDT_CREATE, .a = 9, .b = DDSCAPS_TEXTURE, .from = { 0, 0, 64, 64 }, .key = 24);
+    check(t.result == DDERR_INVALIDPIXELFORMAT, "a texture with 24 bits");
     check(DONE(.op = DDT_BLT_STATUS, .a = 1, .flags = DDGBS_ISBLTDONE), "GetBltStatus");
     free(copy);
 }

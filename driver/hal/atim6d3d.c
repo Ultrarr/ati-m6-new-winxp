@@ -1,5 +1,7 @@
-/* ATIM6DD.DLL, Direct3D: a DirectX 7 style driver (DrawPrimitives2 and
- * surface handles) for the 3D engine of the R100 family.
+/* ATIM6DD.DLL and, on Windows XP, ATIM6XP.DLL: Direct3D, a DirectX 7 style
+ * driver (DrawPrimitives2 and surface handles) for the 3D engine of the R100
+ * family. On Windows XP all this runs in the kernel; xp/ddraw.c stands between
+ * the system and what floats or reads the program's memory here.
  *
  * The runtime transforms and clips. A call of DrawPrimitives2 brings a list
  * of commands: states are only noted, the registers that differ are written
@@ -12,10 +14,10 @@
  * SPDX-License-Identifier: MIT */
 #include <initguid.h>
 #include "m6hal.h"
-#include <d3dhal.h>
 #include "m6glhal.h"
 
 /* missing in MinGW's headers */
+#ifndef ATIM6XP
 struct _DDHAL_CREATESURFACEEXDATA {
     DWORD dwFlags;
     LPDDRAWI_DIRECTDRAW_LCL lpDDLcl;
@@ -27,6 +29,7 @@ struct _DDHAL_DESTROYDDLOCALDATA {
     LPDDRAWI_DIRECTDRAW_LCL pDDLcl;
     HRESULT ddRVal;
 };
+#endif
 struct _D3DHAL_VALIDATETEXTURESTAGESTATEDATA {
     ULONG_PTR dwhContext;
     DWORD dwFlags;
@@ -170,6 +173,7 @@ enum { POINT_LIST = 1, LINES, LINE_STRIP, TRIANGLES, FAN, STRIP };
 #define LEVELS 12                       /* 2048 to 1 */
 #define UNITS 3
 
+#ifndef ATIM6XP         /* there they are in xp/disp.c */
 void *memset(void *d, int c, size_t n)
 {
     BYTE *p = d;
@@ -185,6 +189,7 @@ void *memcpy(void *d, const void *s, size_t n)
     __asm__ volatile("rep movsb" : "+D"(p), "+S"(s), "+c"(w) : : "memory");
     return d;
 }
+#endif
 
 /* ------------------------------------------------------------ formats */
 
@@ -305,21 +310,32 @@ static const FORMAT *find_format(const DDPIXELFORMAT *p)
     return NULL;
 }
 
-static DDPIXELFORMAT screen;
+static DDPIXELFORMAT desktop;
 
 const DDPIXELFORMAT *format_of(LPDDRAWI_DDRAWSURFACE_LCL s)
 {
-    if (s->dwFlags & DDRAWISURF_HASPIXELFORMAT)
+    if (HAS_FORMAT(s))
         return plain(&s->lpGbl->ddpfSurface);
-    if (screen.dwRGBBitCount != m6->bpp) {
-        screen.dwSize = sizeof screen;
-        screen.dwFlags = DDPF_RGB | (m6->bpp == 8 ? DDPF_PALETTEINDEXED8 : 0);
-        screen.dwRGBBitCount = m6->bpp;
-        screen.dwRBitMask = m6->bpp == 16 ? 0xF800 : 0xFF0000;
-        screen.dwGBitMask = m6->bpp == 16 ? 0x07E0 : 0x00FF00;
-        screen.dwBBitMask = m6->bpp == 16 ? 0x001F : 0x0000FF;
+    if (desktop.dwRGBBitCount != m6->bpp) {
+        desktop.dwSize = sizeof desktop;
+        desktop.dwFlags = DDPF_RGB | (m6->bpp == 8 ? DDPF_PALETTEINDEXED8 : 0);
+        desktop.dwRGBBitCount = m6->bpp;
+        desktop.dwRBitMask = m6->bpp == 16 ? 0xF800 : 0xFF0000;
+        desktop.dwGBitMask = m6->bpp == 16 ? 0x07E0 : 0x00FF00;
+        desktop.dwBBitMask = m6->bpp == 16 ? 0x001F : 0x0000FF;
     }
-    return &screen;
+    return &desktop;
+}
+
+/* Where the CPU finds a surface: Windows XP gives the place in the video
+ * memory, or an address when it is not there. */
+static BYTE *pixels_of(LPDDRAWI_DDRAWSURFACE_LCL l)
+{
+#ifdef ATIM6XP
+    if (!(l->ddsCaps.dwCaps & DDSCAPS_SYSTEMMEMORY))
+        return (BYTE *)m6->fb_lin + l->lpGbl->fpVidMem;
+#endif
+    return (BYTE *)l->lpGbl->fpVidMem;
 }
 
 /* the chip's number for a format it can draw to, or 0 */
@@ -389,7 +405,8 @@ typedef struct {
     BYTE format;                /* in texture_formats, + 1 */
     DWORD ofs;                  /* from the start of the video memory */
     /* What DirectX 8 needs of surfaces in system memory: on Windows 98 their
-     * LCLs are gone when CreateSurfaceEx returns. */
+     * LCLs are gone when CreateSurfaceEx returns. On Windows XP they may be
+     * with any interface: lcl is NULL. */
     const BYTE *at;
     LONG pitch;
     WORD w, h;
@@ -486,16 +503,16 @@ static void describe(SURF *s, LPDDRAWI_DDRAWSURFACE_LCL l)
     const FORMAT *f = find_format(format_of(l));
     DWORD w = l->lpGbl->wWidth, h = l->lpGbl->wHeight, end;
 
-    s->lcl = l;
+    s->lcl = SYSTEM_LCL_STAYS || !(l->ddsCaps.dwCaps & DDSCAPS_SYSTEMMEMORY) ? l : NULL;
     s->chip = s->levels = 0;
-    s->at = (const BYTE *)l->lpGbl->fpVidMem;
+    s->at = l->lpGbl->fpVidMem || !(l->ddsCaps.dwCaps & DDSCAPS_SYSTEMMEMORY) ? pixels_of(l) : NULL;    /* Windows XP: it is gone */
     s->pitch = l->lpGbl->lPitch;
     s->w = l->lpGbl->wWidth;
     s->h = l->lpGbl->wHeight;
     s->format = f ? (BYTE)(f - texture_formats + 1) : 0;
     s->below = handle_of(next_level(l));
     s->cube = (caps2_of(l) & DDSCAPS2_CUBEMAP) != 0;
-    if (!f || !(l->ddsCaps.dwCaps & DDSCAPS_TEXTURE) || !w || !h || w > 2048 || h > 2048)
+    if (!f || !s->lcl || !(l->ddsCaps.dwCaps & DDSCAPS_TEXTURE) || !w || !h || w > 2048 || h > 2048)
         return;
     s->odd = (w & (w - 1) || h & (h - 1)) != 0;
     if (s->odd && (s->cube || in_blocks(f)))
@@ -504,13 +521,13 @@ static void describe(SURF *s, LPDDRAWI_DDRAWSURFACE_LCL l)
     s->lh = (BYTE)log2_of(h);
     s->alpha = f->a != 0;
     s->black = s->alpha && !f->r && !f->fourcc;
-    s->ofs = end = l->lpGbl->fpVidMem - m6->fb_lin;
+    s->ofs = end = l->lpGbl->fpVidMem - VIDMEM_BASE;
     if (end & 31)
         return;
     for (; l && s->levels < LEVELS; l = next_level(l), w = w > 1 ? w / 2 : 1, h = h > 1 ? h / 2 : 1) {
         LPDDRAWI_DDRAWSURFACE_GBL g = l->lpGbl;
         if (g->wWidth != w || g->wHeight != h || (!in_blocks(f) && (DWORD)g->lPitch != row_of(w, f)) ||
-            g->fpVidMem - m6->fb_lin != end || end >= m6->vram)
+            g->fpVidMem - VIDMEM_BASE != end || end >= m6->vram)
             break;
         end += rows_of(h, f) * row_of(w, f);
         s->levels++;
@@ -566,14 +583,13 @@ DWORD WINAPI CreateSurface(LPDDHAL_CREATESURFACEDATA d)
     ALIGNMENT a = { depth ? 4096 : 32, depth ? 4096 : 32, { 0, 0 } };
     const FORMAT *f = depth ? NULL : find_format(format_of(l));
     DWORD bytes = bytes_of(l), all = 0;
-    LPVIDMEM heap = &d->lpDD->vmiData.pvmList[0];
+    LPVIDMEM heap = HEAP(d->lpDD);
+    LONG unused;
     FLATPTR p;
 
     d->ddRVal = DD_OK;
-    if (!(caps & (DDSCAPS_TEXTURE | DDSCAPS_SYSTEMMEMORY)) && yuv_format(format_of(l))) {
-        yuv_place(d, heap);
-        return HANDLED;
-    }
+    if (!(caps & (DDSCAPS_TEXTURE | DDSCAPS_SYSTEMMEMORY)) && yuv_format(format_of(l)))
+        return yuv_place(d, heap);
     if (!(caps & (DDSCAPS_TEXTURE | DDSCAPS_ZBUFFER)) ||
         caps & (DDSCAPS_SYSTEMMEMORY | DDSCAPS_PRIMARYSURFACE | DDSCAPS_FLIP) || (depth ? !bytes : !f))
         return NOTHANDLED;
@@ -582,7 +598,7 @@ DWORD WINAPI CreateSurface(LPDDHAL_CREATESURFACEDATA d)
         g->lPitch = depth ? (LONG)(((g->wWidth + 63) & ~63u) * bytes) : (LONG)row_of(g->wWidth, f);
         all += (DWORD)g->lPitch * (depth ? (g->wHeight + 15) & ~15u : rows_of(g->wHeight, f));
     }
-    p = HeapVidMemAllocAligned(heap, all, 1, &a, NULL);
+    p = heap ? HeapVidMemAllocAligned(heap, all, 1, &a, &unused) : 0;
     if (!p) {
         d->ddRVal = DDERR_OUTOFVIDEOMEMORY;
         return HANDLED;
@@ -590,7 +606,12 @@ DWORD WINAPI CreateSurface(LPDDHAL_CREATESURFACEDATA d)
     for (DWORD i = 0, at = p; i < d->dwSCnt; i++) {
         LPDDRAWI_DDRAWSURFACE_GBL g = d->lplpSList[i]->lpGbl;
         g->fpVidMem = at;
+#ifdef ATIM6XP
+        g->lpVidMemHeap = NULL;         /* DestroySurface() frees it, nobody else */
+        g->fpHeapOffset = at;
+#else
         g->lpVidMemHeap = heap->lpHeap;
+#endif
         g->dwReserved1 = i ? 1 : p;
         at += (DWORD)g->lPitch * (depth ? g->wHeight : rows_of(g->wHeight, f));
         /* DirectDraw wants the size of a compressed one here */
@@ -628,7 +649,7 @@ static DWORD next_id;
 
 static BOOL drawable(LPDDRAWI_DDRAWSURFACE_LCL l)
 {
-    return l && target_format(format_of(l)) && l->lpGbl->fpVidMem - m6->fb_lin < m6->vram;
+    return l && target_format(format_of(l)) && l->lpGbl->fpVidMem - VIDMEM_BASE < m6->vram;
 }
 
 static DWORD WINAPI ContextCreate(LPD3DHAL_CONTEXTCREATEDATA d)
@@ -731,7 +752,7 @@ void blocks_for_lock(LPDDRAWI_DDRAWSURFACE_LCL l, BOOL locked)
     LPDDRAWI_DDRAWSURFACE_GBL g = l->lpGbl;
     const FORMAT *f = compressed(l);
     DWORD tight, row, rows;
-    BYTE *p = (BYTE *)g->fpVidMem;
+    BYTE *p = pixels_of(l);
 
     if (!f || !g->dwReserved1 || !!l->dwReserved1 == !!locked)
         return;
@@ -763,8 +784,8 @@ BOOL copy_blocks(LPDDRAWI_DDRAWSURFACE_LCL to, const RECTL *d, LPDDRAWI_DDRAWSUR
         return FALSE;
     ra = row_of(from->lpGbl->wWidth, f);
     rb = row_of(to->lpGbl->wWidth, f);
-    a = (const BYTE *)from->lpGbl->fpVidMem + (DWORD)s->top / 4 * ra + (DWORD)s->left / 4 * block;
-    b = (BYTE *)to->lpGbl->fpVidMem + (DWORD)d->top / 4 * rb + (DWORD)d->left / 4 * block;
+    a = pixels_of(from) + (DWORD)s->top / 4 * ra + (DWORD)s->left / 4 * block;
+    b = pixels_of(to) + (DWORD)d->top / 4 * rb + (DWORD)d->left / 4 * block;
     submit();
     engine_wait();
     for (DWORD n = rows_of((DWORD)(d->bottom - d->top), f); n; n--, a += ra, b += rb)
@@ -775,12 +796,12 @@ BOOL copy_blocks(LPDDRAWI_DDRAWSURFACE_LCL to, const RECTL *d, LPDDRAWI_DDRAWSUR
 DWORD WINAPI DestroySurface(LPDDHAL_DESTROYSURFACEDATA d)
 {
     LPDDRAWI_DDRAWSURFACE_LCL l = d->lpDDSurface;
-    DWORD pid = GetCurrentProcessId();
+    const DWORD pid = GetCurrentProcessId();
 
     overlay_hide(l);
     for (int i = 0; i < CONTEXTS; i++) {
         CONTEXT3D *c = &contexts[i];
-        if (c->id && c->pid == pid && (c->rt == l || c->zb == l)) {
+        if (c->id && OF_PROCESS(c->pid, pid) && (c->rt == l || c->zb == l)) {
             if (c->rt == l)
                 c->rt = NULL;
             if (c->zb == l)
@@ -792,7 +813,7 @@ DWORD WINAPI DestroySurface(LPDDHAL_DESTROYSURFACEDATA d)
     /* the handle may be gone already */
     if (l->ddsCaps.dwCaps & (DDSCAPS_TEXTURE | DDSCAPS_ZBUFFER | DDSCAPS_3DDEVICE))
         for (int i = 0; i < PAGES; i++)
-            if (pages[i].dd && pages[i].pid == pid)
+            if (pages[i].dd && OF_PROCESS(pages[i].pid, pid))
                 for (int n = 0; n < 256; n++)
                     if (surfs[i][n].lcl == l) {
                         surfs[i][n].lcl = NULL;
@@ -802,8 +823,8 @@ DWORD WINAPI DestroySurface(LPDDHAL_DESTROYSURFACEDATA d)
     d->ddRVal = DD_OK;
     if (!l->lpGbl->dwReserved1)
         return NOTHANDLED;      /* DDRAW frees the memory */
-    if (l->lpGbl->dwReserved1 != 1)
-        VidMemFree(d->lpDD->vmiData.pvmList[0].lpHeap, l->lpGbl->dwReserved1);
+    if (l->lpGbl->dwReserved1 != 1 && HEAP(d->lpDD))
+        VidMemFree(HEAP(d->lpDD)->lpHeap, l->lpGbl->dwReserved1);
     l->lpGbl->dwReserved1 = 0;
     return HANDLED;
 }
@@ -861,6 +882,9 @@ static inline void set(int n, DWORD v)
 void registers_lost(void)
 {
     memset(known, 0, sizeof known);
+#ifdef ATIM6XP
+    gdi_registers_lost();
+#endif
     in_3d = 0;
     owner = NULL;
 }
@@ -1058,7 +1082,7 @@ static void place_cube(int unit, const SURF *t)
     set(CUBE + unit * CUBE_REGS, (DWORD)t->lw * 0x11111111u);
     for (int i = 0; i < FACES; i++) {
         LPDDRAWI_DDRAWSURFACE_LCL l = t->lcl ? face_of(t->lcl, i) : NULL;
-        const DWORD at = card + (l ? l->lpGbl->fpVidMem - m6->fb_lin : t->ofs);    /* a program may leave some out */
+        const DWORD at = card + (l ? l->lpGbl->fpVidMem - VIDMEM_BASE : t->ofs);    /* a program may leave some out */
         set(i < FACES - 1 ? CUBE + unit * CUBE_REGS + 1 + i : UNIT + unit * UNIT_REGS + TXOFFSET, at);
     }
 }
@@ -1366,7 +1390,7 @@ static void pixels(const CONTEXT3D *c)
                             rs[D3DRENDERSTATE_STENCILWRITEMASK] << 24);
         }
         if (rb & (RB_Z | RB_STENCIL)) {
-            set(ZOFFSET, card + (z->fpVidMem - m6->fb_lin));
+            set(ZOFFSET, card + (z->fpVidMem - VIDMEM_BASE));
             set(ZPITCH, (DWORD)z->lPitch / bytes_of(c->zb));
             set(ZSTENCIL, zs);
         }
@@ -1448,15 +1472,15 @@ static BOOL prepare(CONTEXT3D *c)
     at_target = g->fpVidMem;
     at_depth = z ? z->fpVidMem : 0;
     pf = format_of(c->rt);
-    set(TARGET, card + (g->fpVidMem - m6->fb_lin));
+    set(TARGET, card + (g->fpVidMem - VIDMEM_BASE));
     set(TPITCH, (DWORD)g->lPitch / (pf->dwRGBBitCount / 8));
     set(PLANE_BITS, writes(rs[COLOR_WRITES], pf));
     rb |= RB_FORMAT(target_format(pf));
 
     x0 = c->vx > 0 ? c->vx : 0;
     y0 = c->vy > 0 ? c->vy : 0;
-    x1 = c->vx + c->vw < g->wWidth ? c->vx + c->vw : g->wWidth;
-    y1 = c->vy + c->vh < g->wHeight ? c->vy + c->vh : g->wHeight;
+    x1 = c->vx + c->vw < (int)g->wWidth ? c->vx + c->vw : (int)g->wWidth;
+    y1 = c->vy + c->vh < (int)g->wHeight ? c->vy + c->vh : (int)g->wHeight;
     vs.nothing = x0 >= x1 || y0 >= y1;
     if (!vs.nothing) {
         set(CORNER, (DWORD)y0 << 16 | (DWORD)x0);
@@ -1833,19 +1857,19 @@ static void paint(LPDDRAWI_DDRAWSURFACE_LCL rt, DWORD color, LPDDRAWI_DDRAWSURFA
     owner = NULL;                       /* not the registers of any context */
     if (rt) {
         const DDPIXELFORMAT *pf = format_of(rt);
-        set(TARGET, card + (g->fpVidMem - m6->fb_lin));
+        set(TARGET, card + (g->fpVidMem - VIDMEM_BASE));
         set(TPITCH, (DWORD)g->lPitch / (pf->dwRGBBitCount / 8));
         set(PLANE_BITS, 0xFFFFFFFF);
         rb |= RB_FORMAT(target_format(pf));
     } else {                            /* some target there must be; it is not changed */
-        set(TARGET, card + (g->fpVidMem - m6->fb_lin));
+        set(TARGET, card + (g->fpVidMem - VIDMEM_BASE));
         set(TPITCH, (DWORD)g->lPitch / bytes_of(zb));
         set(PLANE_BITS, 0);
         rb |= RB_FORMAT(bytes_of(zb) == 4 ? 6 : 4);
     }
     if (zb && what & (D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL)) {
         const BOOL deep = bytes_of(zb) == 4;
-        set(ZOFFSET, card + (zb->lpGbl->fpVidMem - m6->fb_lin));
+        set(ZOFFSET, card + (zb->lpGbl->fpVidMem - VIDMEM_BASE));
         set(ZPITCH, (DWORD)zb->lpGbl->lPitch / (deep ? 4 : 2));
         set(ZSTENCIL, (deep ? ZS_Z24 : 0) | ZS_Z_TEST(7) | (what & D3DCLEAR_ZBUFFER ? ZS_Z_WRITE : 0) | ZS_S_TEST(7) |
                       ZS_FAIL(2) | ZS_PASS(2) | ZS_ZFAIL(2));
@@ -1886,12 +1910,13 @@ BOOL depth_fill(LPDDRAWI_DDRAWSURFACE_LCL z, const RECTL *r, DWORD value)
 {
     const DDPIXELFORMAT *p = format_of(z);
     const RECT rect = { r->left, r->top, r->right, r->bottom };
+    if ((p->dwZBufferBitDepth != 16 && p->dwZBufferBitDepth != 32) || !fpu_begin())
+        return FALSE;
     if (p->dwZBufferBitDepth == 16)
         paint(NULL, 0, z, D3DCLEAR_ZBUFFER, (float)(value & 0xFFFF) / 65535.0f, 0, &rect, 1);
-    else if (p->dwZBufferBitDepth == 32)
-        paint(NULL, 0, z, D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL, (float)(value & 0xFFFFFF) / 16777215.0f, value >> 24, &rect, 1);
     else
-        return FALSE;
+        paint(NULL, 0, z, D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL, (float)(value & 0xFFFFFF) / 16777215.0f, value >> 24, &rect, 1);
+    fpu_end();
     return TRUE;
 }
 
@@ -1933,13 +1958,14 @@ static void clear(CONTEXT3D *c, const D3DHAL_DP2CLEAR *p, DWORD n)
         leave_3d();
     for (; n; n--, r++) {
         int x0 = r->left > 0 ? r->left : 0, y0 = r->top > 0 ? r->top : 0;
-        int x1 = r->right < g->wWidth ? r->right : g->wWidth, y1 = r->bottom < g->wHeight ? r->bottom : g->wHeight;
+        int x1 = r->right < (int)g->wWidth ? r->right : (int)g->wWidth, y1 = r->bottom < (int)g->wHeight ? r->bottom : (int)g->wHeight;
         fill(to, pf->dwRGBBitCount / 8, color, dx + x0, y0, x1 - x0, y1 - y0);
     }
 }
 
-/* A level that texels are read from: by its LCL, or in DirectX 8 by what
- * CreateSurfaceEx saw. */
+/* A level that texels are read from: by its LCL, or in DirectX 8 and on
+ * Windows XP by what CreateSurfaceEx saw. */
+#define BY_COPY(c) (!SYSTEM_LCL_STAYS || (c)->dx8)
 typedef struct {
     LPDDRAWI_DDRAWSURFACE_LCL lcl;
     const SURF *copy;
@@ -1964,7 +1990,7 @@ static BOOL from_surface(SOURCE *s)
     }
     if (!s->lcl)
         return FALSE;
-    s->at = (const BYTE *)s->lcl->lpGbl->fpVidMem;
+    s->at = pixels_of(s->lcl);
     s->pitch = s->lcl->lpGbl->lPitch;
     s->w = s->lcl->lpGbl->wWidth;
     s->f = compressed(s->lcl);
@@ -1996,19 +2022,19 @@ static void load_levels(const CONTEXT3D *c, LPDDRAWI_DDRAWSURFACE_LCL dl, SOURCE
         const BYTE *from;
         if (s.f != f || (!f && s.bytes != bytes))
             break;
-        if (x + w > dg->wWidth)
-            w = dg->wWidth - x;
-        if (y + h > dg->wHeight)
-            h = dg->wHeight - y;
+        if (x + w > (int)dg->wWidth)
+            w = (int)dg->wWidth - x;
+        if (y + h > (int)dg->wHeight)
+            h = (int)dg->wHeight - y;
         if (w > 0 && h > 0 && f) {          /* whole blocks, in system memory one behind the other */
             const DWORD block = f->bits * 2, tight = tight_row(s.w, f), row = row_of(dg->wWidth, f);
             const DWORD part = tight_row((DWORD)w + (x & 3), f);
-            to = (BYTE *)dg->fpVidMem + (DWORD)y / 4 * row + (DWORD)x / 4 * block;
+            to = pixels_of(dl) + (DWORD)y / 4 * row + (DWORD)x / 4 * block;
             from = s.at + (DWORD)r.top / 4 * tight + (DWORD)r.left / 4 * block;
             for (DWORD n = rows_of((DWORD)h + (y & 3), f); n; n--, to += row, from += tight)
                 memcpy(to, from, part);
         } else if (w > 0 && h > 0) {
-            to = (BYTE *)dg->fpVidMem + y * dg->lPitch + x * (int)bytes;
+            to = pixels_of(dl) + y * dg->lPitch + x * (int)bytes;
             from = s.at + r.top * s.pitch + r.left * (int)bytes;
             if (dg->lPitch == s.pitch && w * (int)bytes == dg->lPitch)
                 memcpy(to, from, (DWORD)(h * dg->lPitch));
@@ -2041,18 +2067,18 @@ static void load_texture(CONTEXT3D *c, const D3DHAL_DP2TEXBLT *p)
     SURF *d = p->dwDDDestSurface ? find_surf(c->dd, c->pid, p->dwDDDestSurface) : NULL;
     SURF *s = d ? find_surf(c->dd, c->pid, p->dwDDSrcSurface) : NULL;
 
-    if (!d || !s || !d->lcl || (!s->lcl && !c->dx8))
+    if (!d || !s || !d->lcl || (!s->lcl && !BY_COPY(c)))
         return;
     submit();
     engine_wait();                      /* it may still draw with the old texels */
     texels_changed = 1;
     if (!d->cube || !(p->dwFlags & DDSCAPS2_CUBEMAP_ALLFACES)) {
-        load_levels(c, d->lcl, c->dx8 ? (SOURCE){ .copy = s } : (SOURCE){ .lcl = s->lcl }, p->rSrc, p->pDest.x, p->pDest.y);
+        load_levels(c, d->lcl, BY_COPY(c) ? (SOURCE){ .copy = s } : (SOURCE){ .lcl = s->lcl }, p->rSrc, p->pDest.x, p->pDest.y);
         return;
     }
     for (int i = 0; i < FACES; i++)
         if (p->dwFlags & DDSCAPS2_CUBEMAP_POSITIVEX << i)
-            load_levels(c, face_of(d->lcl, i), c->dx8 ? (SOURCE){ .copy = face_copy(c, p->dwDDSrcSurface, s->w, i) }
+            load_levels(c, face_of(d->lcl, i), BY_COPY(c) ? (SOURCE){ .copy = face_copy(c, p->dwDDSrcSurface, s->w, i) }
                                                       : (SOURCE){ .lcl = face_of(s->lcl, i) }, p->rSrc, p->pDest.x, p->pDest.y);
 }
 
@@ -2170,9 +2196,13 @@ static DWORD draw(LPD3DHAL_DRAWPRIMITIVES2DATA d)
     DWORD size = vertex_size(d);
     DWORD i, n, type = d->dwVertexType;
 
-    if (d->dwFlags & D3DHALDP2_USERMEMVERTICES)
+    if (d->dwFlags & D3DHALDP2_USERMEMVERTICES) {
         v = (const BYTE *)d->lpVertices + d->dwVertexOffset;
-    else
+        if (!MAY_BE_USERS(v)) {
+            d->ddrval = DDERR_INVALIDPARAMS;
+            return HANDLED;
+        }
+    } else
         v = d->lpDDVertex ? (const BYTE *)d->lpDDVertex->lpGbl->fpVidMem + d->dwVertexOffset : NULL;
     d->dwErrorOffset = 0;
     d->ddrval = DD_OK;
@@ -2467,8 +2497,24 @@ static DWORD draw(LPD3DHAL_DRAWPRIMITIVES2DATA d)
 
 static DWORD WINAPI DrawPrimitives2(LPD3DHAL_DRAWPRIMITIVES2DATA d)
 {
-    DWORD r = draw(d);
+    DWORD r;
+#ifdef ATIM6XP
+    if (!fpu_begin()) {
+        d->ddrval = DDERR_OUTOFMEMORY;
+        return HANDLED;
+    }
+    r = guarded(draw, d);
+    if (r == FAULT) {                   /* in the program's memory */
+        owner = NULL;                   /* the registers are as far as it got */
+        d->ddrval = DDERR_INVALIDPARAMS;
+        r = HANDLED;
+    }
     submit();
+    fpu_end();
+#else
+    r = draw(d);
+    submit();
+#endif
     return r;
 }
 
@@ -2613,7 +2659,7 @@ static BOOL format8(DWORD i, DDPIXELFORMAT *p)
     return TRUE;
 }
 
-static void answer(LPDDHAL_GETDRIVERINFODATA d, const void *data, DWORD size)
+void answer(LPDDHAL_GETDRIVERINFODATA d, const void *data, DWORD size)
 {
     d->dwActualSize = size;
     memcpy(d->lpvData, data, size < d->dwExpectedSize ? size : d->dwExpectedSize);
@@ -2628,14 +2674,16 @@ static BOOL is(const GUID *a, const GUID *b)
 
 /* DDRAW of Windows 98 takes no driver with D3DDEVCAPS_DRAWPRIMITIVES2EX that
  * lacks this, and then does without all of its DirectDraw. */
+#ifndef ATIM6XP
 struct _DDHAL_GETDRIVERSTATEDATA { DWORD dwFlags, dwhContext, *lpdwStates, dwLength; HRESULT ddRVal; };
+#endif
 static DWORD WINAPI GetDriverState(LPDDHAL_GETDRIVERSTATEDATA d)
 {
     d->ddRVal = DDERR_UNSUPPORTED;
     return HANDLED;
 }
 
-static DWORD WINAPI GetDriverInfo(LPDDHAL_GETDRIVERINFODATA d)
+DWORD WINAPI GetDriverInfo(LPDDHAL_GETDRIVERINFODATA d)
 {
     d->ddRVal = DDERR_CURRENTLYNOTAVAIL;
     if (is(&d->guidInfo, &GUID_D3DCallbacks3)) {
@@ -2671,8 +2719,11 @@ static DWORD WINAPI GetDriverInfo(LPDDHAL_GETDRIVERINFODATA d)
         const INFO2 q = *(const INFO2 *)d->lpvData;
         if (q.dwType == INFO2_CAPS8) {
             CAPS8 c;
+            if (!fpu_begin())
+                return HANDLED;
             caps8(&c);
             answer(d, &c, sizeof c);
+            fpu_end();
         } else if (q.dwType == INFO2_FORMAT_COUNT) {
             struct { INFO2 q; DWORD n, reserved; } c = { q, NFORMATS + NDEPTHS, 0 };
             answer(d, &c, sizeof c);
@@ -2703,11 +2754,8 @@ static DWORD WINAPI GetDriverInfo(LPDDHAL_GETDRIVERINFODATA d)
     return HANDLED;
 }
 
-void d3d_init(M6CB32 *cb)
+const D3DHAL_GLOBALDRIVERDATA *d3d_global(const D3DHAL_CALLBACKS **functions)
 {
-    in_3d = 0;
-    owner = NULL;
-    texels_change();
     for (DWORD i = 0; i < NOLD; i++) {
         const FORMAT *f = &texture_formats[i];
         DDSURFACEDESC *s = &formats[i];
@@ -2735,9 +2783,20 @@ void d3d_init(M6CB32 *cb)
     callbacks.ContextCreate = ContextCreate;
     callbacks.ContextDestroy = ContextDestroy;
     callbacks.ContextDestroyAll = ContextDestroyAll;
+    *functions = &callbacks;
+    return &global;
+}
+
+#ifndef ATIM6XP
+void d3d_init(M6CB32 *cb)
+{
+    const D3DHAL_CALLBACKS *functions;
+    in_3d = 0;
+    owner = NULL;
+    texels_change();
     cb->GetDriverInfo = (DWORD)GetDriverInfo;
-    cb->d3d_global = (DWORD)&global;
-    cb->d3d_callbacks = (DWORD)&callbacks;
+    cb->d3d_global = (DWORD)d3d_global(&functions);
+    cb->d3d_callbacks = (DWORD)functions;
 }
 
 /* ------------------------------------------------------------- OpenGL */
@@ -2757,3 +2816,4 @@ const M6GLHAL *WINAPI OpenGLCalls(DWORD version)
     static const M6GLHAL calls = { create_for_opengl, ContextDestroy, DrawPrimitives2, CreateSurfaceEx, wait_for_chip };
     return version == M6GLHAL_VERSION && m6 ? &calls : NULL;
 }
+#endif

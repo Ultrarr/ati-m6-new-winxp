@@ -1,5 +1,5 @@
-/* The way into ATIM6XP.DLL's DirectDraw part for bench/xpdd.c, on systems
- * whose own DirectDraw does not call the driver: ReactOS 0.4.15. It does what
+/* The way into ATIM6XP.DLL's DirectDraw and Direct3D parts for bench/xpdd.c
+ * and bench/xpd3d.h, on systems whose own DirectDraw does not call the driver: ReactOS 0.4.15. It does what
  * DXG.SYS does around the calls. It believes all that the program says, so it
  * is only in the test build (build/test/atim6xp.dll).
  * SPDX-License-Identifier: MIT */
@@ -67,6 +67,8 @@ static void create(DDT *t)
     s.dwHeight = (DWORD)t->from.bottom;
     s.ddsCaps.dwCaps = t->b;
     s.ddpfPixelFormat = hal.vmiData.ddpfDisplay;
+    if (t->color || t->key)
+        s.dwFlags |= DDSD_PIXELFORMAT;
     if (t->color) {
         s.ddpfPixelFormat.dwFlags = DDPF_FOURCC;
         s.ddpfPixelFormat.dwFourCC = t->color;
@@ -111,12 +113,267 @@ static void create(DDT *t)
         break;                                                                  \
     }
 
+/* ---------------------------------------------------- the video memory */
+
+/* What HeapVidMemAllocAligned() does: ReactOS's needs its DXG.SYS. The blocks
+ * by their addresses; the first is where the heap begins. */
+#define BLOCKS 4000
+static struct { DWORD at, end; } blocks[BLOCKS];
+static int nblocks;
+
+FLATPTR WINAPI test_alloc(LPVIDMEM h, DWORD w, DWORD rows, ALIGNMENT *a, LPLONG pitch)
+{
+    DWORD from = h->fpStart;
+    int i;
+
+    if (nblocks == BLOCKS)
+        return 0;
+    for (i = 0; ; i++) {
+        const DWORD at = (from + a->start - 1) / a->start * a->start, end = i < nblocks ? blocks[i].at : h->fpEnd + 1;
+        if (at + w * rows <= end) {
+            for (int k = nblocks++; k > i; k--)
+                blocks[k] = blocks[k - 1];
+            blocks[i].at = at;
+            blocks[i].end = at + w * rows;
+            return at;
+        }
+        if (i == nblocks)
+            return 0;
+        from = blocks[i].end;
+    }
+}
+
+void WINAPI test_free(LPVMEMHEAP h, FLATPTR p)
+{
+    int i = 0;
+    while (i < nblocks && blocks[i].at != p)
+        i++;
+    if (i == nblocks)
+        return;
+    for (nblocks--; i < nblocks; i++)
+        blocks[i] = blocks[i + 1];
+}
+
+/* ------------------------------------------------------------ Direct3D */
+
+typedef struct {
+    DD_SURFACE_LOCAL lcl;
+    DD_SURFACE_GLOBAL gbl;
+    DD_SURFACE_MORE more;
+    DD_ATTACHLIST next;
+} SURFACE3D;
+static SURFACE3D *surfaces;
+static DD_DIRECTDRAW_LOCAL local;
+static const D3DHAL_CALLBACKS *context_calls;
+static D3DHAL_CALLBACKS3 draw_calls;
+static DDHAL_DDMISCELLANEOUS2CALLBACKS surface_calls;
+
+/* what the system asks for with a GUID; its first number is enough here */
+static BOOL question(PDEV *p, DWORD first, DWORD second, DWORD third, DWORD fourth, void *to, DWORD bytes)
+{
+    DD_GETDRIVERINFODATA i = { .dhpdev = p, .dwSize = sizeof i, .dwExpectedSize = bytes, .lpvData = to };
+    DWORD *g = (DWORD *)&i.guidInfo;
+    g[0] = first, g[1] = second, g[2] = third, g[3] = fourth;
+    return hal.GetDriverInfo(&i) == HANDLED && i.ddRVal == DD_OK && i.dwActualSize == bytes;
+}
+#define STEREO 0xF828169C, 0x11D2A8E8, 0xA000F2A1, 0xF6EA83C9
+
+static void start3d(PDEV *p, DDT3D *t)
+{
+    const D3DHAL_GLOBALDRIVERDATA *g = hal.lpD3DGlobalDriverData;
+    D3DHAL_D3DEXTENDEDCAPS c;
+    struct { DWORD n; DDPIXELFORMAT f[3]; } z;
+    DWORD caps[53] = { 0, 0xFFFFFFFF, 1, sizeof caps }, formats[6] = { 0, 0xFFFFFFFF, 2, sizeof formats }, atomic[2];
+    DWORD bad = 0;
+
+    if (!surfaces)
+        surfaces = EngAllocMem(FL_ZERO_MEMORY, DDT_SURFACES3D * sizeof *surfaces, TAG);
+    context_calls = hal.lpD3DHALCallbacks;
+    if (!surfaces || !g || !context_calls || g->dwSize != sizeof *g || context_calls->dwSize != sizeof *context_calls ||
+        !(hal.ddCaps.dwCaps & DDCAPS_3D))
+        bad |= 1;
+    if (!question(p, 0xDDF41230, 0x11D0EC0A, 0xAA00B6A9, 0x3E99C000, &draw_calls, sizeof draw_calls) || !draw_calls.DrawPrimitives2)
+        bad |= 2;
+    if (!question(p, 0x406B2F00, 0x11D13E5A, 0xAA0040B6, 0x6AF9A100, &surface_calls, sizeof surface_calls) || !surface_calls.CreateSurfaceEx)
+        bad |= 4;
+    if (!question(p, 0x7DE41F80, 0x11D09D93, 0xA000AB89, 0x294105C9, &c, sizeof c))
+        bad |= 8;
+    if (!question(p, 0x93869880, 0x11D136CF, 0xAA001B9B, 0xAEB8BB00, &z, sizeof z) || z.n != 3)
+        bad |= 16;
+    if (!question(p, STEREO, caps, sizeof caps))
+        bad |= 32;
+    if (!question(p, STEREO, formats, sizeof formats))
+        bad |= 64;
+    if (!question(p, 0xFAD16A23, 0x11D27B66, 0xC000D783, 0x8CE57C4F, atomic, sizeof atomic) || !(atomic[1] & 1))
+        bad |= 128;
+    local.lpGbl = &dd;
+    nblocks = 0;
+    if (surfaces)
+        memset(surfaces, 0, DDT_SURFACES3D * sizeof *surfaces);
+    t->out[0] = g ? g->dwNumTextureFormats : 0;
+    t->out[1] = c.dwTextureOpCaps;
+    t->out[2] = caps[36];
+    t->out[3] = formats[4];
+    t->out[4] = bad;
+    t->handled = HANDLED;
+    t->result = bad ? DDERR_GENERIC : DD_OK;
+}
+
+static void create3d(DDT3D *t)
+{
+    const BOOL system = (t->caps & DDSCAPS_SYSTEMMEMORY) != 0;
+    PDD_SURFACE_LOCAL list[DDT_LEVELS];
+    DDSURFACEDESC s = { .dwSize = sizeof s, .dwFlags = DDSD_CAPS | DDSD_WIDTH | DDSD_HEIGHT | DDSD_PIXELFORMAT,
+                        .dwWidth = t->width, .dwHeight = t->height, .ddsCaps = { t->caps }, .ddpfPixelFormat = t->format };
+    DD_CANCREATESURFACEDATA can = { .lpDD = &dd, .lpDDSurfaceDesc = &s, .bIsDifferentPixelFormat = TRUE };
+    DD_CREATESURFACEDATA d = { .lpDD = &dd, .lpDDSurfaceDesc = &s, .lplpSList = list, .dwSCnt = t->levels };
+    DD_CREATESURFACEEXDATA ex = { .lpDDLcl = &local, .lpDDSLcl = &surfaces[t->a].lcl };
+    DWORD at = t->memory;
+
+    t->handled = HANDLED;
+    t->result = DD_OK;
+    if (!system && (dd_callbacks.CanCreateSurface(&can) != HANDLED || (t->result = can.ddRVal) != DD_OK))
+        return;
+    for (DWORD i = 0; i < t->levels; i++) {
+        SURFACE3D *q = &surfaces[t->a + i];
+        memset(q, 0, sizeof *q);
+        list[i] = &q->lcl;
+        q->lcl.lpGbl = &q->gbl;
+        q->lcl.lpSurfMore = &q->more;
+        q->lcl.ddsCaps.dwCaps = t->caps;
+        q->more.dwSurfaceHandle = t->a + i + 1;
+        q->more.ddsCapsEx.dwCaps2 = t->caps2;
+        q->gbl.ddpfSurface = t->format;
+        q->gbl.wWidth = t->width >> i ? t->width >> i : 1;
+        q->gbl.wHeight = t->height >> i ? t->height >> i : 1;
+        if (i + 1 < t->levels) {
+            q->next.lpAttached = &surfaces[t->a + i + 1].lcl;
+            q->lcl.lpAttachList = &q->next;
+        }
+        if (system) {
+            q->gbl.fpVidMem = at;
+            q->gbl.lPitch = (LONG)t->pitch[i];
+            /* of compressed ones that is the size of the level */
+            at += (t->format.dwFourCC & 0xFFFFFF) == MAKEFOURCC('D', 'X', 'T', 0) ? t->pitch[i] : t->pitch[i] * q->gbl.wHeight;
+        }
+    }
+    if (!system) {
+        t->handled = dd_callbacks.CreateSurface(&d);
+        t->result = d.ddRVal;
+        if (t->result != DD_OK)
+            return;
+        if (t->handled == NOTHANDLED) {         /* the target: DXG.SYS places it */
+            DD_SURFACE_GLOBAL *g = &surfaces[t->a].gbl;
+            ALIGNMENT a = { hal.vmiData.dwOffscreenAlign, hal.vmiData.dwOffscreenAlign, { 0, 0 } };
+            g->lPitch = (LONG)((g->wWidth * t->format.dwRGBBitCount / 8 + a.pitch - 1) & ~(a.pitch - 1));
+            g->fpVidMem = test_alloc(&heap, (DWORD)g->lPitch, g->wHeight, &a, NULL);
+            g->fpHeapOffset = g->fpVidMem;
+            if (t->levels != 1 || !g->fpVidMem) {
+                t->result = DDERR_OUTOFVIDEOMEMORY;
+                return;
+            }
+        }
+    }
+    surface_calls.CreateSurfaceEx(&ex);
+    t->result = ex.ddRVal;
+    for (DWORD i = 0; i < t->levels; i++) {
+        t->out[i] = surfaces[t->a + i].gbl.fpVidMem;
+        t->pitch[i] = (DWORD)surfaces[t->a + i].gbl.lPitch;
+    }
+}
+
+static void destroy3d(DDT3D *t)
+{
+    for (DWORD i = 0; i < t->levels; i++) {
+        SURFACE3D *q = &surfaces[t->a + i];
+        DD_DESTROYSURFACEDATA d = { .lpDD = &dd, .lpDDSurface = &q->lcl };
+        const FLATPTR at = q->gbl.fpVidMem;
+        if (q->lcl.ddsCaps.dwCaps & DDSCAPS_SYSTEMMEMORY) {     /* a surface without memory: forget the handle */
+            DD_CREATESURFACEEXDATA ex = { .lpDDLcl = &local, .lpDDSLcl = &q->lcl };
+            q->gbl.fpVidMem = 0;
+            q->lcl.lpAttachList = NULL;
+            surface_calls.CreateSurfaceEx(&ex);
+        } else if (dd_surface_callbacks.DestroySurface(&d) == NOTHANDLED)
+            test_free(NULL, at);
+        t->result = DD_OK;
+    }
+    t->handled = HANDLED;
+}
+
+static BOOL escape3d(PDEV *p, DDT3D *t)
+{
+    SURFACE3D *a, *b;
+
+    if (t->op == DDT3D_START) {
+        start3d(p, t);
+        return TRUE;
+    }
+    if (!surfaces || t->levels > DDT_LEVELS || t->b >= DDT_SURFACES3D ||
+        (t->op != DDT3D_DRAW && t->op != DDT3D_CLOSE && t->a + t->levels > DDT_SURFACES3D))
+        return FALSE;
+    a = &surfaces[t->a];
+    b = &surfaces[t->b];
+    switch (t->op) {
+    case DDT3D_CREATE:
+        create3d(t);
+        break;
+    case DDT3D_DESTROY:
+        destroy3d(t);
+        break;
+    case DDT3D_LOCK:
+        CALL(DD_LOCKDATA, dd_surface_callbacks.Lock, .lpDDSurface = &a->lcl, .dwFlags = t->flags)
+    case DDT3D_UNLOCK:
+        CALL(DD_UNLOCKDATA, dd_surface_callbacks.Unlock, .lpDDSurface = &a->lcl)
+    case DDT3D_FILL:
+        CALL(DD_BLTDATA, dd_surface_callbacks.Blt, .lpDDDestSurface = &a->lcl, .rDest = t->r, .dwFlags = t->flags,
+             .bltFX = { .dwSize = sizeof(DDBLTFX), .dwFillColor = t->color })
+    case DDT3D_KEY:
+        a->lcl.dwFlags |= DDRAWISURF_HASCKEYSRCBLT;
+        a->lcl.ddckCKSrcBlt.dwColorSpaceLowValue = a->lcl.ddckCKSrcBlt.dwColorSpaceHighValue = t->color;
+        t->handled = HANDLED;
+        t->result = DD_OK;
+        break;
+    case DDT3D_OPEN: {
+        D3DHAL_CONTEXTCREATEDATA d = { .lpDDLcl = &local, .lpDDSLcl = &a->lcl, .lpDDSZLcl = t->b ? &b->lcl : NULL,
+                                       .dwPID = (DWORD)(ULONG_PTR)EngGetCurrentProcessId(), .dwhContext = t->flags };
+        t->handled = context_calls->ContextCreate(&d);
+        t->result = d.ddrval;
+        t->out[0] = d.dwhContext;
+        break;
+    }
+    case DDT3D_CLOSE: {
+        D3DHAL_CONTEXTDESTROYDATA d = { .dwhContext = t->a };
+        t->handled = context_calls->ContextDestroy(&d);
+        t->result = d.ddrval;
+        break;
+    }
+    case DDT3D_DRAW: {
+        D3DHAL_DRAWPRIMITIVES2DATA d = { .dwhContext = t->a, .dwFlags = D3DHALDP2_USERMEMVERTICES, .dwVertexType = t->fvf,
+            .lpDDCommands = &b->lcl, .dwCommandLength = t->bytes, .lpVertices = (void *)t->vertices, .dwVertexLength = t->count,
+            .lpdwRStates = (DWORD *)t->states };
+        d.dwVertexSize = t->width;              /* its place is ddrval's */
+        t->handled = draw_calls.DrawPrimitives2(&d);
+        t->result = d.ddrval;
+        t->out[0] = d.dwErrorOffset;
+        break;
+    }
+    default:
+        return FALSE;
+    }
+    return TRUE;
+}
+
 ULONG APIENTRY DrvEscape(SURFOBJ *pso, ULONG number, ULONG in_bytes, PVOID in, ULONG to_bytes, PVOID to)
 {
     PDEV *p = screen(pso);
     DDT *t = to;
     DD_SURFACE_LOCAL *a, *b;
 
+    if (number == DDT_ESCAPE3D && p && dd.dhpdev && in_bytes >= sizeof(DDT3D) && to_bytes >= sizeof(DDT3D)) {
+        if (in != to)
+            memcpy(to, in, sizeof(DDT3D));
+        return escape3d(p, to);
+    }
     if (number != DDT_ESCAPE || !p || in_bytes < sizeof *t || to_bytes < sizeof *t)
         return 0;
     if (in != to)

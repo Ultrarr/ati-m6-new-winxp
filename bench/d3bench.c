@@ -73,7 +73,7 @@ static void say(const char *fmt, ...)
         FlushFileBuffers(log_file);
     }
     for (const char *p = b; *p; p++)
-        if (*p != '\r')
+        if (*p != '\r' && GetVersion() & 0x80000000)      /* Windows XP keeps programs from ports */
             __asm__ volatile("outb %0, $0xe9" : : "a"(*p));
 }
 

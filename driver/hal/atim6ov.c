@@ -88,7 +88,7 @@ BOOL yuv_can_create(LPDDSURFACEDESC s)
 #ifndef ATIM6XP                          /* there GDI does it, xp/ddraw.c */
 /* DDRAW does not know how much memory these take, and win98rw's asks the
  * driver to place the pages of an overlay itself. */
-void yuv_place(LPDDHAL_CREATESURFACEDATA d, LPVIDMEM heap)
+DWORD yuv_place(LPDDHAL_CREATESURFACEDATA d, LPVIDMEM heap)
 {
     ALIGNMENT a = { 64, 64, { 0, 0 } };
 
@@ -105,7 +105,7 @@ void yuv_place(LPDDHAL_CREATESURFACEDATA d, LPVIDMEM heap)
                 g->fpVidMem = g->dwReserved1 = 0;
             }
             d->ddRVal = DDERR_OUTOFVIDEOMEMORY;
-            return;
+            return HANDLED;
         }
         g->lPitch = (LONG)pitch;
         g->fpVidMem = g->dwReserved1 = p;
@@ -114,6 +114,7 @@ void yuv_place(LPDDHAL_CREATESURFACEDATA d, LPVIDMEM heap)
     }
     d->lpDDSurfaceDesc->lPitch = d->lplpSList[0]->lpGbl->lPitch;
     d->lpDDSurfaceDesc->dwFlags |= DDSD_PITCH;
+    return HANDLED;
 }
 #endif
 

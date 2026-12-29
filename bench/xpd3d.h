@@ -480,6 +480,37 @@ static const char *x_buffers(void)
     return wrong;
 }
 
+/* Palettes mean nothing to the driver, but it must find the command after
+ * their colours. These, read as commands, draw lines from vertices that are
+ * not there (Rock Raiders). */
+static const char *x_palettes(void)
+{
+    struct { float x, y, z, rhw; DWORD c; } v[4] = { { 100, 0, .5f, 1, 0xFFFFFFFF }, { 200, 0, .5f, 1, 0xFFFFFFFF },
+                                                     { 100, 100, .5f, 1, 0xFFFFFFFF }, { 200, 100, .5f, 1, 0xFFFFFFFF } };
+    DWORD *p;
+    x_Clear(NULL, 0, NULL, D3DCLEAR_TARGET, 0, 1, 0);
+    p = xcommand(D3DDP2OP_SETPALETTE, 1, sizeof(D3DHAL_DP2SETPALETTE));
+    p[0] = 1, p[1] = 0, p[2] = 1;
+    p = xcommand(D3DDP2OP_UPDATEPALETTE, 2, 2 * 8 + (256 + 16) * 4);
+    for (int k = 0; k < 2; k++) {
+        const DWORD count = k ? 16 : 256;
+        *p++ = (DWORD)k + 1;
+        *p++ = count << 16;
+        *p++ = 0x00101110;
+        for (DWORD i = 1; i < count; i++)
+            *p++ = 0x00F7F7F7 - (i << 16 | i << 8 | i);
+    }
+    x_SetTexture(NULL, 0, NULL);
+    x_SetTextureStageState(NULL, 0, D3DTSS_COLOROP, D3DTOP_SELECTARG2);
+    x_SetTextureStageState(NULL, 1, D3DTSS_COLOROP, D3DTOP_DISABLE);
+    x_SetRenderState(NULL, D3DRENDERSTATE_ALPHABLENDENABLE, FALSE);
+    x_SetRenderState(NULL, D3DRENDERSTATE_ZENABLE, FALSE);
+    x_Draw(D3DPT_TRIANGLESTRIP, D3DFVF_XYZRHW | D3DFVF_DIFFUSE, v, 4, NULL, 0);
+    if (FAILED(xflush()))
+        return "commands after a palette";
+    return (xpixel(60, 50) & 0xFFFFFF) || !(xpixel(150, 50) & 0xFFFFFF) ? "the picture after a palette" : NULL;
+}
+
 /* How older programs clear a depth buffer; the driver needs floats for it. */
 static const char *x_depth_fill(void)
 {

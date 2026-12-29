@@ -1028,6 +1028,8 @@ static HRESULT run(void)
     first = sum();
     wrong = x_buffers();
     if (!wrong)
+        wrong = x_palettes();
+    if (!wrong)
         wrong = x_depth_fill();
     if (!wrong)
         wrong = x_gdi();

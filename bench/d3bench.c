@@ -147,6 +147,15 @@ static HRESULT surface(DWORD caps, DWORD caps2, DWORD w, DWORD h, DWORD bits, DW
         d.dwFlags |= DDSD_BACKBUFFERCOUNT;
         d.dwBackBufferCount = backs;
     }
+    if (dd4) {
+        IDirectDrawSurface4 *s;
+        HRESULT hr = IDirectDraw4_CreateSurface(dd4, &d, &s, NULL);
+        if (SUCCEEDED(hr)) {
+            hr = IDirectDrawSurface4_QueryInterface(s, &IID_IDirectDrawSurface7, (void **)out);
+            IDirectDrawSurface4_Release(s);
+        }
+        return hr;
+    }
     return IDirectDraw7_CreateSurface(dd7, &d, out, NULL);
 }
 
@@ -162,15 +171,31 @@ static HRESULT fill7(int n, DWORD seed)
     return IDirectDrawSurface7_Unlock(tex7[n], NULL);
 }
 
-static HRESULT open67(HWND w)
+/* On Windows 98 an object of DirectDrawCreateEx knows no Direct3D but that of
+ * DirectX 7, and one of DirectDrawCreate all the others. */
+static HRESULT create6(void)
+{
+    HRESULT (WINAPI *create)(GUID *, IDirectDraw **, IUnknown *) = (void *)GetProcAddress(ddraw, "DirectDrawCreate");
+    IDirectDraw *dd;
+    if (!create)
+        return E_NOTIMPL;
+    TRY(create(NULL, &dd, NULL));
+    HRESULT hr = IDirectDraw_QueryInterface(dd, &IID_IDirectDraw4, (void **)&dd4);
+    if (SUCCEEDED(hr))
+        hr = IDirectDraw_QueryInterface(dd, &IID_IDirectDraw7, (void **)&dd7);
+    IDirectDraw_Release(dd);
+    return hr;
+}
+
+static HRESULT open67(HWND w, BOOL old)
 {
     HRESULT (WINAPI *create)(GUID *, void **, REFIID, IUnknown *);
     DDSCAPS2 caps;
     ddraw = LoadLibraryA("DDRAW.DLL");
     create = (void *)GetProcAddress(ddraw, "DirectDrawCreateEx");
-    if (!create)
+    if (!old && !create)
         return E_NOTIMPL;
-    TRY(create(NULL, (void **)&dd7, &IID_IDirectDraw7, NULL));
+    TRY(old ? create6() : create(NULL, (void **)&dd7, &IID_IDirectDraw7, NULL));
     TRY(IDirectDraw7_SetCooperativeLevel(dd7, w, DDSCL_EXCLUSIVE | DDSCL_FULLSCREEN | DDSCL_FPUSETUP));
     TRY(IDirectDraw7_SetDisplayMode(dd7, W, H, 16, 0, 0));
     TRY(surface(DDSCAPS_PRIMARYSURFACE | DDSCAPS_FLIP | DDSCAPS_COMPLEX | DDSCAPS_3DDEVICE, 0, 0, 0, 0, 0, 1, &front));
@@ -188,7 +213,7 @@ static HRESULT open67(HWND w)
 
 static HRESULT open7(HWND w)
 {
-    TRY(open67(w));
+    TRY(open67(w, FALSE));
     TRY(IDirectDraw7_QueryInterface(dd7, &IID_IDirect3D7, (void **)&d3d7));
     TRY(IDirect3D7_CreateDevice(d3d7, &IID_IDirect3DHALDevice, back, &dev7));
     D3DVIEWPORT7 vp = { 0, 0, W, H, 0, 1 };
@@ -199,8 +224,7 @@ static HRESULT open7(HWND w)
 static HRESULT open6(HWND w)
 {
     IDirectDrawSurface4 *b4;
-    TRY(open67(w));
-    TRY(IDirectDraw7_QueryInterface(dd7, &IID_IDirectDraw4, (void **)&dd4));
+    TRY(open67(w, TRUE));
     TRY(IDirectDraw4_QueryInterface(dd4, &IID_IDirect3D3, (void **)&d3d3));
     TRY(IDirectDrawSurface7_QueryInterface(back, &IID_IDirectDrawSurface4, (void **)&b4));
     HRESULT hr = IDirect3D3_CreateDevice(d3d3, &IID_IDirect3DHALDevice, b4, &dev3, NULL);

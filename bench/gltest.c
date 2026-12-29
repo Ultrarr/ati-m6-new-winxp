@@ -1356,6 +1356,79 @@ static void s_names(void)
     glDeleteTextures(N, n);
     ERR(0);
 }
+static void s_thin(void)
+{
+    /* a fan of thin triangles: the texture has to go through them unbent */
+    BYTE t[32 * 3];
+    GLuint n;
+    for (int i = 0; i < 32; i++)
+        t[3 * i] = t[3 * i + 1] = t[3 * i + 2] = i < 16 ? 0 : 255;
+    glEnable(GL_TEXTURE_2D);
+    glGenTextures(1, &n);
+    glBindTexture(GL_TEXTURE_2D, n);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, 32, 1, 0, GL_RGB, GL_UNSIGNED_BYTE, t);
+    glBegin(GL_TRIANGLE_FAN);
+    glTexCoord2f(0, 0); glVertex2f(0, 10);
+    for (int i = 0; i <= 220; i++) {
+        const float x = 1.1f * (float)i;
+        glTexCoord2f(x / 32, 0); glVertex2f(x, 110);
+    }
+    glEnd();
+    for (int y = 50; y < 110; y += 10)
+        for (int x = 8; x < (y - 12) * 242 / 100; x += 16) {
+            int v = x / 16 % 2 * 255;
+            see(x, y, v, v, v, "a stripe across thin triangles");
+        }
+    glDeleteTextures(1, &n);
+    ERR(0);
+}
+static GLuint indexed(const BYTE *t)
+{
+    GLuint n;
+    glGenTextures(1, &n);
+    glBindTexture(GL_TEXTURE_2D, n);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_COLOR_INDEX8_EXT, 8, 8, 0, GL_COLOR_INDEX, GL_UNSIGNED_BYTE, t);
+    return n;
+}
+static void s_shared(void)
+{
+    /* Half-Life loads the shared palette and never enables it */
+    PFNGLCOLORTABLEEXTPROC ColorTable = (PFNGLCOLORTABLEEXTPROC)wglGetProcAddress("glColorTableEXT");
+    BYTE pal[256 * 3], own[256 * 3], t[64];
+    GLuint n, m;
+    if (!has("GL_EXT_shared_texture_palette") || !ColorTable) {
+        say("%s: not offered", scene);
+        return;
+    }
+    for (int i = 0; i < 256; i++) {
+        pal[3 * i] = 255, pal[3 * i + 1] = 128, pal[3 * i + 2] = 0;
+        own[3 * i] = 0, own[3 * i + 1] = 0, own[3 * i + 2] = 255;
+    }
+    for (int i = 0; i < 64; i++)
+        t[i] = (BYTE)(i * 4);
+    glEnable(GL_TEXTURE_2D);
+    ColorTable(GL_SHARED_TEXTURE_PALETTE_EXT, GL_RGB, 256, GL_RGB, GL_UNSIGNED_BYTE, pal);
+    n = indexed(t);
+    quad(0, 0, 32, 32, 0);
+    see(16, 16, 255, 128, 0, "the shared palette, not enabled");
+    m = indexed(t);
+    ColorTable(GL_TEXTURE_2D, GL_RGB, 256, GL_RGB, GL_UNSIGNED_BYTE, own);
+    quad(40, 0, 72, 32, 0);
+    see(56, 16, 0, 0, 255, "a palette of its own");
+    glEnable(GL_SHARED_TEXTURE_PALETTE_EXT);
+    quad(80, 0, 112, 32, 0);
+    see(96, 16, 255, 128, 0, "the shared one instead, enabled");
+    glDisable(GL_SHARED_TEXTURE_PALETTE_EXT);
+    quad(120, 0, 152, 32, 0);
+    see(136, 16, 0, 0, 255, "its own again");
+    glDeleteTextures(1, &n);
+    glDeleteTextures(1, &m);
+    ERR(0);
+}
 static void s_mask(void)
 {
     glEnable(GL_DEPTH_TEST);
@@ -2195,7 +2268,8 @@ static const struct { const char *name; void (*f)(void); } scenes[] = {
     { "selection", s_select }, { "texgen", s_texgen }, { "binding", s_binding }, { "palette", s_palette }, { "long primitives", s_long }, { "many textures", s_many },
     { "masks", s_mask }, { "swap", s_swap }, { "floor", s_floor }, { "dark", s_dark }, { "passes", s_passes },
     { "combine", s_combine }, { "q", s_q }, { "reflection", s_reflect }, { "cube maps", s_cube }, { "DXT", s_dxt }, { "wrapping", s_wrap },
-    { "stencil", s_stencil }, { "polygon offset", s_offset }, { "colour masks", s_colour_masks }, { "sizes", s_sizes }, { "anisotropy", s_aniso }, { "texture names", s_names } };
+    { "stencil", s_stencil }, { "polygon offset", s_offset }, { "colour masks", s_colour_masks }, { "sizes", s_sizes }, { "anisotropy", s_aniso }, { "texture names", s_names },
+    { "thin triangles", s_thin }, { "shared palette", s_shared } };
 
 static void save(int n)
 {

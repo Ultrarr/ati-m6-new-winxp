@@ -309,7 +309,7 @@ void from_format(int format, BYTE *c, const BYTE *from, int n, const TEX *t)
         case F_L8: c[0] = c[1] = c[2] = *from++; c[3] = 255; break;
         case F_A8: c[0] = c[1] = c[2] = c[3] = *from++; break;
         case F_A8L8: c[0] = c[1] = c[2] = (BYTE)*w; c[3] = (BYTE)(*w >> 8); w++; break;
-        case F_P8: CopyMemory(c, (gc->s.on[E_SHARED_PALETTE] ? gc->pal : t->pal)[*from++], 4); break;
+        case F_P8: CopyMemory(c, (shared_palette(t) ? gc->pal : t->pal)[*from++], 4); break;
         }
 }
 

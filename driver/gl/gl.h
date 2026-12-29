@@ -305,6 +305,9 @@ typedef struct TEX {
     DWORD handle, used;
     struct TEX *older, *newer;          /* those with surfaces */
 } TEX;
+/* where a texture's colours are from. Half-Life loads the shared palette and
+ * never enables it: textures without one of their own get it all the same. */
+static inline BOOL shared_palette(const TEX *t) { return gc->s.on[E_SHARED_PALETTE] || (!t->npal && gc->npal); }
 
 struct LISTS {
     int refs;

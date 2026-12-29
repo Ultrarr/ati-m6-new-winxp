@@ -12,6 +12,7 @@ screen stay in --out.
 """
 import argparse
 import os
+import re
 import shutil
 import signal
 import socket
@@ -178,6 +179,17 @@ def overlays(m):
     return ok
 
 
+def scene_sums(m, log):
+    """Keep the HAL pictures comparable even when software rasterizers differ."""
+    rows = re.findall(r"^D3DTEST: (?:ok|FAIL) (\w+): [^\r\n]*, sum ([\da-fA-F]{8})\r?$", log, re.M)
+    sums = dict(rows)
+    (m.dir / "sums.txt").write_text("".join(f"{scene} {value.lower()}\n" for scene, value in sorted(sums.items())))
+    if len(rows) != 92 or len(sums) != len(rows):
+        print(f"{m.name}: got {len(rows)} picture sums for {len(sums)} distinct scenes, expected 92 of each")
+        return False
+    return True
+
+
 def test(a, base, name, lines, want, timeout):
     m = Machine(a, name, base.disk)
     for f in BENCH_FILES:
@@ -185,8 +197,13 @@ def test(a, base, name, lines, want, timeout):
     m.put(lines, "/RUN.CMD")
     ok = m.run("RUN done", timeout)
     log = m.text()
+    if not any(s.startswith("gdi: display driver ") and "atim6.drv," in s.lower() for s in log.splitlines()):
+        print(f"{name}: win98rw did not activate ATIM6.DRV")
+        ok = False
     ran = [s for s in log.splitlines() if s.startswith("RUN exit")]
     ok = ok and ran == ["RUN exit 0"] * len(lines) and all(w in log for w in want) and "FAIL" not in log
+    if name.startswith("d3dtest"):
+        ok = scene_sums(m, log) and ok
     if name == "d3bench":
         ok = pictures(log) and ok
     if name.startswith("overlay"):
@@ -195,18 +212,19 @@ def test(a, base, name, lines, want, timeout):
 
 
 def main():
-    p = argparse.ArgumentParser()
-    for o in ("qemu", "image", "runner", "driver", "bench", "out"):
-        p.add_argument("--" + o, type=Path, required=True)
-    p.add_argument("--only", help="names of tests, with commas between them")
-    a = p.parse_args()
+    if __package__:
+        from .selection import select_tests
+    else:
+        from selection import select_tests
 
-    base = install(a)
+    p = argparse.ArgumentParser()
     tests = [
         ("ddtest16", [r"C:\DDTEST.EXE /B 16 /N 3000"], ["DDTEST: PASS, 16 bpp"], 300),
         ("ddtest32", [r"C:\DDTEST.EXE /B 32 /N 3000"], ["DDTEST: PASS, 32 bpp"], 300),
-        ("gditest16", [r"C:\GDITEST.EXE /B 16 /N 3000 /T 30"], ["16 bpp", "GDITEST: PASS"], 300),
-        ("gditest32", [r"C:\GDITEST.EXE /B 32 /N 3000 /T 0"], ["32 bpp", "GDITEST: PASS"], 300),
+        ("gditest16", [r"C:\GDITEST.EXE /B 16 /L", r"C:\GDITEST.EXE /B 16 /N 3000 /T 30"],
+         ["16 bpp", "clipped lines: 561", "GDITEST: PASS"], 300),
+        ("gditest32", [r"C:\GDITEST.EXE /B 32 /L", r"C:\GDITEST.EXE /B 32 /N 3000 /T 0"],
+         ["32 bpp", "clipped lines: 561", "GDITEST: PASS"], 300),
         ("gdibitmap16", [r"C:\GDITEST.EXE /B 16 /M /N 3000 /T 0"], ["the bitmap was in video memory", "GDITEST: PASS"], 300),
         ("gdiddraw", [r"C:\GDITEST.EXE /B 16 /D /N 8000 /T 0"], ["GDITEST: PASS"], 300),
         ("d3dtest", [r"C:\D3DTEST.EXE"], ["D3DTEST: PASS"], 420),
@@ -225,8 +243,8 @@ def main():
          ["DOSVGA: PASS", "DDTEST: PASS"], 180),
         ("haltest", [r"C:\TESTS\HALTEST.EXE /T"], ["checks: PASS"], 600),
     ]
-    if a.only:
-        tests = [t for t in tests if t[0] in a.only.split(",")]
+    a, tests = select_tests(p, tests, ("qemu", "image", "runner", "driver", "bench", "out"))
+    base = install(a)
     failed = 0
     with ThreadPoolExecutor(min(len(tests), os.cpu_count() or 1)) as pool:
         for name, ok, m in pool.map(lambda t: test(a, base, *t), tests):

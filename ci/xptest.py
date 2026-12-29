@@ -85,9 +85,11 @@ class Machine:
             shutil.copy(f, tree / f.name)
         (tree / "RUN.CMD").write_bytes("".join(s + "\r\n" for s in lines).encode("ascii"))
         ini = (tree / "freeldr.ini").read_text()
+        # ReactOS 0.4.16 combines setup and live boot on one disc.
+        debug = "LiveImg_Debug" if "[LiveImg_Debug]" in ini else "LiveCD_Debug"
         (tree / "freeldr.ini").unlink()
         (tree / "freeldr.ini").write_text("\n".join(
-            "DefaultOS=LiveCD_Debug" if s.startswith("DefaultOS=") else "TimeOut=0" if s.startswith("TimeOut=") else s
+            "DefaultOS=" + debug if s.startswith("DefaultOS=") else "TimeOut=0" if s.startswith("TimeOut=") else s
             for s in ini.splitlines()) + "\n")
         self.iso = self.dir / "cd.iso"
         subprocess.run(["genisoimage", "-quiet", "-o", self.iso, "-iso-level", "4", "-V", "ReactOS", "-b",
@@ -173,28 +175,29 @@ def test(a, name, mode, lines, want):
 
 
 def main():
-    p = argparse.ArgumentParser()
-    for o in ("qemu", "iso", "run", "driver", "bench", "out"):
-        p.add_argument("--" + o, type=Path, required=True)
-    p.add_argument("--only", help="names of tests, with commas between them")
-    p.add_argument("--timeout", type=int, default=300, help="seconds for a test")
-    a = p.parse_args()
+    if __package__:
+        from .selection import select_tests
+    else:
+        from selection import select_tests
 
+    p = argparse.ArgumentParser()
+    p.add_argument("--timeout", type=int, default=300, help="seconds for a test")
+
+    small, wide = (640, 480), (1024, 768)
+    tests = [
+        ("xp_gdi16", (*wide, 16), ["GDITEST.EXE /L", "GDITEST.EXE /N 3000 /T 30"],
+         ["1024x768, 16 bpp", "clipped lines: 561", "GDITEST: PASS"]),
+        ("xp_gdi32", (*wide, 32), ["GDITEST.EXE /L", "GDITEST.EXE /N 400 /E 1 /T 0"],
+         ["1024x768, 32 bpp", "clipped lines: 561", "GDITEST: PASS"]),
+        ("xp_rest16", (*wide, 16), ["XPTEST.EXE"], ["1024x768, 16 bpp", "LOOK color", "XPTEST: PASS"]),
+        ("xp_rest32", (*small, 32), ["XPTEST.EXE"], ["640x480, 32 bpp", "LOOK alpha", "XPTEST: PASS"]),
+    ]
+    a, tests = select_tests(p, tests, ("qemu", "iso", "run", "driver", "bench", "out"))
     a.out.mkdir(parents=True, exist_ok=True)
     a.tree = a.out / "tree"
     shutil.rmtree(a.tree, ignore_errors=True)
     subprocess.run(["7z", "x", "-y", f"-o{a.tree}", a.iso], check=True, stdout=subprocess.DEVNULL)
     shutil.rmtree(a.tree / "[BOOT]", ignore_errors=True)
-
-    small, wide = (640, 480), (1024, 768)
-    tests = [
-        ("xp_gdi16", (*wide, 16), [r"GDITEST.EXE /N 3000 /T 30"], ["1024x768, 16 bpp", "GDITEST: PASS"]),
-        ("xp_gdi32", (*wide, 32), [r"GDITEST.EXE /N 400 /E 1 /T 0"], ["1024x768, 32 bpp", "GDITEST: PASS"]),
-        ("xp_rest16", (*wide, 16), ["XPTEST.EXE"], ["1024x768, 16 bpp", "LOOK color", "XPTEST: PASS"]),
-        ("xp_rest32", (*small, 32), ["XPTEST.EXE"], ["640x480, 32 bpp", "LOOK alpha", "XPTEST: PASS"]),
-    ]
-    if a.only:
-        tests = [t for t in tests if t[0] in a.only.split(",")]
     failed = 0
     with ThreadPoolExecutor(min(len(tests), os.cpu_count() or 1)) as pool:
         for name, ok, m in pool.map(lambda t: test(a, *t), tests):

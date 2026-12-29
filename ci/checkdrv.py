@@ -6,6 +6,7 @@ The emulator tests find most mistakes too, but not all: win98rw is less strict
 than Windows 98 in places, and a DLL that starts to import something works in
 the emulator as long as that DLL happens to be loaded.
 """
+import argparse
 import re
 import struct
 import sys
@@ -140,10 +141,15 @@ def inf(b, build):
 
 
 def main():
-    build = Path(sys.argv[1])
-    for name, f in (("atim6.drv", drv), ("atim6.vxd", vxd), ("atim6dd.dll", dll), ("atim6gl.dll", gl)):
-        f((build / name).read_bytes())
-    inf((build / "atim6.inf").read_bytes(), build)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("build", type=Path)
+    parser.add_argument("--xp", action="store_true", help="check just the XP miniport, display driver and INF")
+    args = parser.parse_args()
+    build = args.build
+    if not args.xp:
+        for name, f in (("atim6.drv", drv), ("atim6.vxd", vxd), ("atim6dd.dll", dll), ("atim6gl.dll", gl)):
+            f((build / name).read_bytes())
+        inf((build / "atim6.inf").read_bytes(), build)
     kernel((build / "atim6mp.sys").read_bytes(), "atim6mp.sys", "VIDEOPRT.SYS")
     kernel((build / "atim6xp.dll").read_bytes(), "atim6xp.dll", "WIN32K.SYS")
     xp_inf((build / "atim6xp.inf").read_bytes(), build)

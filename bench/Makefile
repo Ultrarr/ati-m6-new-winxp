@@ -28,8 +28,16 @@ CURTEST.EXE: curtest.c start.c
 	$(CC) $(CFLAGS) $(LINK) -o $@ $^
 XPTEST.EXE: xptest.c xptext.c start.c ../driver/xp/text.c ../driver/xp/xpdrv.h
 	$(CC) $(CFLAGS) -I../driver/xp -I../driver/hal -I../driver -o $@ $(LINK) $(filter-out ../%,$^)
+# Launchers used by ci/emutest.py and ci/xptest.py.
+.PHONY: runners
+runners: RUNNER.EXE XPRUN.EXE
+RUNNER.EXE: ../ci/runner.c start.c
+XPRUN.EXE: ../ci/xprun.c start.c
+RUNNER.EXE XPRUN.EXE:
+	$(CC) -O2 -march=pentium -std=gnu11 -Wall -Wextra -Werror -Wno-unused-parameter \
+	  -s -mwindows -nostartfiles -Wl,--subsystem,windows:4.0 -o $@ $^
 DOSVGA.COM: dosvga.asm
 	wasm -q -fo=dosvga.obj $<
 	wlink op quiet disable 1014 format dos com file dosvga.obj name $@
 clean:
-	rm -f D3BENCH.EXE D3DTEST.EXE D3DOLD.EXE DDTEST.EXE GDITEST.EXE CURTEST.EXE OVTEST.EXE CUBETEST.EXE D3D8TEST.EXE GLTEST.EXE GLBENCH.EXE XPTEST.EXE DOSVGA.COM dosvga.obj
+	rm -f D3BENCH.EXE D3DTEST.EXE D3DOLD.EXE DDTEST.EXE GDITEST.EXE CURTEST.EXE OVTEST.EXE CUBETEST.EXE D3D8TEST.EXE GLTEST.EXE GLBENCH.EXE XPTEST.EXE DOSVGA.COM dosvga.obj RUNNER.EXE XPRUN.EXE

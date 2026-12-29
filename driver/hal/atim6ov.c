@@ -46,7 +46,6 @@
 #define R_OV0_GAMMA(n)          (0xD40 + (n) * 4)
 #define R_DISP_MERGE_CNTL       0xD60
 #define   MERGE_BY_KEY          0xFFFF0000ul    /* both opaque */
-#define R_FP_VERT_STRETCH       0x290
 #define   VERT_STRETCH_EN       0x02000000ul
 #define PLL_VCLK_ECP_CNTL       0x08
 #define SCALER_LINE             1536        /* pixels that its line buffer has */

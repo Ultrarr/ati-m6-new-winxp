@@ -34,7 +34,7 @@ $(B)/%.bin: $(V)/res/%.c | $(B)
 	wlink op quiet disable 1014, 1023 name $@ sys dos output raw file $(B)/r_$*.obj
 $(B)/atim6.res: drv/atim6.rc $(B)/config.bin $(B)/colortab.bin $(B)/fonts.bin $(B)/fonts120.bin
 	wrc -q -r -ad -bt=windows -fo=$@ -I$(B) -I$(WATCOM)/h/win -I$(WATCOM)/h $<
-$(B)/dibeng.lib: $(V)/ddk/dibeng.lbc
+$(B)/dibeng.lib: $(V)/ddk/dibeng.lbc | $(B)
 	wlib -b -q -n -fo -ii @$< $@
 $(B)/fixlink: $(V)/fixlink/fixlink.c | $(B)
 	$(HOST) -w -o $@ $<
@@ -77,7 +77,7 @@ DDK = $(shell $(MCC) -print-sysroot)/usr/i686-w64-mingw32/include/ddk
 $(B)/atim6mp.sys: xp/atim6mp.c xp/atim6xp.h m6info.h | $(B)
 	$(MCC) $(CXP) -I$(DDK) $(LXP) -o $@ xp/atim6mp.c -lvideoprt -lgcc -Wl,-e,_DriverEntry@8,--image-base,0x10000
 XPC = xp/disp.c xp/draw.c xp/text.c xp/pointer.c hal/atim6cp.c
-$(B)/atim6xp.dll: $(XPC) xp/xpdrv.h xp/atim6xp.h xp/ddrawint.h hal/m6eng.h hal/m6ucode.h m6info.h line.h | $(B)
+$(B)/atim6xp.dll: $(XPC) xp/xpdrv.h xp/atim6xp.h xp/ddrawint.h xp/d3dnthal.h hal/m6eng.h hal/m6ucode.h m6info.h line.h | $(B)
 	$(MCC) $(CXP) $(LXP) -o $@ $(XPC) -lwin32k -lgcc -Wl,-e,_DrvEnableDriver@12,--image-base,0x10000
 $(B):
 	mkdir -p $@

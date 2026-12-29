@@ -5,4 +5,9 @@
 __pycache__/
 bench/*.EXE
 /driver/build/
+/m6.local.json
+/watcom/
+/out/
+/logs/
+/logs-xp/
 bench/*.COM

@@ -38,26 +38,17 @@ jobs:
           echo "WATCOM=$PWD/watcom" >> "$GITHUB_ENV"
           echo "$PWD/watcom/binl64" >> "$GITHUB_PATH"
 
-      - name: Driver
-        run: |
-          python3 -m py_compile ci/*.py
-          make -C driver
-          python3 ci/checkdrv.py driver/build
+      - name: Build, check and package both drivers
+        run: python3 m6.py package
 
-      - name: Test programs
+      - name: Collect emulator inputs
         run: |
           mkdir -p out/driver
-          i686-w64-mingw32-gcc -O2 -march=pentium -std=gnu11 -Wall -Wextra -Werror -Wno-unused-parameter \
-            -s -mwindows -nostartfiles -Wl,--subsystem,windows:4.0 -o out/RUNNER.EXE ci/runner.c bench/start.c
-          i686-w64-mingw32-gcc -O2 -march=pentium -std=gnu11 -Wall -Wextra -Werror -Wno-unused-parameter \
-            -s -mwindows -nostartfiles -Wl,--subsystem,windows:4.0 -o out/XPRUN.EXE ci/xprun.c bench/start.c
-          make -C bench
           cp bench/*.EXE bench/*.COM out/
           # a Pentium MMX has no CMOV
           for f in out/*.EXE; do ! i686-w64-mingw32-objdump -d $f | grep -m1 cmov; done
           cp driver/build/atim6.{drv,vxd,inf} driver/build/atim6{dd,gl}.dll driver/build/atim6{mp.sys,xp.dll,xp.inf} out/driver/
-          python3 ci/package.py out/atim6.zip
-          python3 ci/package.py --xp out/atim6xp.zip
+          cp driver/build/atim6{,xp}.zip out/
 
       - uses: actions/upload-artifact@v4
         with:
@@ -126,6 +117,7 @@ jobs:
           name: logs
           path: |
             logs/*/e9.log
+            logs/*/sums.txt
             logs/*/qemu.out
             logs/*/screen.ppm
           if-no-files-found: ignore

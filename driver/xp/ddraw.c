@@ -292,5 +292,6 @@ VOID APIENTRY DrvDisableDirectDraw(DHPDEV dhpdev)
 {
     engine_wait();
     overlay_hide(NULL);
+    gl_heap_gone((PDEV *)dhpdev);
     ((PDEV *)dhpdev)->heap = NULL;
 }

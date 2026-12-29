@@ -1,0 +1,3 @@
+LIBRARY win32k.sys
+EXPORTS
+    EngCreateDriverObj@12

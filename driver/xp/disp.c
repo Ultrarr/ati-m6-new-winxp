@@ -249,6 +249,7 @@ VOID APIENTRY DrvDisablePDEV(DHPDEV dhpdev)
 {
     PDEV *p = (PDEV *)dhpdev;
 
+    gl_heap_gone(p);
     EngDeletePalette(p->palette);
     EngFreeMem(p);
 }
@@ -263,6 +264,7 @@ static BOOL enter_mode(PDEV *p)
     if (!ask(p->miniport, IOCTL_VIDEO_SET_CURRENT_MODE, &v, sizeof v, NULL, 0))
         return FALSE;
     flips_lost();
+    gl_lost();
     if (p->fb)
         memset(p->fb, 0, p->mode.ScreenStride * p->mode.VisScreenHeight);
     if (p->mode.BitsPerPlane == 8)
@@ -358,9 +360,7 @@ static const DRVFN functions[] = {
     { INDEX_DrvGetDirectDrawInfo, (PFN)DrvGetDirectDrawInfo },
     { INDEX_DrvEnableDirectDraw, (PFN)DrvEnableDirectDraw },
     { INDEX_DrvDisableDirectDraw, (PFN)DrvDisableDirectDraw },
-#ifdef ATIM6_TEST
     { INDEX_DrvEscape, (PFN)DrvEscape },
-#endif
 };
 
 /* the entry point */

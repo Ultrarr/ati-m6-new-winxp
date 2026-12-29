@@ -16,7 +16,7 @@ OBJ = $(DRV:%=$(B)/%.obj) $(B)/u4d.obj $(B)/dibwait.obj $(B)/dibthunk.obj $(B)/s
 
 all: $(B)/atim6.drv $(B)/atim6.vxd $(B)/atim6dd.dll $(B)/atim6gl.dll $(B)/atim6.inf xp
 # Windows XP; MinGW-w64 alone builds it
-xp: $(B)/atim6mp.sys $(B)/atim6xp.dll $(B)/test/atim6xp.dll $(B)/atim6xp.inf
+xp: $(B)/atim6mp.sys $(B)/atim6xp.dll $(B)/test/atim6xp.dll $(B)/atim6ogl.dll $(B)/atim6xp.inf
 
 $(B)/%.obj: drv/%.c m6info.h line.h drv/m6drv.h | $(B)
 	$(C16) -fo=$@ $<
@@ -58,11 +58,19 @@ $(B)/atim6dd.dll: hal/atim6dd.c hal/atim6cp.c hal/atim6d3d.c hal/atim6ov.c hal/m
 	$(B)/fixlink -shared $@
 
 GLC = $(addprefix gl/,main.c state.c vertex.c tex.c pixels.c list.c eval.c chip.c)
-$(B)/atim6gl.dll: $(GLC) $(wildcard gl/*.h) gl/atim6gl.def gl/kernel32.def m6glhal.h | $(B)
+$(B)/atim6gl.dll: $(GLC) gl/dev98.c $(wildcard gl/*.h) gl/atim6gl.def gl/kernel32.def m6glhal.h | $(B)
 	i686-w64-mingw32-dlltool -k -d gl/kernel32.def -l $(B)/liblock.a
-	$(MCC) $(CDLL) -Wno-cast-function-type -ffast-math -s -shared -nostdlib -o $@ $(GLC) gl/atim6gl.def $(B)/liblock.a \
+	$(MCC) $(CDLL) -Wno-cast-function-type -ffast-math -s -shared -nostdlib -o $@ $(GLC) gl/dev98.c gl/atim6gl.def $(B)/liblock.a \
 	  -lkernel32 -luser32 -lgdi32 -lddraw -lgcc \
 	  -Wl,-e,_DllMain@12,--image-base,0x69D00000,--disable-dynamicbase,--disable-nxcompat,--subsystem,windows:4.0
+
+# the same for Windows XP
+$(B)/atim6ogl.def: gl/atim6gl.def | $(B)
+	sed 's/ATIM6GL.DLL/ATIM6OGL.DLL/' $< > $@
+$(B)/atim6ogl.dll: $(GLC) gl/devxp.c $(wildcard gl/*.h) $(B)/atim6ogl.def m6glhal.h m6glesc.h | $(B)
+	$(MCC) $(CDLL) -Wno-cast-function-type -ffast-math -s -shared -nostdlib -o $@ $(GLC) gl/devxp.c $(B)/atim6ogl.def \
+	  -lkernel32 -luser32 -lgdi32 -lgcc \
+	  -Wl,-e,_DllMain@12,--image-base,0x69D00000,--disable-dynamicbase,--disable-nxcompat,--subsystem,windows:5.1
 
 $(B)/%.inf: %.inf | $(B)
 	sed 's/$$/\r/' $< > $@
@@ -78,18 +86,20 @@ $(B)/atim6mp.sys: xp/atim6mp.c xp/atim6xp.h m6info.h | $(B)
 	$(MCC) $(CXP) -I$(DDK) $(LXP) -o $@ xp/atim6mp.c -lvideoprt -lgcc -Wl,-e,_DriverEntry@8,--image-base,0x10000
 # Direct3D works with floats, between fpu_begin() and fpu_end()
 CXPF = $(filter-out -mno-80387 -msoft-float,$(CXP))
-XPC = xp/disp.c xp/draw.c xp/text.c xp/pointer.c xp/ddraw.c hal/atim6cp.c hal/atim6dd.c hal/atim6ov.c
-XPH = xp/xpdrv.h xp/atim6xp.h xp/ddrawint.h xp/d3dnthal.h hal/m6hal.h hal/m6eng.h hal/m6ucode.h m6info.h m6glhal.h line.h
+XPC = xp/disp.c xp/draw.c xp/text.c xp/pointer.c xp/ddraw.c xp/gl.c hal/atim6cp.c hal/atim6dd.c hal/atim6ov.c
+XPH = xp/xpdrv.h xp/atim6xp.h xp/ddrawint.h xp/d3dnthal.h hal/m6hal.h hal/m6eng.h hal/m6ucode.h m6info.h m6glhal.h m6glesc.h line.h $(B)/libeng.a
+$(B)/libeng.a: xp/win32k.def | $(B)
+	i686-w64-mingw32-dlltool -k -d $< -l $@
 $(B)/xpd3d.o: hal/atim6d3d.c $(XPH) | $(B)
 	$(MCC) $(CXPF) -DATIM6XP -c -o $@ $<
 $(B)/test/xpd3d.o: hal/atim6d3d.c $(XPH) | $(B)
 	mkdir -p $(B)/test
 	$(MCC) $(CXPF) -DATIM6XP -DATIM6_TEST -c -o $@ $<
 $(B)/atim6xp.dll: $(XPC) $(B)/xpd3d.o $(XPH) | $(B)
-	$(MCC) $(CXP) -DATIM6XP $(LXP) -o $@ $(XPC) $(B)/xpd3d.o -lwin32k -lgcc -Wl,-e,_DrvEnableDriver@12,--image-base,0x10000
+	$(MCC) $(CXP) -DATIM6XP $(LXP) -o $@ $(XPC) $(B)/xpd3d.o $(B)/libeng.a -lwin32k -lgcc -Wl,-e,_DrvEnableDriver@12,--image-base,0x10000
 # the same with a way in for bench/xpdd.c and bench/xpd3d.h: only for tests, it trusts every program
 $(B)/test/atim6xp.dll: $(XPC) $(B)/test/xpd3d.o xp/ddtest.c xp/ddtest.h $(XPH) | $(B)
-	$(MCC) $(CXP) -DATIM6XP -DATIM6_TEST $(LXP) -o $@ $(XPC) xp/ddtest.c $(B)/test/xpd3d.o -lwin32k -lgcc -Wl,-e,_DrvEnableDriver@12,--image-base,0x10000
+	$(MCC) $(CXP) -DATIM6XP -DATIM6_TEST $(LXP) -o $@ $(XPC) xp/ddtest.c $(B)/test/xpd3d.o $(B)/libeng.a -lwin32k -lgcc -Wl,-e,_DrvEnableDriver@12,--image-base,0x10000
 $(B):
 	mkdir -p $@
 clean:

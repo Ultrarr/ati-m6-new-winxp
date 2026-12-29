@@ -148,6 +148,7 @@ win98rw таких текстур не создаёт и третьего чис
 | `tex.c`, `pixels.c` | текстуры; `glBitmap`, `glDrawPixels`, `glReadPixels` |
 | `list.c`, `eval.c` | списки вызовов, кривые и поверхности |
 | `chip.c` | окна и перевод состояния в команды `DrawPrimitives2` |
+| `dev98.c` | поверхности и показ кадра через DirectDraw. На Windows XP вместо него `devxp.c`: [WINXP.md](WINXP.md#opengl) |
 
 Вершины и состояния собираются сразу в виде команд Direct3D 7 и идут прямо в `DrawPrimitives2` из
 `atim6dd.dll`, мимо `DDRAW` и `D3DIM`: адреса даёт функция `OpenGLCalls` (`driver/m6glhal.h`), порядок

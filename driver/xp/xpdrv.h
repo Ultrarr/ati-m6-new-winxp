@@ -60,8 +60,14 @@ BOOL APIENTRY DrvEnableDirectDraw(DHPDEV dhpdev, DD_CALLBACKS *cb, DD_SURFACECAL
 VOID APIENTRY DrvDisableDirectDraw(DHPDEV dhpdev);
 BOOL APIENTRY DrvGetDirectDrawInfo(DHPDEV dhpdev, DD_HALINFO *h, DWORD *heaps, VIDEOMEMORY *heap, DWORD *codes, DWORD *fourcc);
 
-/* ddtest.c, never in the driver that people get */
+/* gl.c: OpenGL */
 ULONG APIENTRY DrvEscape(SURFOBJ *pso, ULONG number, ULONG in_bytes, PVOID in, ULONG to_bytes, PVOID to);
+void gl_lost(void);                     /* what the video memory held is gone */
+void gl_heap_gone(PDEV *p);             /* and the memory itself */
+
+/* ddtest.c, never in the driver that people get */
+ULONG test_escape(PDEV *p, ULONG number, ULONG in_bytes, PVOID in, ULONG to_bytes, PVOID to);
+void test_heap(PDEV *p);
 
 /* text.c */
 BOOL APIENTRY DrvTextOut(SURFOBJ *pso, STROBJ *so, FONTOBJ *fo, CLIPOBJ *co, RECTL *extra, RECTL *opaque,

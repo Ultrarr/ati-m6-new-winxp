@@ -93,13 +93,14 @@ def dll(b):
     check({"DriverInit", "OpenGLCalls"} <= set(found), f"atim6dd.dll exports DriverInit and OpenGLCalls ({', '.join(found)})")
 
 
-def gl(b):
-    base, sections, used, found = pe(b, "atim6gl.dll")
-    check(base < 0x80000000 and not any(u32(s, 36) & 0x10000000 for _, s in sections), "atim6gl.dll belongs to each process")
-    check(used <= {"KERNEL32.DLL", "USER32.DLL", "GDI32.DLL", "DDRAW.DLL"}, f"atim6gl.dll imports from Windows only: {sorted(used)}")
+def gl(b, name="atim6gl.dll", windows=(4, 0)):
+    base, sections, used, found = pe(b, name, windows)
+    check(base < 0x80000000 and not any(u32(s, 36) & 0x10000000 for _, s in sections), f"{name} belongs to each process")
+    system = {"KERNEL32.DLL", "USER32.DLL", "GDI32.DLL"} | ({"DDRAW.DLL"} if windows == (4, 0) else set())
+    check(used <= system, f"{name} imports from Windows only: {sorted(used)}")
     want = {"DrvCreateContext", "DrvDeleteContext", "DrvSetContext", "DrvReleaseContext", "DrvDescribePixelFormat",
             "DrvSetPixelFormat", "DrvSwapBuffers", "DrvGetProcAddress", "DrvShareLists", "DrvValidateVersion"}
-    check(want <= set(found), f"atim6gl.dll exports what OPENGL32 asks for {sorted(want - set(found))}")
+    check(want <= set(found), f"{name} exports what OPENGL32 asks for {sorted(want - set(found))}")
 
 
 def kernel(b, name, imports):
@@ -143,7 +144,7 @@ def inf(b, build):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("build", type=Path)
-    parser.add_argument("--xp", action="store_true", help="check just the XP miniport, display driver and INF")
+    parser.add_argument("--xp", action="store_true", help="check just the files for Windows XP")
     args = parser.parse_args()
     build = args.build
     if not args.xp:
@@ -152,6 +153,7 @@ def main():
         inf((build / "atim6.inf").read_bytes(), build)
     kernel((build / "atim6mp.sys").read_bytes(), "atim6mp.sys", "VIDEOPRT.SYS")
     kernel((build / "atim6xp.dll").read_bytes(), "atim6xp.dll", "WIN32K.SYS")
+    gl((build / "atim6ogl.dll").read_bytes(), "atim6ogl.dll", (5, 1))
     xp_inf((build / "atim6xp.inf").read_bytes(), build)
     return bad > 0
 

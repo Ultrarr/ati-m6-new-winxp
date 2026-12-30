@@ -523,6 +523,7 @@ static const char *x_depth_fill(void)
     if (FAILED(xask(&t)) || t.handled != 1)
         return "the depth fill";
     x_SetRenderState(NULL, D3DRENDERSTATE_ZENABLE, TRUE);
+    x_SetRenderState(NULL, D3DRENDERSTATE_ZFUNC, D3DCMP_LESSEQUAL);
     x_SetTexture(NULL, 0, NULL);
     x_SetTextureStageState(NULL, 0, D3DTSS_COLOROP, D3DTOP_SELECTARG2);
     x_SetTextureStageState(NULL, 1, D3DTSS_COLOROP, D3DTOP_DISABLE);

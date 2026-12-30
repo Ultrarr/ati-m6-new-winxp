@@ -2,6 +2,7 @@
  * formats when the program gives it and kept so in the computer's memory;
  * chip.c copies it to the video memory when it is drawn with.
  * SPDX-License-Identifier: MIT */
+#include <mmintrin.h>
 #include "gl.h"
 
 /* ----------------------------------------------------- pixel formats */
@@ -263,8 +264,89 @@ void pack_row(BYTE *to, const BYTE *rgba, int n, GLenum format, GLenum type)
 
 /* ---------------------------------------------------- the chip's formats */
 
+/* ---- pixels of four bytes into the chip's formats by MMX, which all
+ * processors of the laptops with this chip have; four at a time */
+
+static BOOL has_mmx(void)
+{
+    static signed char yes = -1;
+    if (yes < 0) {
+        DWORD a = 1, b, c, d;           /* every one that runs this has CPUID */
+        __asm__("cpuid" : "+a"(a), "=b"(b), "=c"(c), "=d"(d));
+        yes = (signed char)(d >> 23 & 1);
+    }
+    return yes;
+}
+
+/* Red and blue are multiplied to their places before the shift. b_first: BGRA.
+ * Returns how many are done. */
+__attribute__((target("mmx"))) static int by_mmx(int format, BYTE *to, const BYTE *from, int n, BOOL b_first, BOOL opaque)
+{
+    const __m64 *s = (const __m64 *)from;
+    __m64 *d = (__m64 *)to, keep, times, green, alpha, solid;
+    int left, shift, high;
+
+    if (n < 8 || !has_mmx())
+        return 0;
+    if (format == F_8888) {
+        const __m64 rb = _mm_set1_pi32(0x00FF00FF), ag = _mm_set1_pi32((int)0xFF00FF00);
+        solid = _mm_set1_pi32(opaque ? (int)0xFF000000 : 0);
+        for (left = n / 2; left; left--) {
+            __m64 v = *s++, x = _mm_and_si64(v, rb);
+            if (!b_first)
+                v = _mm_or_si64(_mm_and_si64(v, ag), _mm_or_si64(_mm_slli_pi32(x, 16), _mm_srli_pi32(x, 16)));
+            *d++ = _mm_or_si64(v, solid);
+        }
+        _mm_empty();
+        return n & ~1;
+    }
+    switch (format) {
+    case F_565:  shift = 5; high = 0x2000; keep = _mm_set1_pi32(0x00F800F8); green = _mm_set1_pi32(0xFC00); break;
+    case F_1555: shift = 6; high = 0x2000; keep = _mm_set1_pi32(0x00F800F8); green = _mm_set1_pi32(0xF800); break;
+    case F_4444: shift = 8; high = 0x1000; keep = _mm_set1_pi32(0x00F000F0); green = _mm_set1_pi32(0xF000); break;
+    default: return 0;
+    }
+    {
+        const int low = format == F_565 ? 4 : format == F_1555 ? 8 : 16;
+        times = _mm_set1_pi32(b_first ? high << 16 | low : low << 16 | high);
+    }
+    alpha = _mm_set1_pi32(format == F_565 || opaque ? 0 : format == F_1555 ? (int)0x80000000 : (int)0xF0000000);
+    solid = _mm_set1_pi32(format == F_565 || !opaque ? 0 : format == F_1555 ? 0x8000 : 0xF000);
+#define PAIR(v) \
+    _mm_or_si64(_mm_srli_pi32(_mm_or_si64(_mm_madd_pi16(_mm_and_si64(v, keep), times), _mm_and_si64(v, green)), shift), \
+                _mm_or_si64(_mm_srli_pi32(_mm_and_si64(v, alpha), 16), solid))
+#define COLOURS(v) \
+    _mm_srli_pi32(_mm_or_si64(_mm_madd_pi16(_mm_and_si64(v, keep), times), _mm_and_si64(v, green)), shift)
+/* to two words with the sign, which the packing leaves as they are */
+#define SIGNED(v) _mm_srai_pi32(_mm_slli_pi32(v, 16), 16)
+    left = n / 4;
+    if (format == F_565)
+        for (; left; left--, s += 2) {
+            __m64 v = s[0], w = s[1];
+            v = COLOURS(v);
+            w = COLOURS(w);
+            *d++ = _mm_packs_pi32(SIGNED(v), SIGNED(w));
+        }
+    else
+        for (; left; left--, s += 2) {
+            __m64 v = s[0], w = s[1];
+            v = PAIR(v);
+            w = PAIR(w);
+            *d++ = _mm_packs_pi32(SIGNED(v), SIGNED(w));
+        }
+#undef PAIR
+#undef COLOURS
+#undef SIGNED
+    _mm_empty();
+    return n & ~3;
+}
+
 void to_format(int format, BYTE *to, const BYTE *c, int n)
 {
+    const int done = by_mmx(format, to, c, n, FALSE, FALSE);
+    to += done * F_BYTES(format);
+    c += done * 4;
+    n -= done;
     WORD *w = (WORD *)to;
     DWORD *d = (DWORD *)to;
     switch (format) {
@@ -708,8 +790,12 @@ static BOOL quick_store(TEX *t, LEVEL *l, int x, int y, int w, int h, GLenum for
     for (int i = 0; i < h; i++, p += row) {
         const BYTE *c = p;
         WORD *o = (WORD *)(l->data + ((y + i) * l->w + x) * bytes);
-        DWORD *d = (DWORD *)o;
-#define EACH(to, v) for (int k = w; k--; c += size) *to++ = (__typeof__(*to))(v)
+        const int done = size == 4 ? by_mmx(t->format, (BYTE *)o, c, w, r == 2, opaque) : 0;
+        DWORD *d;
+        o = (WORD *)((BYTE *)o + done * bytes);
+        c += done * 4;
+        d = (DWORD *)o;
+#define EACH(to, v) for (int k = w - done; k--; c += size) *to++ = (__typeof__(*to))(v)
         switch (t->format) {
         case F_565: EACH(o, (c[r] & 0xF8) << 8 | (c[1] & 0xFC) << 3 | c[b] >> 3); break;
         case F_1555:

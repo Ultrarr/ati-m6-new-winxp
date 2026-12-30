@@ -5,6 +5,8 @@
  * and compared; then flips of three pages, their order and rate. Log:
  * C:\DDTEST.LOG and port E9.
  *   /B 8|16|32  depth (16)    /N n   blits (3000)      /F n   flips (180)
+ *   /T ms   time usual calls so long each, as sprites and dirty rectangles
+ *           make them (0: not); two drivers can be compared
  * Exit code: the number of failures.
  * SPDX-License-Identifier: MIT */
 #define INITGUID
@@ -205,6 +207,86 @@ static void blits(int count)
         done[0], done[1], done[2], done[3], done[4]);
 }
 
+/* ---------------------------------------------------------------- speed */
+
+static LPDIRECTDRAWSURFACE in_memory;
+static int step;
+
+static RECT place(int w, int h)
+{
+    const int x = step * 37 % (SW - w + 1), y = step * 23 % (SH - h + 1);
+    const RECT r = { x, y, x + w, y + h };
+    return r;
+}
+static HRESULT fill_of(int w, int h)
+{
+    DDBLTFX fx = { .dwSize = sizeof fx, .dwFillColor = (DWORD)(step & 0xFF) };
+    RECT r = place(w, h);
+    return IDirectDrawSurface_Blt(s[0], &r, NULL, NULL, DDBLT_COLORFILL | DDBLT_WAIT, &fx);
+}
+static HRESULT copy_of(LPDIRECTDRAWSURFACE from, int w, int h, DWORD how)
+{
+    RECT r = place(w, h), t = { 8, 8, 8 + w, 8 + h };
+    return IDirectDrawSurface_Blt(s[0], &r, from, &t, how | DDBLT_WAIT, NULL);
+}
+static HRESULT fast_of(int w, int h, DWORD how)
+{
+    RECT r = place(w, h), t = { 8, 8, 8 + w, 8 + h };
+    return IDirectDrawSurface_BltFast(s[0], (DWORD)r.left, (DWORD)r.top, s[1], &t, how | DDBLTFAST_WAIT);
+}
+static HRESULT t_fill(void) { return fill_of(16, 16); }
+static HRESULT t_fill_all(void) { return fill_of(SW, SH); }
+static HRESULT t_copy(void) { return copy_of(s[1], 32, 32, 0); }
+static HRESULT t_copy_keyed(void) { return copy_of(s[1], 32, 32, DDBLT_KEYSRC); }
+static HRESULT t_fast(void) { return fast_of(32, 32, DDBLTFAST_NOCOLORKEY); }
+static HRESULT t_fast_keyed(void) { return fast_of(32, 32, DDBLTFAST_SRCCOLORKEY); }
+static HRESULT t_from_memory(void) { return copy_of(in_memory, 32, 32, 0); }
+static HRESULT t_lock(void)
+{
+    DDSURFACEDESC d = { .dwSize = sizeof d };
+    HRESULT r = IDirectDrawSurface_Lock(s[0], NULL, &d, DDLOCK_WAIT, NULL);
+    return FAILED(r) ? r : IDirectDrawSurface_Unlock(s[0], NULL);
+}
+static HRESULT t_fill_lock(void)
+{
+    HRESULT r = fill_of(16, 16);
+    return FAILED(r) ? r : t_lock();
+}
+static HRESULT t_status(void)
+{
+    HRESULT r = IDirectDrawSurface_GetBltStatus(s[0], DDGBS_ISBLTDONE);
+    return r == DDERR_WASSTILLDRAWING ? DD_OK : r;
+}
+
+static void speed(LPDIRECTDRAW dd, DWORD ms)
+{
+    static const struct { const char *name; HRESULT (*call)(void); } t[] = {
+        { "fill_16x16", t_fill }, { "fill_320x240", t_fill_all }, { "copy_32x32", t_copy }, { "copy_keyed", t_copy_keyed },
+        { "bltfast_32x32", t_fast }, { "bltfast_keyed", t_fast_keyed }, { "from_memory", t_from_memory },
+        { "lock_unlock", t_lock }, { "fill_lock", t_fill_lock }, { "blt_status", t_status },
+    };
+    DDSURFACEDESC d = { .dwSize = sizeof d, .dwFlags = DDSD_CAPS | DDSD_WIDTH | DDSD_HEIGHT, .dwWidth = 64, .dwHeight = 64,
+                        .ddsCaps.dwCaps = DDSCAPS_OFFSCREENPLAIN | DDSCAPS_SYSTEMMEMORY };
+
+    if (!hr(IDirectDraw_CreateSurface(dd, &d, &in_memory, NULL), "CreateSurface in memory"))
+        return;
+    for (int i = 0; i < (int)(sizeof t / sizeof *t); i++) {
+        DWORD n = 0, t0, now;
+        HRESULT r = DD_OK;
+        step = 0;
+        t[i].call();
+        for (t0 = GetTickCount(); GetTickCount() == t0; )
+            ;
+        for (t0 = GetTickCount(); (now = GetTickCount()) - t0 < ms && SUCCEEDED(r); )
+            for (int k = 0; k < 16; k++, n++, step++)
+                if (FAILED(r = t[i].call()))
+                    break;
+        if (hr(r, t[i].name))
+            say("%-20s %7lu a second", (LPSTR)t[i].name, (DWORD)((double)n * 1000 / (now - t0)));
+    }
+    IDirectDrawSurface_Release(in_memory);
+}
+
 static void flips(LPDIRECTDRAWSURFACE front, int count, DWORD how)
 {
     LPDIRECTDRAWSURFACE back;
@@ -241,7 +323,7 @@ static void flips(LPDIRECTDRAWSURFACE front, int count, DWORD how)
 
 int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show)
 {
-    int count = 3000, nflip = 180;
+    int count = 3000, nflip = 180, ms = 0;
     char *p;
     if ((p = strstr(cmd, "/B")))
         bpp = atoi(p + 2);
@@ -249,6 +331,8 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show)
         count = atoi(p + 2);
     if ((p = strstr(cmd, "/F")))
         nflip = atoi(p + 2);
+    if ((p = strstr(cmd, "/T")))
+        ms = atoi(p + 2);
     f = fopen("C:\\DDTEST.LOG", "wb");
     if (!f || (bpp != 8 && bpp != 16 && bpp != 32))
         return 255;
@@ -291,8 +375,11 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show)
             if (hr(IDirectDraw_CreateSurface(dd, &d, &s[0], NULL), "CreateSurface") &&
                 hr(IDirectDraw_CreateSurface(dd, &d, &s[1], NULL), "CreateSurface") &&
                 hr(IDirectDrawSurface_SetColorKey(s[0], DDCKEY_SRCBLT, &key), "SetColorKey") &&
-                hr(IDirectDrawSurface_SetColorKey(s[1], DDCKEY_SRCBLT, &key), "SetColorKey"))
+                hr(IDirectDrawSurface_SetColorKey(s[1], DDCKEY_SRCBLT, &key), "SetColorKey")) {
                 blits(count);
+                if (ms)
+                    speed(dd, (DWORD)ms);
+            }
             flips(front, nflip, 0);
             DDCAPS caps = { .dwSize = sizeof caps };
             if (IDirectDraw_GetCaps(dd, &caps, NULL) == DD_OK && caps.dwCaps2 & DDCAPS2_FLIPNOVSYNC)

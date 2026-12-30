@@ -1697,8 +1697,9 @@ static DWORD *copy(DWORD *o, const BYTE *v, const WORD *x, DWORD n)
         for (; n; n--, x++)
             o = copy_one(o, v + *x * size);
     } else if (vs.whole) {
-        memcpy(o, v, n * size);
-        o += n * vs.size;
+        /* A whole vertex is an exact number of dwords. No byte tail. */
+        DWORD words = n * vs.size;
+        __asm__ volatile("rep movsl" : "+D"(o), "+S"(v), "+c"(words) : : "memory");
     } else
         for (; n; n--, v += size)
             o = gather(o, v);
@@ -1809,12 +1810,11 @@ static BOOL shared(DWORD type, const BYTE *v, const WORD *x, DWORD n)
 /* n vertices as one primitive, in several packets when there are many */
 static void emit(DWORD type, const BYTE *v, const WORD *x, DWORD n)
 {
-    const BYTE *first = x ? v + *x * stride : v;
     DWORD most;
     DWORD again = 0;                    /* vertices that the next packet repeats */
     WORD fan[4];
 
-    if (n == 6 && type == TRIANGLES && x && x[3] == x[0] && x[4] == x[2] && !vs.flat) {
+    if (x && n == 6 && type == TRIANGLES && x[3] == x[0] && x[4] == x[2] && !vs.flat) {
         fan[0] = x[0];                  /* four corners, as programs draw them: a third less to copy */
         fan[1] = x[1];
         fan[2] = x[2];
@@ -1848,8 +1848,8 @@ static void emit(DWORD type, const BYTE *v, const WORD *x, DWORD n)
         const BOOL hub = type == FAN && at;     /* the fan's first vertex goes before the others */
         DWORD now = n - at < most - hub ? n - at : most - hub;
         DWORD *o = begin(type, now + hub);
-        if (hub)
-            o = copy_one(o, first);
+        if (hub)                        /* only a split fan needs the first address */
+            o = copy_one(o, x ? v + *x * stride : v);
         out = copy(o, x ? v : v + at * stride, x ? x + at : NULL, now);
         at += now;
         if (at >= n)

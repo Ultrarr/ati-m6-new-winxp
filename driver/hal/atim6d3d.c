@@ -936,12 +936,13 @@ static struct {
 
 static DWORD fvf, stride;       /* of the vertices at hand */
 /* What changed since the registers were set: nothing, the texture of a stage,
- * states that say what becomes of a finished pixel, or anything else. */
+ * pixel tests and blending, the rest of the pipeline, or the target too. */
 #define FRESH       0
 #define NEW_TEXTURE(stage) (1u << (stage))
 #define NEW_TEXTURES 7u
 #define NEW_PIXELS  8u
-#define STALE       16u
+#define NEW_PIPELINE 16u
+#define STALE       32u
 static DWORD stale;
 static SURF *bound[UNITS];      /* the stages' textures; NULL: another cannot simply take its place */
 static DWORD stages;            /* a bit for each stage that is on */
@@ -1460,17 +1461,15 @@ static void repixel(const CONTEXT3D *c)
     set(PPCNTL, pp | (c->rs[D3DRENDERSTATE_ALPHATESTENABLE] ? PP_ALPHA_TEST : 0));
 }
 
-/* brings the registers and vs up to the states; FALSE: no target */
-static BOOL prepare(CONTEXT3D *c)
+/* Target, viewport and depth format survive changes to the texture stages
+ * and vertex setup. ZENABLE selects W buffering; COLOR_WRITES depends on
+ * the target's format. A change to either still comes through here. */
+static BOOL prepare_target(CONTEXT3D *c)
 {
     const DWORD *rs = c->rs;
     LPDDRAWI_DDRAWSURFACE_GBL g, z = c->zb ? c->zb->lpGbl : NULL;
     const DDPIXELFORMAT *pf;
-    DWORD pp = PP_SCISSOR, rb = RB_ZBLOCK16 | RB_PLANE_MASK, se;
-    int x0, y0, x1, y1, bump = -1;
-    BOOL shifts = unit_of[0] != 0 || unit_of[1] != 1;
-    const int sets = (int)(fvf >> 8 & 15);
-    SURF *tex[UNITS];
+    int x0, y0, x1, y1;
 
     if (!drawable(c->rt))
         return FALSE;
@@ -1484,15 +1483,13 @@ static BOOL prepare(CONTEXT3D *c)
         texels_changed = 0;
     }
     owner = c;
-    bound[0] = bound[1] = bound[2] = NULL;
-    stages = 0;
     at_target = g->fpVidMem;
     at_depth = z ? z->fpVidMem : 0;
     pf = format_of(c->rt);
     set(TARGET, card + (g->fpVidMem - VIDMEM_BASE));
     set(TPITCH, (DWORD)g->lPitch / (pf->dwRGBBitCount / 8));
     set(PLANE_BITS, writes(rs[COLOR_WRITES], pf));
-    rb |= RB_FORMAT(target_format(pf));
+    target_bits = RB_ZBLOCK16 | RB_PLANE_MASK | RB_FORMAT(target_format(pf));
 
     x0 = c->vx > 0 ? c->vx : 0;
     y0 = c->vy > 0 ? c->vy : 0;
@@ -1515,6 +1512,24 @@ static BOOL prepare(CONTEXT3D *c)
         }
     }
 
+    return TRUE;
+}
+
+/* brings the registers and vs up to the states; FALSE: no target */
+static BOOL prepare(CONTEXT3D *c)
+{
+    const DWORD *rs = c->rs;
+    LPDDRAWI_DDRAWSURFACE_GBL z = c->zb ? c->zb->lpGbl : NULL;
+    DWORD pp = PP_SCISSOR, se;
+    int bump = -1;
+    BOOL shifts = unit_of[0] != 0 || unit_of[1] != 1;
+    const int sets = (int)(fvf >> 8 & 15);
+    SURF *tex[UNITS];
+
+    if ((stale >= STALE || texels_changed) && !prepare_target(c))
+        return FALSE;
+    bound[0] = bound[1] = bound[2] = NULL;
+    stages = 0;
     tex[0] = tex[1] = tex[2] = NULL;
     for (int n = 0; n < UNITS && c->tss[n][D3DTSS_COLOROP] != D3DTOP_DISABLE; n++) {
         tex[n] = sets || rs[POINT_SPRITES] ? texture(c, n) : NULL;
@@ -1599,7 +1614,6 @@ static BOOL prepare(CONTEXT3D *c)
         put(R_WAIT_UNTIL, WAIT_3D_IDLE);
     }
     set(PPCNTL, pp);
-    target_bits = rb;
     pixels(c);
     return TRUE;
 }
@@ -2281,7 +2295,7 @@ static BOOL is_old_state(DWORD s)
 static PARSE_UNKNOWN parse_unknown;
 
 #define READY() \
-    if (stale && stale < STALE && (!(stale & NEW_TEXTURES) || retexture(c, stale & NEW_TEXTURES))) { \
+    if (stale && stale < NEW_PIPELINE && (!(stale & NEW_TEXTURES) || retexture(c, stale & NEW_TEXTURES))) { \
         if (stale & NEW_PIXELS) \
             repixel(c); \
         stale = FRESH; \
@@ -2405,7 +2419,8 @@ static DWORD draw(LPD3DHAL_DRAWPRIMITIVES2DATA d)
                         if (c->tss[0][D3DTSS_TEXTUREMAP] != val)
                             stale |= NEW_TEXTURE(0);
                     } else if (c->rs[s] != val || is_old_state(s))
-                        stale |= of_pixels(s) ? NEW_PIXELS : STALE;
+                        stale |= of_pixels(s) ? NEW_PIXELS :
+                                 s == D3DRENDERSTATE_ZENABLE || s == COLOR_WRITES ? STALE : NEW_PIPELINE;
                     c->rs[s] = val;
                     old_state(c, s, val);
                 }
@@ -2421,7 +2436,7 @@ static DWORD draw(LPD3DHAL_DRAWPRIMITIVES2DATA d)
                     t[s->TSState] = s->dwValue;
                     if (s->TSState == D3DTSS_ADDRESS)
                         t[D3DTSS_ADDRESSU] = t[D3DTSS_ADDRESSV] = s->dwValue;
-                    stale |= s->TSState == D3DTSS_TEXTUREMAP ? NEW_TEXTURE(s->wStage) : STALE;
+                    stale |= s->TSState == D3DTSS_TEXTUREMAP ? NEW_TEXTURE(s->wStage) : NEW_PIPELINE;
                 }
             }
             break;

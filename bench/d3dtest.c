@@ -614,8 +614,18 @@ static void s_viewport(void)            /* triangles that reach far out of it */
     D3DVIEWPORT7 small = { 40, 20, 150, 80, 0, 1 }, whole = { 0, 0, W, H, 0, 1 };
     struct vtx v[3] = { at(-900, -300, .5f, 1, 0xFFFF0000, NONE, 0, 0), at(1100, 60, .5f, 1, 0xFF00FF00, NONE, 0, 0),
                         at(60, 700, .5f, 1, 0xFF0000FF, NONE, 0, 0) };
+    /* The textured quads belong behind the triangle. Changing the viewport
+     * and the stage together must expand the clip; changing just the stage
+     * must keep it. A missed update leaves a hole or a textured border. */
+    D3DVIEWPORT7 inner = { 80, 40, 64, 32, 0, 1 };
+    IDirect3DDevice7_SetViewport(dev, &inner);
+    tex(0, T565);
+    quad(0, 0, W, H, .75f, WHITE, WHITE, NONE, NONE);
     IDirect3DDevice7_SetViewport(dev, &small);
+    tex(0, -1);
     draw(D3DPT_TRIANGLELIST, v, 3);
+    tex(0, T565);
+    quad(0, 0, W, H, .75f, WHITE, WHITE, NONE, NONE);
     IDirect3DDevice7_SetViewport(dev, &whole);
 }
 static void s_affine(void) { rs(D3DRENDERSTATE_TEXTUREPERSPECTIVE, FALSE); tex(0, T565); plain(); }

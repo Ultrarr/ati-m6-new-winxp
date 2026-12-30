@@ -13,6 +13,7 @@ file accel.obj
 file pointer.obj
 file bitmaps.obj
 file dibwait.obj
+file fast.obj
 file rt16.obj
 file u4d.obj
 name atim6.drv

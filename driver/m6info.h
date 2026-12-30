@@ -138,9 +138,11 @@ typedef struct {
 #define R_DST_HEIGHT_WIDTH   0x143C     /* starts the blit */
 #define R_DP_GUI_MASTER_CNTL 0x146C
 #define   GMC_PITCH_OFFSETS  0x00000003ul   /* both surfaces have registers of their own */
+#define   GMC_SRC_PITCH_OFFSET 0x00000001ul /* in a packet its value follows */
 #define   GMC_DST_CLIPPING   0x00000008ul   /* SC_* is the clip, else there is none */
 #define   GMC_BRUSH_8X8_MONO 0x00000000ul
 #define   GMC_LEFT_IS_BIT0   0x00004000ul   /* the order of the pixels in a byte of it */
+#define   GMC_BRUSH_8X8_COLOR 0x000000A0ul
 #define   GMC_BRUSH_SOLID    0x000000D0ul
 #define   GMC_BRUSH_NONE     0x000000F0ul
 #define   GMC_SRC_COLOR      0x00003000ul
@@ -153,7 +155,7 @@ typedef struct {
 #define R_BRUSH_Y_X          0x1474
 #define R_DP_BRUSH_BKGD_CLR  0x1478
 #define R_DP_BRUSH_FRGD_CLR  0x147C
-#define R_BRUSH_DATA0        0x1480     /* and 1: the 8 x 8 bits */
+#define R_BRUSH_DATA0        0x1480     /* and 1: the 8 x 8 bits; or on from here 8 x 8 pixels */
 #define R_CLR_CMP_CNTL       0x15C0
 #define   CLR_CMP_SRC_KEY    0x01000004ul   /* source pixels equal to the colour are not drawn */
 #define R_CLR_CMP_CLR_SRC    0x15C4

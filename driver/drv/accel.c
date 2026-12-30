@@ -39,18 +39,38 @@ static DWORD    op_colour[2], op_pat[2];    /* the second colour where a bit is 
 static int      to_w, to_h;
 static BOOL     to_screen;
 static DWORD    card;                   /* where the frame buffer is for the engine */
-static DWORD    screen_place, to_place, from_place;     /* DST_PITCH_OFFSET, SRC_PITCH_OFFSET */
+static DWORD    to_place, from_place;
+DWORD           screen_place;     /* DST_PITCH_OFFSET, SRC_PITCH_OFFSET */
 
 /* what the registers hold while the engine is ours */
-static DWORD    now_cntl, now_fg, now_bg, now_pat[2];
-static DWORD    now_to, now_from;
-static WORD     now_dir;
+static DWORD    now_bg, now_pat[2];
+static WORD     now_kind;               /* what is in the brush: two colours, or now_px */
+DWORD           now_cntl, now_fg, now_px[64];
+DWORD           now_to, now_from;
+WORD            now_dir;
+
+/* for fast.asm, which has BitBlt's entry: the last operation, if it can be
+ * done again there */
+DWORD           fast_regs, fast_limit, fast_brush, fast_mask, fast_cntl, copy_cntl;
+WORD            fast_kind, fast_rop, fast_px;
+#define NOT_FAST    0xFFFF
+BOOL WINAPI __loadds BitBltC( LPDIBENGINE lpDst, int dx, int dy, LPDIBENGINE lpSrc, int sx, int sy,
+                              WORD w, WORD h, DWORD dwRop, BYTE FAR *lpBrush, LPDRAWMODE lpMode );
+void __cdecl SendRegs( DWORD *from, DWORD *end );
+
+/* The runs of a slanted line, for Runs in fast.asm. */
+typedef struct {
+    DWORD   at, left, rest, minus, plus, length, box, unit;
+    long    back, next;
+} RUNS;
+WORD __cdecl Runs( RUNS *r, DWORD FAR *to, WORD step, WORD n );
 
 #define CMD_SIZE    256                 /* packets not sent yet, dwords */
 static DWORD    cmd[CMD_SIZE];
 static WORD     cmds;
-static DWORD    ring_free;              /* dwords, at least */
-static BOOL     bLost = FALSE;          /* the engine hangs: no more work for it */
+DWORD           ring_free;              /* dwords, at least */
+WORD            fifo;                   /* entries for registers that are free, at least */
+BOOL            bLost = FALSE;          /* the engine hangs: no more work for it */
 
 #pragma code_seg( _TEXT )
 
@@ -64,6 +84,24 @@ static void Lost( void )
     cmds = 0;
 }
 
+#define FIFO        60                  /* entries to wait for at most; it has 64 */
+
+/* Until so many registers can be written at once. */
+static BOOL WaitFifo( WORD n )
+{
+    BYTE FAR *status = Regs() + R_RBBM_STATUS;
+    long    i;
+
+    for( i = 0; fifo < n; i++ ) {
+        if( i > 2000000l ) {
+            Lost();
+            return( FALSE );
+        }
+        fifo = (WORD)Read32( status ) & (WORD)RBBM_FIFO_FREE;
+    }
+    return( TRUE );
+}
+
 /* The CPU writes the registers. */
 static void SendByHand( void )
 {
@@ -71,6 +109,14 @@ static void SendByHand( void )
     WORD    i = 0, left, r, room = 0;
     long    n;
 
+    if( cmds <= FIFO ) {                /* more than the values */
+        if( fifo < cmds && !WaitFifo( cmds ) )
+            return;
+        fifo -= cmds;
+        SendRegs( cmd, cmd + cmds );
+        return;
+    }
+    fifo = 0;
     while( i < cmds ) {
         r = ((WORD)cmd[i] & 0x1FFF) * 4;
         left = (WORD)(cmd[i++] >> 16) + 1;
@@ -152,6 +198,11 @@ static void TakeEngine( void )
 {
     cmds = 0;
     ring_free = 0;
+    fifo = 0;
+    fast_regs = (DWORD)Regs();
+    fast_limit = ((DWORD)wScreenX << 16 | wScreenY) + 0x80008000ul;
+    fast_kind = NOT_FAST;
+    copy_cntl = 0;
     if( m6->owner == OWNER_NONE ) {
         WR( R_SURFACE_CNTL, SURF_TRANSL_DIS );
         WR( R_RB3D_CNTL, 0 );
@@ -171,37 +222,10 @@ static void TakeEngine( void )
     WR( R_SRC_PITCH_OFFSET, now_from = screen_place );
     WR2( R_DP_BRUSH_BKGD_CLR, now_bg = 0, now_fg = 0 );
     WR2( R_BRUSH_DATA0, now_pat[0] = 0, now_pat[1] = 0 );
+    now_kind = 0;
     now_cntl = 0;                       /* not a possible one */
     now_dir = 0xFFFF;
     m6->owner = OWNER_GDI;
-}
-
-/* The two colours and the mask of an 8 x 8 brush. FALSE: more colours. */
-static BOOL TwoColours( BYTE FAR *px )
-{
-    WORD    y, x, bytes = wBpp / 8, have = 1;
-    DWORD   v;
-    BYTE    bits;
-
-    op_colour[0] = op_colour[1] = 0;
-    for( y = 0; y < 8; y++ ) {
-        bits = 0;
-        for( x = 0; x < 8; x++, px += bytes ) {
-            v = bytes == 1 ? *px : bytes == 2 ? *(WORD FAR *)px : *(DWORD FAR *)px;
-            if( !(x | y) )
-                op_colour[0] = v;
-            else if( v != op_colour[0] ) {
-                if( have == 1 ) {
-                    op_colour[1] = v;
-                    have = 2;
-                } else if( v != op_colour[1] )
-                    return( FALSE );
-                bits |= 1 << x;
-            }
-        }
-        ((BYTE *)op_pat)[y] = bits;
-    }
-    return( TRUE );
 }
 
 static void PlainColour( DWORD v )
@@ -236,6 +260,30 @@ static BOOL Mono( BYTE FAR *line, LPDRAWMODE lpMode )
     return( TRUE );
 }
 
+extern BOOL SameDwords( DWORD *a, DWORD FAR *b, WORD n );
+#pragma aux SameDwords =    \
+    ".386"                  \
+    "cld"                   \
+    "repe cmpsd"            \
+    "sete   al"             \
+    "cbw"                   \
+    parm [si] [es di] [cx] value [ax] modify exact [ax cx si di];
+
+/* Any 8 x 8 pixels. The same ones as before cost a comparison only. */
+static void Pixels( BYTE FAR *px )
+{
+    DWORD FAR *p = (DWORD FAR *)px;
+    WORD    i, n = wBpp * 2;
+
+    op_brush = GMC_BRUSH_8X8_COLOR;
+    if( now_kind == GMC_BRUSH_8X8_COLOR && SameDwords( now_px, p, n ) )
+        return;
+    now_kind = GMC_BRUSH_8X8_COLOR;
+    cmd[cmds++] = (DWORD)(n - 1) << 16 | R_BRUSH_DATA0 / 4;
+    for( i = 0; i < n; i++ )
+        cmd[cmds++] = now_px[i] = p[i];
+}
+
 /* The next operation is with this brush. FALSE: not by the engine. */
 static BOOL TakeBrush( BYTE FAR *lpBrush, LPDRAWMODE lpMode )
 {
@@ -248,10 +296,10 @@ static BOOL TakeBrush( BYTE FAR *lpBrush, LPDRAWMODE lpMode )
         PlainColour( *(DWORD FAR *)(lpBrush + BRUSH_BITS) );
         return( TRUE );
     }
-    op_brush = GMC_BRUSH_8X8_MONO | GMC_LEFT_IS_BIT0;
     if( lpBrush[0] & MS_BRUSH && lpBrush[0] & PATTERNMONO )
         return( Mono( lpBrush + BRUSH_MONO, lpMode ) );
-    return( TwoColours( lpBrush + BRUSH_BITS ) );
+    Pixels( lpBrush + BRUSH_BITS );
+    return( TRUE );
 }
 
 #define InVideo( p ) (IsDevBmp( p ) && (p)->deFlags & VRAM)
@@ -330,11 +378,12 @@ static void Prepare( void )
         WR( R_DST_PITCH_OFFSET, now_to = to_place );
     if( v != now_cntl )
         WR( R_DP_GUI_MASTER_CNTL, now_cntl = v );
-    if( op_brush == GMC_BRUSH_NONE )
+    if( op_brush == GMC_BRUSH_NONE || op_brush == GMC_BRUSH_8X8_COLOR )
         return;
     if( op_brush != GMC_BRUSH_SOLID ) {
-        if( op_pat[0] != now_pat[0] || op_pat[1] != now_pat[1] )
+        if( now_kind != 1 || op_pat[0] != now_pat[0] || op_pat[1] != now_pat[1] )
             WR2( R_BRUSH_DATA0, now_pat[0] = op_pat[0], now_pat[1] = op_pat[1] );
+        now_kind = 1;
         if( op_colour[0] != now_bg )
             WR( R_DP_BRUSH_BKGD_CLR, now_bg = op_colour[0] );
     }
@@ -342,7 +391,7 @@ static void Prepare( void )
         WR( R_DP_BRUSH_FRGD_CLR, now_fg = op_colour[1] );
 }
 
-BOOL WINAPI __loadds BitBlt( LPDIBENGINE lpDst, int dx, int dy, LPDIBENGINE lpSrc, int sx, int sy,
+BOOL WINAPI __loadds BitBltC( LPDIBENGINE lpDst, int dx, int dy, LPDIBENGINE lpSrc, int sx, int sy,
                              WORD w, WORD h, DWORD dwRop, BYTE FAR *lpBrush, LPDRAWMODE lpMode )
 {
     BYTE    rop = (BYTE)(dwRop >> 16);
@@ -378,14 +427,32 @@ BOOL WINAPI __loadds BitBlt( LPDIBENGINE lpDst, int dx, int dy, LPDIBENGINE lpSr
     Prepare();
     Direction( dir );
     if( op_src ) {
-        /* the source may be what the engine has just drawn */
-        WR( R_DSTCACHE_CTLSTAT, DC_FLUSH_ALL );
-        WR( R_WAIT_UNTIL, WAIT_2D_IDLECLEAN );
+        /* what the 2D engine has just drawn it can copy without a flush */
         if( from_place != now_from )
             WR( R_SRC_PITCH_OFFSET, now_from = from_place );
         WR( R_SRC_Y_X, (DWORD)(WORD)sy << 16 | (WORD)sx );
     }
     WR2( R_DST_Y_X, (DWORD)(WORD)dy << 16 | (WORD)dx, (DWORD)h << 16 | w );     /* starts it */
+    fast_kind = NOT_FAST;
+    if( lpDst == lpDriverPDevice ) {
+        if( op_src ) {
+            if( rop == 0xCC )
+                copy_cntl = now_cntl;
+        } else if( op_brush == GMC_BRUSH_NONE )
+            fast_kind = 0;
+        else if( op_brush == GMC_BRUSH_SOLID )
+            fast_kind = 1;
+        else if( op_brush == GMC_BRUSH_8X8_COLOR && *(WORD FAR *)(lpBrush + 2) != BS_HATCHED )
+            fast_kind = 2;
+        if( fast_kind != NOT_FAST ) {
+            fast_rop = rop;
+            fast_cntl = now_cntl;
+            if( lpBrush )
+                fast_brush = *(DWORD FAR *)lpBrush;
+            fast_mask = wBpp == 8 ? 0xFFul : wBpp == 16 ? 0xFFFFul : 0xFFFFFFFFul;
+            fast_px = wBpp * 2;
+        }
+    }
     End();
     return( TRUE );
 
@@ -418,6 +485,46 @@ static void Box( int l, int t, int r, int b )
     Room( 3 );
     WR2( R_DST_Y_X, (DWORD)(WORD)t << 16 | (WORD)l, (DWORD)(b - t) << 16 | (WORD)(r - l) );
 }
+
+/* A slanted line from its second run on, inside the clip. */
+static void LineRuns( int x, int y, int xs, int ys, BOOL flat, WORD major, WORD minor, int rest, WORD left )
+{
+    static RUNS r;                      /* the stack is in another segment */
+    WORD    n;
+    long    side = flat ? ys * 0x10000l : (long)xs;
+    BOOL    back = (flat ? xs : ys) < 0;
+
+    r.unit = flat ? 1 : 0x10000ul;
+    r.length = major / minor;
+    r.box = flat ? 0x10000ul | r.length : r.length << 16 | 1;
+    r.minus = 2 * (major % minor);
+    r.plus = 2 * minor;
+    r.rest = rest;
+    r.left = left;
+    r.back = back;
+    r.at = (DWORD)(WORD)y << 16 | (WORD)x;
+    r.next = flat ? 0x10000l : 1;
+    if( back ) {
+        r.at += 0x10001ul;
+        r.next += side;
+    } else
+        r.next = side - r.next;
+    if( !m6->ring )
+        Send();
+    while( r.left ) {
+        if( m6->ring ) {
+            Room( 3 * 32 );
+            n = Runs( &r, cmd + cmds + 1, 12, 32 );
+            cmds += n * 3;
+        } else {
+            if( fifo < 2 && !WaitFifo( 2 ) )
+                return;
+            n = Runs( &r, (DWORD FAR *)(Regs() + R_DST_Y_X), 0, fifo / 2 );
+            fifo -= n * 2;
+        }
+    }
+}
+#define LINE_RUNS   LineRuns
 
 #include "line.h"
 

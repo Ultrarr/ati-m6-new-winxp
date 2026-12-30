@@ -1,6 +1,7 @@
 /* A line one pixel wide, for ATIM6.DRV and ATIM6XP.DLL. The file that
  * includes this has clip, a RECT or RECTL, and Box( left, top, right, bottom ),
- * and defines TIES_LEFT for the rule of Windows XP.
+ * and defines TIES_LEFT for the rule of Windows XP. With
+ * LINE_RUNS that draws a line inside the clip from its second run on.
  * SPDX-License-Identifier: MIT */
 
 /* A line without its last point. Half way between two pixels GDI takes the
@@ -79,6 +80,29 @@ static void Line( int x0, int y0, int x1, int y1 )
         y0 += ys * (dx >= dy ? advance : first);
     }
     err = bias - 2 * (major - minor);
+#ifdef LINE_RUNS
+    /* along the major axis it is inside already */
+    if( dx >= dy ? y0 >= clip.top && y1 >= clip.top && y0 < clip.bottom && y1 < clip.bottom
+                 : x0 >= clip.left && x1 >= clip.left && x0 < clip.right && x1 < clip.right ) {
+        left = past - first;
+        run = err < 0 ? (2 * minor - 1 - err) / (2 * minor) : 0;
+        err += 2 * minor * run;         /* what is left of a step to the side */
+        if( ++run > left )
+            run = left;
+        if( dx >= dy ) {
+            Box( xs > 0 ? x0 : x0 - run + 1, y0, xs > 0 ? x0 + run : x0 + 1, y0 + 1 );
+            x0 += xs * run;
+            y0 += ys;
+        } else {
+            Box( x0, ys > 0 ? y0 : y0 - run + 1, x0 + 1, ys > 0 ? y0 + run : y0 + 1 );
+            y0 += ys * run;
+            x0 += xs;
+        }
+        if( left > run )
+            LINE_RUNS( x0, y0, xs, ys, dx >= dy, major, minor, err, left - run );
+        return;
+    }
+#endif
     for( left = past - first; left > 0; left -= run ) {
         run = err < 0 ? (2 * minor - 1 - err) / (2 * minor) : 0;
         err += 2 * minor * (run + 1) - 2 * major;

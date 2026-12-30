@@ -354,15 +354,34 @@ static void layout(GLenum mode, int has_rq)
     }
 }
 
+/* a float moved without the FPU */
+typedef DWORD __attribute__((may_alias)) MOVED;
+
 /* ---------------------------------------------------------- positions */
 
-typedef union { float f; DWORD d; LONG i; } BITS;
+typedef union __attribute__((may_alias)) { float f; DWORD d; LONG i; } BITS;
 #define SIGN_OF(f) (((BITS){ (f) }).d >> 31)
 
-static inline int code_of(const float *c)
+static inline __attribute__((always_inline)) int code_of(const float *c)
 {
     float w = c[3];
-    int code = (int)(SIGN_OF(w + c[0]) * C_LEFT | SIGN_OF(w - c[0]) * C_RIGHT | SIGN_OF(w + c[1]) * C_BOTTOM |
+    const BITS *b = (const BITS *)c;
+    int code;
+    /* most are inside; positive floats compare as numbers do */
+    if (LIKELY(b[3].i > 0 && (LONG)(b[0].d & 0x7FFFFFFF) <= b[3].i && (LONG)(b[1].d & 0x7FFFFFFF) <= b[3].i &&
+               (LONG)(b[2].d & 0x7FFFFFFF) <= b[3].i))
+        return 0;
+    if (b[3].i > 0) {
+        const LONG most = b[3].i, x = b[0].i, y = b[1].i, z = b[2].i;
+        code = 0;
+        if ((x & 0x7FFFFFFF) > most)
+            code = x < 0 ? C_LEFT : C_RIGHT;
+        if ((y & 0x7FFFFFFF) > most)
+            code |= y < 0 ? C_BOTTOM : C_TOP;
+        if ((z & 0x7FFFFFFF) > most)
+            code |= z < 0 ? C_NEAR : C_FAR;
+    } else
+        code = (int)(SIGN_OF(w + c[0]) * C_LEFT | SIGN_OF(w - c[0]) * C_RIGHT | SIGN_OF(w + c[1]) * C_BOTTOM |
                      SIGN_OF(w - c[1]) * C_TOP | SIGN_OF(w + c[2]) * C_NEAR | SIGN_OF(w - c[2]) * C_FAR);
     if (code & 15) {
         float x = w * gc->gx, y = w * gc->gy;
@@ -385,11 +404,11 @@ static inline void place(HV *h, const float *c)
 
 /* all positions of a piece; the bits that some have in the low half of the
  * answer, those that all have in the high one */
-static DWORD positions(const ATTR *a, int n, HV *to)
+static inline __attribute__((always_inline)) DWORD positions_of(const ATTR *a, int n, HV *to, const int size, const BOOL affine)
 {
     const float *m = gc->mvp.m;
     const BYTE *p = a->p;
-    const int stride = a->stride, step = chip.stride, size = a->size;
+    const int stride = a->stride, step = chip.stride;
     const float sx = gc->sx, sy = gc->sy, sz = gc->sz, ox = gc->ox, oy = gc->oy, oz = gc->oz;
     DWORD some = 0, all = 0xFFFF;
 
@@ -436,6 +455,13 @@ static DWORD positions(const ATTR *a, int n, HV *to)
         }
     }
     return some | all << 16;
+}
+
+static inline __attribute__((always_inline)) DWORD positions(const ATTR *a, int n, HV *to)
+{
+    if (a->size == 3)
+        return affine ? positions_of(a, n, to, 3, TRUE) : positions_of(a, n, to, 3, FALSE);
+    return positions_of(a, n, to, a->size, affine);
 }
 
 static void eye_positions(const ATTR *a, int n)
@@ -811,15 +837,38 @@ static void put_line(const HV *a, const HV *b)
     else
         put_quad(a, b, half, 0);
 }
+/* a is of the vertex buffer */
 static void put_point(const HV *a, float size)
 {
-    BYTE two[2][VB_STRIDE];
-    float half = size * 0.5f;
-    CopyMemory(two[0], a, (DWORD)chip.stride);
-    CopyMemory(two[1], a, (DWORD)chip.stride);
-    ((HV *)two[0])->x -= half;
-    ((HV *)two[1])->x += half;
-    put_quad((HV *)two[0], (HV *)two[1], 0, half);
+    const float half = size * 0.5f, x0 = a->x - half, x1 = a->x + half, y0 = a->y - half, y1 = a->y + half;
+    const int dwords = chip.stride / 4, turned = chip.cull == 1 ? 2 : 0;
+    DWORD own[VB_STRIDE / 4], *to;
+    WORD *x;
+    int n;
+
+    if (RARELY(cur_top + 4 > VB_SIZE)) {        /* what a is may go */
+        CopyMemory(own, a, (DWORD)chip.stride);
+        a = (const HV *)own;
+        room_for(4);
+    }
+    n = cur_top;
+    to = (DWORD *)hv(n);
+    for (int i = 0; i < 4; i++, to += dwords) {
+        HV *h = (HV *)to;
+        for (int k = 2; k < dwords; k++)
+            to[k] = ((const MOVED *)a)[k];
+        h->x = i == 1 || i == 2 ? x1 : x0;
+        h->y = i < 2 ? y0 : y1;
+    }
+    chip.nv = cur_top = n + 4;
+    x = chip_triangles(2);
+    x[0] = x[3] = (WORD)n;
+    x[1] = (WORD)(n + 1 + turned);
+    x[2] = x[4] = (WORD)(n + 2);
+    x[5] = (WORD)(n + 3 - turned);
+    chip.index = x + 6;
+    if (chip.nv < cur_top)
+        chip.nv = cur_top;
 }
 
 /* --------------------------------------- selection and feedback */
@@ -1109,8 +1158,29 @@ static void slow_primitive(GLenum mode, const WORD *x, int n)
             slow_line(X(n - 1), X(0));
         break;
     case GL_TRIANGLES:
-        for (i = 0; i + 2 < n; i += 3)
+        for (i = 0; i + 2 < n; i += 3) {
+            if (!(pipe & P_FACES)) {    /* most of a mesh is not cut */
+                const int most = (n - i) / 3 < 256 ? (n - i) / 3 : 256;
+                WORD *o = chip_triangles(most);
+                for (int k = 0; k < most; k++, i += 3) {
+                    const int a = X(i + 2), b = X(i), c = X(i + 1);
+                    if (codes[a] & codes[b] & codes[c] & C_REJECT)
+                        continue;
+                    if ((codes[a] | codes[b] | codes[c]) & C_CUT)
+                        break;
+                    o[0] = (WORD)(cur_base + a);
+                    o[1] = (WORD)(cur_base + b);
+                    o[2] = (WORD)(cur_base + c);
+                    o += 3;
+                }
+                chip.index = o;
+                if (chip.nv < cur_top)
+                    chip.nv = cur_top;
+                if (i + 2 >= n)
+                    break;
+            }
             slow_triangle(X(i + 2), X(i), X(i + 1), EDGE(i + 2) | EDGE(i) << 1 | EDGE(i + 1) << 2);
+        }
         break;
     case GL_TRIANGLE_STRIP:
         for (i = 0; i + 2 < n; i++)
@@ -1286,15 +1356,14 @@ static void draw(GLenum mode, const BATCH *b, int nv, const WORD *x, int n)
 static void iv_batch(BATCH *b)
 {
     const BYTE *p = (const BYTE *)iv;
-    ZeroMemory(b, sizeof *b);
+    b->rgba = FALSE;
     b->pos = (ATTR){ p, sizeof(IV), 3 };
     b->col = (const BYTE *)&iv->argb;
     b->cstride = sizeof(IV);
     for (int k = 0; k < chip.stages; k++) {
         const int u = chip.unit[k];
         b->st[k] = (ATTR){ (const BYTE *)(u ? iv->more[u - 1] : &iv->s), sizeof(IV), 2 };
-        if (gc->has_rq)
-            b->rq[k] = (ATTR){ (const BYTE *)iv->rq[u], sizeof(IV), 2 };
+        b->rq[k] = (ATTR){ gc->has_rq ? (const BYTE *)iv->rq[u] : NULL, sizeof(IV), 2 };
     }
     b->nrm = (ATTR){ (const BYTE *)&iv->nx, sizeof(IV), 3 };
     b->has_rq = gc->has_rq;
@@ -1331,9 +1400,15 @@ API(void, Begin)(GLenum mode)
         ready(FALSE);
     if (gc->dirty & (D_PIPE | D_LIGHT | D_MATRIX | D_VIEW))
         choose();
-    gc->has_rq = 0;
-    for (int u = 0; u < UNITS; u++)
-        gc->has_rq |= (BYTE)((gc->st[u][2] != 0) | (gc->st[u][3] != 1) << 1);
+    {
+        DWORD r = 0, q = 0;             /* anything but 0 and 1 */
+        for (int u = 0; u < UNITS; u++) {
+            const MOVED *s = (const MOVED *)gc->st[u];
+            r |= s[2];
+            q |= s[3] ^ 0x3F800000;
+        }
+        gc->has_rq = (BYTE)(!(r << 1) ? !q ? 0 : 2 : !q ? 1 : 3);
+    }
     gc->more = (BYTE)((pipe & (P_LIGHT | P_COORDS) ? MORE_N : 0) | (gc->has_rq ? MORE_RQ : 0) |
                       (chip.unit[0] > 0 || chip.stages > 1 ? MORE_ST : 0));
     gc->next = iv;
@@ -1396,9 +1471,6 @@ API(void, End)(void)
         draw_iv(mode, n);
     gc->next = iv;
 }
-
-/* a float moved without the FPU */
-typedef DWORD __attribute__((may_alias)) MOVED;
 
 static inline void vertex(float x, float y, float z)
 {
@@ -1469,6 +1541,10 @@ V2(d, GLdouble) V2(f, GLfloat) V2(i, GLint) V2(s, GLshort)
 static inline void color4f(float r, float g, float b, float a)
 {
     float *c = gc->color;
+    const BITS *had = (const BITS *)c;
+    const BITS R = { r }, G = { g }, B = { b }, A = { a };
+    if (had[0].d == R.d && had[1].d == G.d && had[2].d == B.d && had[3].d == A.d && gc->color_exact)
+        return;                         /* programs often repeat it */
     c[0] = r; c[1] = g; c[2] = b; c[3] = a;
     gc->color_exact = 1;
     gc->argb = pack_argb(r, g, b, a);
@@ -1492,7 +1568,15 @@ static inline void color4b(DWORD r, DWORD g, DWORD b, DWORD a)
 #define FROM_US(v) ((float)(v) * (1.0f / 65535))
 COLORS(f, GLfloat, color4f, 1.0f, SAME)
 COLORS(d, GLdouble, color4f, 1.0f, FLOAT)
-COLORS(ub, GLubyte, color4b, 255, SAME)
+API(void, Color3ub)(GLubyte r, GLubyte g, GLubyte b) { color4b(r, g, b, 255); }
+API(void, Color3ubv)(const GLubyte *v) { color4b(v[0], v[1], v[2], 255); }
+API(void, Color4ub)(GLubyte r, GLubyte g, GLubyte b, GLubyte a) { color4b(r, g, b, a); }
+API(void, Color4ubv)(const GLubyte *v)
+{
+    const DWORD c = *(const MOVED *)v;
+    gc->argb = (c & 0xFF00FF00) | (c & 255) << 16 | (c >> 16 & 255);
+    gc->color_exact = 0;
+}
 COLORS(b, GLbyte, color4f, 1.0f, FROM_B)
 COLORS(s, GLshort, color4f, 1.0f, FROM_S)
 COLORS(i, GLint, color4f, 1.0f, FROM_I)

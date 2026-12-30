@@ -1091,6 +1091,8 @@ static void place_cube(int unit, const SURF *t)
 /* Only the first unit turns them into colours (Mesa). */
 static BOOL is_yuv(const SURF *t) { return t->chip == CHIP_YUY2 || t->chip == CHIP_UYVY; }
 
+static int placed_levels[UNITS];       /* the levels that the unit's filter was made for; 0: none of the usual ones */
+
 /* what depends on the texture alone: its place, size and levels */
 static inline __attribute__((always_inline)) void place_texture(int n, const CONTEXT3D *c, const DWORD *s, const SURF *t, DWORD rest_of_format)
 {
@@ -1100,6 +1102,7 @@ static inline __attribute__((always_inline)) void place_texture(int n, const CON
     const DWORD aniso = s[D3DTSS_MINFILTER] != D3DTFN_ANISOTROPIC || most < 2 || t->chip == DUDV ? 0 : most < 4 ? 1 : most < 8 ? 2 : most < 16 ? 3 : 4;
     DWORD f = s[D3DTSS_MAGFILTER] >= D3DTFG_LINEAR ? TF_MAG_LINEAR : 0;
 
+    placed_levels[n] = t->cube || t->odd ? 0 : t->levels;
     if (t->cube) {              /* without levels, and each face ends at its edges */
         place_cube(n, t);
         n = UNIT + n * UNIT_REGS;
@@ -1140,6 +1143,19 @@ static inline BOOL like(const SURF *t, const SURF *old)
     return old && t && t->chip == old->chip && t->alpha == old->alpha && t->black == old->black && !t->cube;
 }
 
+/* the same for the unit's registers: the filter stays as well when the number
+ * of levels does, because no other state has changed */
+static inline void replace_texture(int u, const CONTEXT3D *c, const DWORD *s, const SURF *t)
+{
+    const int n = UNIT + u * UNIT_REGS;
+    const DWORD rest = held[n + TXFORMAT] & ~SIZE_BITS;
+    if (!t->odd && t->levels == placed_levels[u]) {
+        set(n + TXFORMAT, rest | (DWORD)t->lw << 8 | (DWORD)t->lh << 12);
+        set(n + TXOFFSET, card + t->ofs);
+    } else
+        place_texture(u, c, s, t, rest);
+}
+
 static BOOL retexture(const CONTEXT3D *c, DWORD which)
 {
     which &= stages;
@@ -1149,7 +1165,7 @@ static BOOL retexture(const CONTEXT3D *c, DWORD which)
         SURF *t = texture(c, 0);
         if (!like(t, bound[0]) || unit_of[0])
             return FALSE;
-        place_texture(0, c, c->tss[0], t, held[UNIT + TXFORMAT] & ~SIZE_BITS);
+        replace_texture(0, c, c->tss[0], t);
         bound[0] = t;
     }
     for (int n = 1; which >> n; n++)
@@ -1158,7 +1174,7 @@ static BOOL retexture(const CONTEXT3D *c, DWORD which)
             const int u = unit_of[n];
             if (!like(t, bound[n]))
                 return FALSE;
-            place_texture(u, c, c->tss[n], t, held[UNIT + u * UNIT_REGS + TXFORMAT] & ~SIZE_BITS);
+            replace_texture(u, c, c->tss[n], t);
             bound[n] = t;
         }
     return TRUE;
@@ -1662,6 +1678,14 @@ static DWORD *copy(DWORD *o, const BYTE *v, const WORD *x, DWORD n)
     const DWORD size = stride;
     if (x && vs.whole) {
         const DWORD dwords = vs.size;
+        if (dwords == 8) {              /* the usual ones */
+            for (; n; n--, x++, o += 8) {
+                const DWORD *p = (const DWORD *)(v + *x * size);
+                o[0] = p[0]; o[1] = p[1]; o[2] = p[2]; o[3] = p[3];
+                o[4] = p[4]; o[5] = p[5]; o[6] = p[6]; o[7] = p[7];
+            }
+            return o;
+        }
         for (; n; n--, x++) {
             const DWORD *p = (const DWORD *)(v + *x * size);
             o[0] = p[0]; o[1] = p[1]; o[2] = p[2]; o[3] = p[3]; o[4] = p[4];
@@ -1754,7 +1778,9 @@ static BOOL shared(DWORD type, const BYTE *v, const WORD *x, DWORD n)
 {
     DWORD least = said_least, most, count = said, chip, *o;
 
-#define NO_GAIN (count > 0x8000 || count * vs.size + n > n * vs.size)
+/* As many vertices as indices go this way too: they are copied at once then,
+ * not one by one. */
+#define NO_GAIN (count > 0x8000 || count > n)
     for (int i = 0; i < 2; i++) {
         if (i || !count || NO_GAIN) {
             least = most = x[0];
@@ -1783,10 +1809,20 @@ static BOOL shared(DWORD type, const BYTE *v, const WORD *x, DWORD n)
 /* n vertices as one primitive, in several packets when there are many */
 static void emit(DWORD type, const BYTE *v, const WORD *x, DWORD n)
 {
-    const DWORD most = PACKET_DWORDS / vs.size / 6 * 6;
     const BYTE *first = x ? v + *x * stride : v;
+    DWORD most;
     DWORD again = 0;                    /* vertices that the next packet repeats */
+    WORD fan[4];
 
+    if (n == 6 && type == TRIANGLES && x && x[3] == x[0] && x[4] == x[2] && !vs.flat) {
+        fan[0] = x[0];                  /* four corners, as programs draw them: a third less to copy */
+        fan[1] = x[1];
+        fan[2] = x[2];
+        fan[3] = x[5];
+        x = fan;
+        n = 4;
+        type = FAN;
+    }
     if (x && n >= INDEXED_LEAST) {
         if (n > INDEXED_MOST)
             said = 0;                   /* each packet takes a part of them */
@@ -1799,6 +1835,11 @@ static void emit(DWORD type, const BYTE *v, const WORD *x, DWORD n)
         if (n <= INDEXED_MOST && shared(type, v, x, n))
             return;
     }
+    if (n * vs.size <= PACKET_DWORDS) { /* nearly always; and no division */
+        out = copy(begin(type, n), v, x, n);
+        return;
+    }
+    most = PACKET_DWORDS / vs.size / 6 * 6;
     if (type == STRIP)
         again = 2;
     else if (type == LINE_STRIP || type == FAN)

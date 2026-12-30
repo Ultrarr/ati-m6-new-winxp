@@ -1215,6 +1215,42 @@ static void s_binding(void)
     glDeleteTextures(6, n);
     ERR(0);
 }
+/* rows long enough for the driver to convert several pixels at once: the
+ * texture must be the same as when it is given pixel by pixel */
+static void s_rows(void)
+{
+    static const GLint kind[4] = { GL_RGB5, GL_RGB5_A1, GL_RGBA4, GL_RGBA8 };
+    static const GLenum order[2] = { GL_RGBA, GL_BGRA_EXT };
+    enum { WIDE = 32, HIGH = 4 };
+    static BYTE t[WIDE * HIGH * 4], at_once[WIDE * HIGH * 4], one_by_one[WIDE * HIGH * 4];
+    DWORD r = 1;
+    for (int i = 0; i < (int)sizeof t; i++)
+        t[i] = (BYTE)((r = r * 69069 + 1) >> 24);
+    for (int k = 0; k < 4; k++)
+        for (int o = 0; o < (has("GL_EXT_bgra") ? 2 : 1); o++)
+            for (int path = 0; path < 2; path++) {
+                int differ = 0;
+                /* the second time by the code for glPixelTransfer, which is another */
+                glPixelTransferf(GL_RED_SCALE, path ? 0.5f : 1);
+                glPixelTransferf(GL_RED_BIAS, 0);
+                glTexImage2D(GL_TEXTURE_2D, 0, kind[k], WIDE, HIGH, 0, order[o], GL_UNSIGNED_BYTE, NULL);
+                for (int y = 0; y < HIGH; y++)
+                    for (int x = 0; x < WIDE; x++)
+                        glTexSubImage2D(GL_TEXTURE_2D, 0, x, y, 1, 1, order[o], GL_UNSIGNED_BYTE, t + 4 * (y * WIDE + x));
+                glPixelTransferf(GL_RED_SCALE, 1);
+                glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, one_by_one);
+                glPixelTransferf(GL_RED_SCALE, path ? 0.5f : 1);
+                glTexImage2D(GL_TEXTURE_2D, 0, kind[k], WIDE, HIGH, 0, order[o], GL_UNSIGNED_BYTE, t);
+                /* and a part that is no whole number of fours */
+                glTexSubImage2D(GL_TEXTURE_2D, 0, 3, 1, 13, 1, order[o], GL_UNSIGNED_BYTE, t + 4 * (WIDE + 3));
+                glPixelTransferf(GL_RED_SCALE, 1);
+                glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, at_once);
+                for (int i = 0; i < (int)sizeof t; i++)
+                    differ += at_once[i] != one_by_one[i];
+                is(differ, 0, "bytes that differ from those given one by one");
+                ERR(0);
+            }
+}
 static void s_palette(void)
 {
     PFNGLCOLORTABLEEXTPROC ColorTable = (PFNGLCOLORTABLEEXTPROC)wglGetProcAddress("glColorTableEXT");
@@ -2335,7 +2371,7 @@ static const struct { const char *name; void (*f)(void); } scenes[] = {
     { "masks", s_mask }, { "swap", s_swap }, { "floor", s_floor }, { "dark", s_dark }, { "passes", s_passes },
     { "combine", s_combine }, { "q", s_q }, { "reflection", s_reflect }, { "cube maps", s_cube }, { "DXT", s_dxt }, { "wrapping", s_wrap },
     { "stencil", s_stencil }, { "polygon offset", s_offset }, { "colour masks", s_colour_masks }, { "sizes", s_sizes }, { "anisotropy", s_aniso }, { "texture names", s_names },
-    { "thin triangles", s_thin }, { "shared palette", s_shared }, { "many palettes", s_palettes } };
+    { "thin triangles", s_thin }, { "shared palette", s_shared }, { "many palettes", s_palettes }, { "long rows", s_rows } };
 
 static void save(int n)
 {

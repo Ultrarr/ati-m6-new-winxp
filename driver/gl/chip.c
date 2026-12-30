@@ -27,6 +27,7 @@ static BYTE *states_end;
 #define NO_VALUE 0xDEADBEEF
 static DWORD held_rs[256], held_ts[UNITS][32];
 static struct { DWORD x, y, w, h; } held_view;
+static struct SAMPLED { GLenum min, mag, wrap_s, wrap_t; int target; DWORD bias, aniso; } sampled[UNITS];
 
 /* ---------------------------------------------------------- commands */
 
@@ -102,11 +103,9 @@ static void rs(DWORD state, DWORD value)
     states_end = cmd;
 }
 
-static void ts(int stage, DWORD state, DWORD value)
+static void tell_ts(int stage, DWORD state, DWORD value)
 {
     D3DHAL_DP2TEXTURESTAGESTATE *p;
-    if (held_ts[stage][state] == value)
-        return;
     held_ts[stage][state] = value;
     if (states_end == cmd && !chip.index && open_states->bCommand == D3DDP2OP_TEXTURESTAGESTATE && cmd + 8 <= chip.end) {
         open_states->wPrimitiveCount++;
@@ -120,6 +119,12 @@ static void ts(int stage, DWORD state, DWORD value)
     p->TSState = (WORD)state;
     p->dwValue = value;
     states_end = cmd;
+}
+
+static inline void ts(int stage, DWORD state, DWORD value)
+{
+    if (held_ts[stage][state] != value)
+        tell_ts(stage, state, value);
 }
 
 static DWORD vertex_type;
@@ -385,6 +390,8 @@ static void nothing_held(void)
     for (int i = 0; i < 32; i++)
         for (int k = 0; k < UNITS; k++)
             held_ts[k][i] = NO_VALUE;
+    for (int k = 0; k < UNITS; k++)
+        sampled[k].min = 0;
     held_view.w = 0;
     chip.offset = TRUE;
 }
@@ -745,8 +752,19 @@ static void show(int stage, const TEX *t, float bias)
 {
     static const BYTE min[4] = { D3DTFN_POINT, D3DTFN_LINEAR, D3DTFN_POINT, D3DTFN_LINEAR };
     const DWORD filter = min[t->min & 3];       /* the last bit of all six names */
-    union { float f; DWORD d; } b = { bias };
+    union { float f; DWORD d; } b = { bias }, aniso = { t->aniso };
+    struct SAMPLED *s = &sampled[stage];
     ts(stage, D3DTSS_TEXTUREMAP, t->handle);
+    if (s->min == t->min && s->mag == t->mag && s->wrap_s == t->wrap_s && s->wrap_t == t->wrap_t &&
+        s->target == t->target && s->bias == b.d && s->aniso == aniso.d)
+        return;                         /* as the texture before, which is usual */
+    s->min = t->wrap_s == GL_CLAMP_TO_BORDER || t->wrap_t == GL_CLAMP_TO_BORDER ? 0 : t->min;  /* 0: the border may differ */
+    s->mag = t->mag;
+    s->wrap_s = t->wrap_s;
+    s->wrap_t = t->wrap_t;
+    s->target = t->target;
+    s->bias = b.d;
+    s->aniso = aniso.d;
     ts(stage, D3DTSS_ADDRESSU, wrap(t->wrap_s));
     ts(stage, D3DTSS_ADDRESSV, t->target ? wrap(t->wrap_t) : D3DTADDRESS_CLAMP);
     if (t->wrap_s == GL_CLAMP_TO_BORDER || t->wrap_t == GL_CLAMP_TO_BORDER)

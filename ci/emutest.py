@@ -213,6 +213,10 @@ def test(a, base, name, lines, want, timeout):
         ok = False
     ran = [s for s in log.splitlines() if s.startswith("RUN exit")]
     ok = ok and ran == ["RUN exit 0"] * len(lines) and all(w in log for w in want) and "FAIL" not in log
+    if name == "d3dtest_8mb" and not ok:
+        for line in log.splitlines():
+            if "KiB video memory" in line or "texture uploads" in line:
+                print(f"{name}: {line}")
     if name.startswith("d3dtest"):
         ok = scene_sums(m, log) and ok
     if name == "d3bench":

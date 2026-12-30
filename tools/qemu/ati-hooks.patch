@@ -95,6 +95,13 @@
  static const MemoryRegionOps ati_mm_ops = {
      .read = ati_mm_read,
      .write = ati_mm_write,
+@@ -982,5 +1023,5 @@
+     if (s->dev_id == PCI_DEVICE_ID_ATI_RADEON_QY &&
+-        s->vga.vram_size_mb < 16) {
++        s->vga.vram_size_mb != 8 && s->vga.vram_size_mb < 16) {
+         warn_report("Too small video memory for device id");
+         s->vga.vram_size_mb = 16;
+     }
 @@ -1017,6 +1058,7 @@
      /* most interrupts are not yet emulated but MacOS needs at least VBlank */
      dev->config[PCI_INTERRUPT_PIN] = 1;

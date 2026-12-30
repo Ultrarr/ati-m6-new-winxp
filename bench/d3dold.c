@@ -324,8 +324,16 @@ static HRESULT draw_primitives(struct dev *v, int n)
     TRY(IDirect3DDevice2_BeginScene(v->d2));
     for (unsigned i = 0; i < NDEF; i++)
         IDirect3DDevice2_SetRenderState(v->d2, (D3DRENDERSTATETYPE)defaults[i].s, value(v, &defaults[i], scenes[n].tex));
-    for (int i = 0; i < 6 && scenes[n].s[i].s; i++)
+    BOOL primed = FALSE;
+    for (int i = 0; i < 6 && scenes[n].s[i].s; i++) {
+        /* Start the linear and mip scenes with point sampling on the same
+         * texture. The next rectangle must pick up the legacy filters. */
+        if (!primed && (scenes[n].s[i].s == D3DRENDERSTATE_TEXTUREMAG || scenes[n].s[i].s == D3DRENDERSTATE_TEXTUREMIN)) {
+            TRY(IDirect3DDevice2_DrawPrimitive(v->d2, D3DPT_TRIANGLESTRIP, D3DVT_TLVERTEX, t, 4, D3DDP_DONOTCLIP));
+            primed = TRUE;
+        }
         IDirect3DDevice2_SetRenderState(v->d2, (D3DRENDERSTATETYPE)scenes[n].s[i].s, scenes[n].s[i].v);
+    }
     for (unsigned i = 0; i < NV; i += 4)
         TRY(IDirect3DDevice2_DrawPrimitive(v->d2, D3DPT_TRIANGLESTRIP, D3DVT_TLVERTEX, t + i, 4, D3DDP_DONOTCLIP));
     return IDirect3DDevice2_EndScene(v->d2);

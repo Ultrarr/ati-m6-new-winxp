@@ -378,7 +378,19 @@ static void foggy(void) { quad(0, 0, W, H, .5f, 0xFFFF4020, 0x8020C0FF, 0xFF0000
 static void foggy_even(void) { quad(0, 0, W, H, .5f, 0xFF60C080, 0x8060C080, 0xFF000000, 0x10000000); }
 
 static void s_shaded(void) { shaded(); }
-static void s_565(void) { tex(0, T565); shaded(); }
+/* Turning the key off must let even the green texels write depth. The
+ * final rectangle then passes the equality test everywhere. */
+static void s_565(void)
+{
+    tex(0, TKEYED);
+    rs(D3DRENDERSTATE_COLORKEYENABLE, TRUE);
+    plain();
+    rs(D3DRENDERSTATE_COLORKEYENABLE, FALSE);
+    plain();
+    tex(0, T565);
+    rs(D3DRENDERSTATE_ZFUNC, D3DCMP_EQUAL);
+    shaded();
+}
 static void s_1555(void) { tex(0, T1555); alpha_blend(); shaded(); }
 static void s_4444(void) { tex(0, T4444); alpha_blend(); shaded(); }
 static void s_8888(void) { tex(0, T8888); alpha_blend(); op(0, D3DTOP_MODULATE, D3DTOP_MODULATE); shaded(); }
@@ -473,7 +485,17 @@ static void s_mod2x_factor(void)
     ts(0, D3DTSS_COLORARG2, D3DTA_TFACTOR);
     s_mod2x();
 }
-static void s_keyed(void) { tex(0, TKEYED); rs(D3DRENDERSTATE_COLORKEYENABLE, TRUE); plain(); }
+/* Same format, new surface. Only the second one has a colour key. */
+static void s_keyed(void)
+{
+    rs(D3DRENDERSTATE_COLORKEYENABLE, TRUE);
+    tex(0, T565);
+    rs(D3DRENDERSTATE_ZFUNC, D3DCMP_NEVER);
+    plain();
+    tex(0, TKEYED);
+    rs(D3DRENDERSTATE_ZFUNC, D3DCMP_LESSEQUAL);
+    plain();
+}
 static void s_clamp(void)
 {
     struct vtx v[4] = { at(0, 0, .5f, 1, WHITE, NONE, -1, -1), at(W, 0, .5f, 1, WHITE, NONE, 2, -1),
@@ -713,7 +735,14 @@ static void s_lod_bias(void)
     ts(0, D3DTSS_MIPMAPLODBIAS, bias.d);
     s_mips();
 }
-static void s_linear(void) { ts(0, D3DTSS_MAGFILTER, D3DTFG_LINEAR); ts(0, D3DTSS_MINFILTER, D3DTFN_LINEAR); tex(0, T565); plain(); }
+static void s_linear(void)
+{
+    tex(0, T565);
+    plain();
+    ts(0, D3DTSS_MAGFILTER, D3DTFG_LINEAR);
+    ts(0, D3DTSS_MINFILTER, D3DTFN_LINEAR);
+    plain();                 /* same surface and levels, different filter */
+}
 static void s_trilinear(void)
 {
     ts(0, D3DTSS_MINFILTER, D3DTFN_LINEAR);

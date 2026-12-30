@@ -1144,12 +1144,29 @@ static inline BOOL like(const SURF *t, const SURF *old)
     return old && t && t->chip == old->chip && t->alpha == old->alpha && t->black == old->black && !t->cube;
 }
 
-/* the same for the unit's registers: the filter stays as well when the number
- * of levels does, because no other state has changed */
-static inline void replace_texture(int u, const CONTEXT3D *c, const DWORD *s, const SURF *t)
+/* The key belongs to the surface, even when the next texture has the same
+ * format and size. Only stage zero uses it. */
+static DWORD texture_key(const SURF *t)
+{
+    if (is_yuv(t) || !t->lcl || !(t->lcl->dwFlags & DDRAWISURF_HASCKEYSRCBLT))
+        return 0;
+    set(KEYCLR, t->lcl->ddckCKSrcBlt.dwColorSpaceLowValue);
+    set(KEYMASK, t->chip == 6 ? 0xFFFFFF : t->chip == 2 || t->chip == CHIP_I8 ? 0xFF : 0xFFFF);
+    return TX_KEY;
+}
+
+/* Invalidate just the filter. Even if the next texture has the same number
+ * of levels, replace_texture must now go through place_texture. */
+static DWORD refilter(int stage)
+{
+    placed_levels[unit_of[stage]] = 0;
+    return NEW_TEXTURE(stage);
+}
+
+static inline void replace_texture(int u, const CONTEXT3D *c, const DWORD *s, const SURF *t, DWORD key)
 {
     const int n = UNIT + u * UNIT_REGS;
-    const DWORD rest = held[n + TXFORMAT] & ~SIZE_BITS;
+    const DWORD rest = (held[n + TXFORMAT] & ~(SIZE_BITS | TX_KEY)) | key;
     if (!t->odd && t->levels == placed_levels[u]) {
         set(n + TXFORMAT, rest | (DWORD)t->lw << 8 | (DWORD)t->lh << 12);
         set(n + TXOFFSET, card + t->ofs);
@@ -1166,7 +1183,7 @@ static BOOL retexture(const CONTEXT3D *c, DWORD which)
         SURF *t = texture(c, 0);
         if (!like(t, bound[0]) || unit_of[0])
             return FALSE;
-        replace_texture(0, c, c->tss[0], t);
+        replace_texture(0, c, c->tss[0], t, c->rs[D3DRENDERSTATE_COLORKEYENABLE] ? texture_key(t) : 0);
         bound[0] = t;
     }
     for (int n = 1; which >> n; n++)
@@ -1175,7 +1192,7 @@ static BOOL retexture(const CONTEXT3D *c, DWORD which)
             const int u = unit_of[n];
             if (!like(t, bound[n]))
                 return FALSE;
-            replace_texture(u, c, c->tss[n], t);
+            replace_texture(u, c, c->tss[n], t, 0);
             bound[n] = t;
         }
     return TRUE;
@@ -1582,15 +1599,12 @@ static BOOL prepare(CONTEXT3D *c)
             DWORD f = (t->chip & 31) | (t->alpha ? TX_ALPHA : 0) | TX_ROUTE(vs.route[n]) |
                       (rs[D3DRENDERSTATE_TEXTUREPERSPECTIVE] ? TX_PERSPECTIVE : 0);
             pp |= PP_TEX(u);
-            if (!n && rs[D3DRENDERSTATE_COLORKEYENABLE] && !is_yuv(t) && t->lcl && t->lcl->dwFlags & DDRAWISURF_HASCKEYSRCBLT) {
-                f |= TX_KEY;
-                set(KEYCLR, t->lcl->ddckCKSrcBlt.dwColorSpaceLowValue);
-                set(KEYMASK, t->chip == 6 ? 0xFFFFFF : t->chip == 2 || t->chip == CHIP_I8 ? 0xFF : 0xFFFF);
-            }
+            if (!n && rs[D3DRENDERSTATE_COLORKEYENABLE])
+                f |= texture_key(t);
             if (s[D3DTSS_ADDRESSU] == D3DTADDRESS_BORDER || s[D3DTSS_ADDRESSV] == D3DTADDRESS_BORDER)
                 set(UNIT + u * UNIT_REGS + TXBORDER, s[D3DTSS_BORDERCOLOR]);
             place_texture(u, c, s, t, f);
-            if (!t->cube && !rs[D3DRENDERSTATE_COLORKEYENABLE])
+            if (!t->cube)
                 bound[n] = t;
         }
         stages |= NEW_TEXTURE(n);
@@ -2238,14 +2252,18 @@ static void load_texture(CONTEXT3D *c, const D3DHAL_DP2TEXBLT *p)
                                                       : (SOURCE){ .lcl = face_of(s->lcl, i) }, p->rSrc, p->pDest.x, p->pDest.y);
 }
 
-/* The texture states of the interfaces before DirectX 7, as the stages'. */
-static void old_state(CONTEXT3D *c, DWORD rs, DWORD v)
+/* The older texture states alias stage zero. Compare against the stage,
+ * since a texture stage command may have changed it since the last render
+ * state command. */
+static DWORD render_change(CONTEXT3D *c, DWORD rs, DWORD v)
 {
     DWORD *t = c->tss[0];
     switch (rs) {
     case D3DRENDERSTATE_TEXTUREHANDLE:
+        if (t[D3DTSS_TEXTUREMAP] == v)
+            return FRESH;
         t[D3DTSS_TEXTUREMAP] = v;
-        break;
+        return NEW_TEXTURE(0);
     case D3DRENDERSTATE_TEXTUREADDRESS:
         t[D3DTSS_ADDRESSU] = t[D3DTSS_ADDRESSV] = v;
         break;
@@ -2256,15 +2274,20 @@ static void old_state(CONTEXT3D *c, DWORD rs, DWORD v)
         t[D3DTSS_ADDRESSV] = v;
         break;
     case D3DRENDERSTATE_TEXTUREMAG:
-        t[D3DTSS_MAGFILTER] = v == D3DFILTER_LINEAR ? D3DTFG_LINEAR : D3DTFG_POINT;
-        break;
+        v = v == D3DFILTER_LINEAR ? D3DTFG_LINEAR : D3DTFG_POINT;
+        if (t[D3DTSS_MAGFILTER] == v)
+            return FRESH;
+        t[D3DTSS_MAGFILTER] = v;
+        return refilter(0);
     case D3DRENDERSTATE_TEXTUREMIN: {
         static const BYTE min[7] = { 1, 1, 2, 1, 2, 1, 2 }, mip[7] = { 1, 1, 1, 2, 2, 3, 3 };
         if (v > 6)
             v = 1;
+        if (t[D3DTSS_MINFILTER] == min[v] && t[D3DTSS_MIPFILTER] == mip[v])
+            return FRESH;
         t[D3DTSS_MINFILTER] = min[v];
         t[D3DTSS_MIPFILTER] = mip[v];
-        break;
+        return refilter(0);
     }
     case D3DRENDERSTATE_TEXTUREMAPBLEND: {
         static const struct { BYTE op; WORD alpha; } blend[9] = {
@@ -2282,14 +2305,17 @@ static void old_state(CONTEXT3D *c, DWORD rs, DWORD v)
         c->tss[1][D3DTSS_COLOROP] = D3DTOP_DISABLE;
         break;
     }
+    default:
+        if (c->rs[rs] == v)
+            return FRESH;
+        if (rs == D3DRENDERSTATE_COLORKEYENABLE)
+            return NEW_TEXTURE(0);
+        if (of_pixels(rs))
+            return NEW_PIXELS;
+        if (rs == D3DRENDERSTATE_ZENABLE || rs == COLOR_WRITES)
+            return STALE;
     }
-}
-
-static BOOL is_old_state(DWORD s)
-{
-    return s == D3DRENDERSTATE_TEXTUREADDRESS || s == D3DRENDERSTATE_TEXTUREADDRESSU ||
-           s == D3DRENDERSTATE_TEXTUREADDRESSV || s == D3DRENDERSTATE_TEXTUREMAG ||
-           s == D3DRENDERSTATE_TEXTUREMIN || s == D3DRENDERSTATE_TEXTUREMAPBLEND;
+    return NEW_PIPELINE;
 }
 
 static PARSE_UNKNOWN parse_unknown;
@@ -2415,14 +2441,8 @@ static DWORD draw(LPD3DHAL_DRAWPRIMITIVES2DATA d)
                 if (s < STATES) {
                     if (d->lpdwRStates)
                         d->lpdwRStates[s] = val;
-                    if (s == D3DRENDERSTATE_TEXTUREHANDLE) {
-                        if (c->tss[0][D3DTSS_TEXTUREMAP] != val)
-                            stale |= NEW_TEXTURE(0);
-                    } else if (c->rs[s] != val || is_old_state(s))
-                        stale |= of_pixels(s) ? NEW_PIXELS :
-                                 s == D3DRENDERSTATE_ZENABLE || s == COLOR_WRITES ? STALE : NEW_PIPELINE;
+                    stale |= render_change(c, s, val);
                     c->rs[s] = val;
-                    old_state(c, s, val);
                 }
             }
             break;
@@ -2436,7 +2456,10 @@ static DWORD draw(LPD3DHAL_DRAWPRIMITIVES2DATA d)
                     t[s->TSState] = s->dwValue;
                     if (s->TSState == D3DTSS_ADDRESS)
                         t[D3DTSS_ADDRESSU] = t[D3DTSS_ADDRESSV] = s->dwValue;
-                    stale |= s->TSState == D3DTSS_TEXTUREMAP ? NEW_TEXTURE(s->wStage) : NEW_PIPELINE;
+                    if (s->TSState == D3DTSS_MAGFILTER || s->TSState == D3DTSS_MINFILTER || s->TSState == D3DTSS_MIPFILTER)
+                        stale |= refilter(s->wStage);
+                    else
+                        stale |= s->TSState == D3DTSS_TEXTUREMAP ? NEW_TEXTURE(s->wStage) : NEW_PIPELINE;
                 }
             }
             break;

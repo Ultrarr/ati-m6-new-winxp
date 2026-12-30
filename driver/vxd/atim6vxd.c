@@ -130,7 +130,8 @@ static void init_textures(DWORD dev)
     if (free > lockable)
         free = lockable;
     for (n = 4096; n >= 1024; n /= 2) {
-        if (n > free / 3 || free - n < 6144)
+        /* A 4 MiB reservation on a 32 MiB machine stalls the surface stress test. */
+        if (n > free / 3 || free - n < 8192)
             continue;
         pt = (DWORD *)_PageAllocate(1 + n / 1024, PG_SYS, 0, 0, 0, 0xFFFFF, &phys, PAGEFIXED | PAGECONTIG | PAGEUSEALIGN);
         if (!pt)

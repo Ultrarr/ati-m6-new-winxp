@@ -571,6 +571,9 @@ static DWORD WINAPI CreateSurfaceEx(LPDDHAL_CREATESURFACEEXDATA d)
     return HANDLED;
 }
 
+/* The last tile of a depth buffer still occupies its full 16 rows. */
+static DWORD storage_rows(DWORD h, const FORMAT *f) { return f ? rows_of(h, f) : (h + 15) & ~15u; }
+
 /* Textures are placed here and not by DDRAW: see describe(). So are depth
  * buffers: the chip arranges their pixels in tiles, which needs whole pages
  * and a multiple of 64 pixels by 16 rows.
@@ -596,8 +599,15 @@ DWORD WINAPI CreateSurface(LPDDHAL_CREATESURFACEDATA d)
         return NOTHANDLED;
     for (DWORD i = 0; i < d->dwSCnt; i++) {
         LPDDRAWI_DDRAWSURFACE_GBL g = d->lplpSList[i]->lpGbl;
-        g->lPitch = depth ? (LONG)(((g->wWidth + 63) & ~63u) * bytes) : (LONG)row_of(g->wWidth, f);
-        all += (DWORD)g->lPitch * (depth ? (g->wHeight + 15) & ~15u : rows_of(g->wHeight, f));
+        DWORD rows = storage_rows(g->wHeight, f);
+        DWORD pitch = depth ? ((g->wWidth + 63) & ~63u) * bytes : row_of(g->wWidth, f);
+        /* Check before multiplying so the whole chain fits without wrapping. */
+        if (!pitch || !rows || rows > (m6->vram - all) / pitch) {
+            d->ddRVal = DDERR_OUTOFVIDEOMEMORY;
+            return HANDLED;
+        }
+        g->lPitch = (LONG)pitch;
+        all += pitch * rows;
     }
     p = heap ? HeapVidMemAllocAligned(heap, all, 1, &a, &unused) : 0;
     if (!p) {
@@ -614,7 +624,7 @@ DWORD WINAPI CreateSurface(LPDDHAL_CREATESURFACEDATA d)
         g->lpVidMemHeap = heap->lpHeap;
 #endif
         g->dwReserved1 = i ? 1 : p;
-        at += (DWORD)g->lPitch * (depth ? g->wHeight : rows_of(g->wHeight, f));
+        at += (DWORD)g->lPitch * storage_rows(g->wHeight, f);
         /* DirectDraw wants the size of a compressed one here */
         if (!depth && in_blocks(f))
             g->lPitch = (LONG)(tight_row(g->wWidth, f) * rows_of(g->wHeight, f));
@@ -2177,10 +2187,55 @@ static BOOL lower(const CONTEXT3D *c, SOURCE *s)
     return (s->copy || s->lcl) && from_surface(s);
 }
 
+/* Replacing a texture that no longer fits alongside the others can cost
+ * a full engine drain per draw. For a large, tightly packed level, put
+ * the bytes in the command ring instead. The 2D engine sees them as
+ * 32-bit pixels, regardless of the texture's colour format. */
+static BOOL stream_level(LPDDRAWI_DDRAWSURFACE_LCL dl, const SOURCE *s, DWORD w, DWORD h)
+{
+    LPDDRAWI_DDRAWSURFACE_GBL g = dl->lpGbl;
+    const DWORD row = w * s->bytes;
+    DWORD pitch, words, rows;
+    int x;
+
+    /* Only DirectX 7 on Windows 98 keeps the source LCL for us. */
+    if (!m6->ring || !s->lcl || !(s->lcl->ddsCaps.dwCaps & DDSCAPS_SYSTEMMEMORY) ||
+        !(dl->ddsCaps.dwCaps & DDSCAPS_VIDEOMEMORY) || w != s->w || w != g->wWidth ||
+        h > s->lcl->lpGbl->wHeight || h > g->wHeight || row != (DWORD)s->pitch || row != (DWORD)g->lPitch ||
+        row < M6_PITCH || row > 8192 || row * h < 4096)
+        return FALSE;
+    pitch = place(g->fpVidMem, row, 4, &x);
+    if (!pitch || h > (m6->vram - (g->fpVidMem - VIDMEM_BASE)) / row)
+        return FALSE;
+    if (in_3d)
+        leave_3d();
+    words = row / 4;
+    rows = (4096 - 10) / words;        /* leave room for the packet header even after a ring reset */
+    for (DWORD y = 0; y < h; ) {
+        DWORD n = h - y < rows ? h - y : rows;
+        DWORD count = n * words;
+        room_for(10 + count);
+        out[0] = PACKET3(HOSTDATA_BLT, 9 + count);
+        out[1] = (GMC_PITCH_OFFSETS & ~GMC_SRC_PITCH_OFFSET) | GMC_DST_CLIPPING | GMC_WR_MSK_DIS |
+                 GMC_CLR_CMP_DIS | GMC_BRUSH_NONE | GMC_SRC_HOST | GMC_SRC_COLOR | (6u << 8) | (0xCCu << 16);
+        out[2] = pitch;
+        out[3] = y << 16 | (DWORD)x;
+        out[4] = (y + n) << 16 | ((DWORD)x + words);
+        out[5] = out[6] = 0;
+        out[7] = out[3];
+        out[8] = n << 16 | words;
+        out[9] = count;
+        memcpy(out + 10, s->at + y * row, count * 4);
+        out += 10 + count;
+        y += n;
+    }
+    return TRUE;
+}
+
 /* the rectangle of a texture, or of one face, with the levels below */
 static void load_levels(const CONTEXT3D *c, LPDDRAWI_DDRAWSURFACE_LCL dl, SOURCE s, RECTL r, int x, int y)
 {
-    BOOL more = dl && from_surface(&s);
+    BOOL more = dl && from_surface(&s), idle = FALSE;
     while (more && s.w > dl->lpGbl->wWidth)         /* the largest levels may stay behind */
         more = lower(c, &s);
     for (; dl && more; dl = next_level(dl), more = lower(c, &s)) {
@@ -2196,6 +2251,12 @@ static void load_levels(const CONTEXT3D *c, LPDDRAWI_DDRAWSURFACE_LCL dl, SOURCE
             w = (int)dg->wWidth - x;
         if (y + h > (int)dg->wHeight)
             h = (int)dg->wHeight - y;
+        BOOL queued = w > 0 && h > 0 && !f && !x && !y && !r.left && !r.top && stream_level(dl, &s, w, h);
+        if (!queued && !idle) {
+            submit();
+            engine_wait();              /* it may still draw with the old texels */
+        }
+        idle = !queued;
         if (w > 0 && h > 0 && f) {          /* whole blocks, in system memory one behind the other */
             const DWORD block = f->bits * 2, tight = tight_row(s.w, f), row = row_of(dg->wWidth, f);
             const DWORD part = tight_row((DWORD)w + (x & 3), f);
@@ -2203,7 +2264,7 @@ static void load_levels(const CONTEXT3D *c, LPDDRAWI_DDRAWSURFACE_LCL dl, SOURCE
             from = s.at + (DWORD)r.top / 4 * tight + (DWORD)r.left / 4 * block;
             for (DWORD n = rows_of((DWORD)h + (y & 3), f); n; n--, to += row, from += tight)
                 memcpy(to, from, part);
-        } else if (w > 0 && h > 0) {
+        } else if (!queued && w > 0 && h > 0) {
             to = pixels_of(dl) + y * dg->lPitch + x * (int)bytes;
             from = s.at + r.top * s.pitch + r.left * (int)bytes;
             if (dg->lPitch == s.pitch && w * (int)bytes == dg->lPitch)
@@ -2239,8 +2300,6 @@ static void load_texture(CONTEXT3D *c, const D3DHAL_DP2TEXBLT *p)
 
     if (!d || !s || !d->lcl || (!s->lcl && !BY_COPY(c)))
         return;
-    submit();
-    engine_wait();                      /* it may still draw with the old texels */
     texels_changed = 1;
     if (!d->cube || !(p->dwFlags & DDSCAPS2_CUBEMAP_ALLFACES)) {
         load_levels(c, d->lcl, BY_COPY(c) ? (SOURCE){ .copy = s } : (SOURCE){ .lcl = s->lcl }, p->rSrc, p->pDest.x, p->pDest.y);

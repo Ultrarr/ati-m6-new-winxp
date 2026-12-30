@@ -1116,10 +1116,54 @@ static HRESULT run(void)
     return S_OK;
 }
 #else
+/* Stream across packet and ring boundaries, then overwrite an unaligned
+ * rectangle through the CPU path. Check every texel, including the border. */
+static HRESULT upload_test(void)
+{
+    IDirectDrawSurface7 *src, *dst;
+    RECT r = { 3, 5, 249, 239 };
+    POINT at = { 7, 11 };
+    TRY(surface(DDSCAPS_TEXTURE | DDSCAPS_SYSTEMMEMORY, 0, 256, 256, &formats[T565], 1, &src));
+    TRY(surface(DDSCAPS_TEXTURE | DDSCAPS_VIDEOMEMORY, 0, 256, 256, &formats[T565], 1, &dst));
+    for (int pass = 0; pass < 3; pass++) {
+        DDSURFACEDESC2 d = { .dwSize = sizeof d };
+        TRY(IDirectDrawSurface7_Lock(src, NULL, &d, DDLOCK_WAIT | DDLOCK_WRITEONLY, NULL));
+        for (int y = 0; y < 256; y++) {
+            WORD *p = (WORD *)((BYTE *)d.lpSurface + y * d.lPitch);
+            for (int x = 0; x < 256; x++)
+                p[x] = (WORD)((y * 256 + x) ^ (pass * 0x5555));
+        }
+        TRY(IDirectDrawSurface7_Unlock(src, NULL));
+        TRY(IDirect3DDevice7_Load(hw.d, dst, NULL, src, NULL, 0));
+        TRY(IDirect3DDevice7_Load(hw.d, dst, &at, src, &r, 0));
+        TRY(IDirectDrawSurface7_Lock(dst, NULL, &d, DDLOCK_WAIT | DDLOCK_READONLY, NULL));
+        int bad = 0;
+        for (int y = 0; y < 256; y++) {
+            const WORD *p = (const WORD *)((BYTE *)d.lpSurface + y * d.lPitch);
+            for (int x = 0; x < 256; x++) {
+                int i = y * 256 + x;
+                if (x >= at.x && x < at.x + r.right - r.left && y >= at.y && y < at.y + r.bottom - r.top)
+                    i = (y - at.y + r.top) * 256 + x - at.x + r.left;
+                bad += p[x] != (WORD)(i ^ (pass * 0x5555));
+            }
+        }
+        TRY(IDirectDrawSurface7_Unlock(dst, NULL));
+        if (bad) {
+            say("D3DTEST: FAIL texture upload, pass %d: %d wrong texels", pass, bad);
+            return E_FAIL;
+        }
+    }
+    IDirectDrawSurface7_Release(dst);
+    IDirectDrawSurface7_Release(src);
+    say("D3DTEST: full and partial texture uploads OK");
+    return S_OK;
+}
+
 static HRESULT run(void)
 {
     int failed = 0;
     TRY(open_dev(&hw, &IID_IDirect3DHALDevice, DDSCAPS_VIDEOMEMORY));
+    TRY(upload_test());
     TRY(open_dev(&sw, &IID_IDirect3DRGBDevice, DDSCAPS_SYSTEMMEMORY));
     for (int s = 0; s < (int)(sizeof scenes / sizeof *scenes); s++) {
         int bad = 0, most = 0, shown = 0, limit = scenes[s].draw == s_perspective ? W * H / 20 : W * H / 50;

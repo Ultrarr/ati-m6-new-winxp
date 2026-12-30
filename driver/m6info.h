@@ -4,7 +4,7 @@
 #ifndef M6INFO_H
 #define M6INFO_H
 
-#define M6_VERSION   4
+#define M6_VERSION   5
 #define M6_MODES     48         /* the most modes taken from the BIOS */
 #define M6_HAL_OFS   4096       /* the DirectDraw part (drv/dddrv.c) starts here */
 #define M6_PAGES     4          /* 4 KiB pages allocated in all */
@@ -13,6 +13,7 @@
 #define OV_WIDTH     2048       /* the largest picture for the overlay */
 #define OV_HEIGHT    1152
 #define M6_BM_PAGES  64         /* pages of the command ring, a power of 2 */
+#define M6_VB_PAGES  64         /* and as many at most for vertices that an indexed mesh shares */
 
 /* M6INFO.owner */
 #define OWNER_NONE   0
@@ -55,6 +56,7 @@ typedef struct {
     volatile DWORD ring_at;     /* the next one to write */
     volatile DWORD reinit;      /* a mode was set: the engine's registers are lost */
     DWORD bm_lin, bm_phys, bm_pages;    /* one block: a page for the chip's page table, then the ring; 0: none */
+    DWORD vb_pages;             /* behind the ring in the same block, a power of 2 or 0 */
     DWORD nmodes;
     M6MODE modes[M6_MODES];
     M6CB32 cb;
@@ -159,6 +161,7 @@ typedef struct {
 #define R_DP_SRC_FRGD_CLR    0x15D8     /* of a monochrome source */
 #define R_DP_SRC_BKGD_CLR    0x15DC
 #define R_SCRATCH_REG0       0x15E0
+#define R_SCRATCH_REG1       0x15E4
 #define R_DP_CNTL            0x16C0         /* 1: left to right, 2: top to bottom */
 #define R_DP_WRITE_MASK      0x16CC
 #define R_DEFAULT_SC_BOTTOM_RIGHT 0x16E8

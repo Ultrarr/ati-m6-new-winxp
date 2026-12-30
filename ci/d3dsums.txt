@@ -44,6 +44,7 @@ fog_texture              4e3464d0 49ae9990 4e3464d0
 indexed                  3a26f013 b103a600 3a26f013
 into_4444                f52c0000 f52c0000 f52c0000
 keyed                    c0f34000 c0f34000 c0f34000
+large_mesh               3d5be330 d1dcaae9 3d5be330
 linear                   83a14d87 e7007a73 83a14d87
 lines                    5772d0e8 e4ef1822 5772d0e8
 lod_bias                 8310de00 8310de00 8310de00

@@ -168,6 +168,7 @@ enum { FROM_ZERO = 0, FROM_CURRENT = 2, FROM_DIFFUSE = 4, FROM_SPECULAR = 6, FRO
 static const DWORD VF_ST[3] = { 0x080, 0x100, 0x400 }, VF_Q[3] = { 0x4000, 0x200, 0x800 };
 /* SE_VF_CNTL */
 enum { POINT_LIST = 1, LINES, LINE_STRIP, TRIANGLES, FAN, STRIP };
+#define VC_INDEXED      0x190u          /* indices follow, the vertices are in the arrays */
 #define VC_INLINE       0x1B0u          /* the vertices follow; as the R100 has them; B G R A in memory */
 
 #define LEVELS 12                       /* 2048 to 1 */
@@ -1691,6 +1692,94 @@ static inline DWORD *begin(DWORD type, DWORD n)
     return o + 3;
 }
 
+/* Vertices that x takes more than once: each goes to the chip once, and the
+ * indices. FALSE: there is no gain in that, or no room. */
+#define INDEXED_LEAST   24
+#define INDEXED_MOST    3072            /* in a packet; whole triangles, and an even number */
+static DWORD said_least, said;          /* the first vertex the indices take and how many, as the caller says; 0: unknown */
+
+/* Copies indices, eight each time, less the first vertex. Bit 15 or 31 of the
+ * result: one of them was below it, or past the last; that is bit 15 of an
+ * index or of it + past. */
+ALWAYS DWORD eights(DWORD *o, const WORD *x, DWORD n, DWORD both, DWORD past)
+{
+    const DWORD *p = (const DWORD *)x;
+    DWORD bad = 0, a;
+
+#define TWO(i) a = p[i] - both; o[i] = a; bad |= a; a += past; bad |= a;
+    for (; n; n--, p += 4, o += 4) {
+        TWO(0) TWO(1) TWO(2) TWO(3)
+    }
+#undef TWO
+    return bad;
+}
+
+/* The packet for n indices of vertices from least on, count of them. FALSE:
+ * one is not among them, and nothing is written. */
+static BOOL indices(DWORD type, const WORD *x, DWORD n, DWORD chip, DWORD least, DWORD count)
+{
+    const DWORD both = least << 16 | least, past = (0x8000 - count) << 16 | (0x8000 - count);
+    DWORD bad, i, a, *o;
+
+    room_for((int)(4 + 3 + (n + 1) / 2));
+    o = out;
+    o[0] = PACKET3(LOAD_VBPNTR, 3);
+    o[1] = 1;
+    o[2] = vs.size << 8 | vs.size;
+    o[3] = chip;
+    o[4] = PACKET3(DRAW_INDX, 2 + (n + 1) / 2);
+    o[5] = vs.format;
+    o[6] = type | VC_INDEXED | n << 16;
+    o += 7;
+    bad = least ? eights(o, x, n / 8, both, past) : eights(o, x, n / 8, 0, past);
+    o += n / 8 * 4;
+    x += n / 8 * 8;
+    for (i = 0; i < (n & 7); i++) {
+        a = (DWORD)x[i] - least;
+        bad |= a | (a + (0x8000 - count));
+        if (i & 1)
+            *o++ |= a << 16;
+        else
+            o[0] = a;
+    }
+    if (n & 1)
+        o++;
+    if (bad & 0x80008000)
+        return FALSE;
+    out = o;
+    return TRUE;
+}
+
+static BOOL shared(DWORD type, const BYTE *v, const WORD *x, DWORD n)
+{
+    DWORD least = said_least, most, count = said, chip, *o;
+
+#define NO_GAIN (count > 0x8000 || count * vs.size + n > n * vs.size)
+    for (int i = 0; i < 2; i++) {
+        if (i || !count || NO_GAIN) {
+            least = most = x[0];
+            for (DWORD i = 1; i < n; i++) {
+                const DWORD k = x[i];
+                if (k < least)
+                    least = k;
+                if (k > most)
+                    most = k;
+            }
+            count = most - least + 1;
+            if (NO_GAIN)
+                return FALSE;
+        }
+        o = vertex_room(count * vs.size, &chip);
+        if (!o)
+            return FALSE;
+        copy(o, v + least * stride, NULL, count);
+        if (indices(type, x, n, chip, least, count))
+            return TRUE;
+    }
+#undef NO_GAIN
+    return FALSE;
+}
+
 /* n vertices as one primitive, in several packets when there are many */
 static void emit(DWORD type, const BYTE *v, const WORD *x, DWORD n)
 {
@@ -1698,6 +1787,18 @@ static void emit(DWORD type, const BYTE *v, const WORD *x, DWORD n)
     const BYTE *first = x ? v + *x * stride : v;
     DWORD again = 0;                    /* vertices that the next packet repeats */
 
+    if (x && n >= INDEXED_LEAST) {
+        if (n > INDEXED_MOST)
+            said = 0;                   /* each packet takes a part of them */
+        while (type == TRIANGLES && n > INDEXED_MOST) {
+            if (!shared(type, v, x, INDEXED_MOST))
+                emit(type, v, x, INDEXED_MOST);
+            x += INDEXED_MOST;
+            n -= INDEXED_MOST;
+        }
+        if (n <= INDEXED_MOST && shared(type, v, x, n))
+            return;
+    }
     if (type == STRIP)
         again = 2;
     else if (type == LINE_STRIP || type == FAN)
@@ -1802,7 +1903,7 @@ static void surface(DWORD type, const BYTE *v, const WORD *x, DWORD n)
 #define AT(i) (v + (x ? x[i] : (i)) * stride)
     if (vs.nothing || !n)
         return;
-    if (!vs.flat && fill_mode != D3DFILL_WIREFRAME && fill_mode != D3DFILL_POINT) {
+    if ((!vs.flat || type == TRIANGLES) && fill_mode != D3DFILL_WIREFRAME && fill_mode != D3DFILL_POINT) {
         emit(type, v, x, type == TRIANGLES ? 3 * n : n + 2);
         return;
     }
@@ -2149,12 +2250,27 @@ static PARSE_UNKNOWN parse_unknown;
         stale = FRESH; \
     }
 #define V(i) (v + (DWORD)(i) * size)
+#define SAID(i) said = d->dwVertexLength > (DWORD)(i) ? d->dwVertexLength - (i) : 0;
 
 /* where a vertex or index buffer of DirectX 8 is now */
 static const BYTE *buffer(const CONTEXT3D *c, DWORD handle)
 {
     const SURF *s = handle ? find_surf(c->dd, c->pid, handle) : NULL;
     return s ? s->at : NULL;
+}
+
+/* Programs give DirectX 8 a range of vertices that can be too large, past the
+ * end of the buffer: it is taken when its first one is near the beginning of
+ * the indices and its last one near their end. */
+static BOOL has(const WORD *x, DWORD n, DWORD least, DWORD most)
+{
+    const DWORD some = n < 48 ? n : 48;
+    DWORD i, k;
+    for (i = 0; i < some && x[i] != least; i++)
+        ;
+    for (k = 0; k < some && x[n - 1 - k] != most; k++)
+        ;
+    return i < some && k < some;
 }
 
 /* by D3DPRIMITIVETYPE */
@@ -2228,6 +2344,7 @@ static DWORD draw(LPD3DHAL_DRAWPRIMITIVES2DATA d)
         stale = STALE;
     fvf = type;
     stride = size;
+    said_least = said = 0;
 
     while (p < end) {
         const D3DHAL_DP2COMMAND *cmd = (const D3DHAL_DP2COMMAND *)p;
@@ -2341,16 +2458,19 @@ static DWORD draw(LPD3DHAL_DRAWPRIMITIVES2DATA d)
             break;
         case D3DDP2OP_INDEXEDLINELIST:
             READY()
+            SAID(0)
             lines(LINES, v, (const WORD *)q, n);
             q += 4 * n;
             break;
         case D3DDP2OP_INDEXEDLINELIST2:
             READY()
+            SAID(*(const WORD *)q)
             lines(LINES, V(*(const WORD *)q), (const WORD *)q + 1, n);
             q += 2 + 4 * n;
             break;
         case D3DDP2OP_INDEXEDLINESTRIP:
             READY()
+            SAID(*(const WORD *)q)
             lines(LINE_STRIP, V(*(const WORD *)q), (const WORD *)q + 1, n);
             q += 2 + 2 * (n + 1);
             break;
@@ -2379,21 +2499,25 @@ static DWORD draw(LPD3DHAL_DRAWPRIMITIVES2DATA d)
             break;
         case D3DDP2OP_INDEXEDTRIANGLELIST:      /* a fourth word after each three */
             READY()
+            said = 0;
             quads_of_words(v, (const WORD *)q, n);
             q += 8 * n;
             break;
         case D3DDP2OP_INDEXEDTRIANGLELIST2:
             READY()
+            SAID(*(const WORD *)q)
             surface(TRIANGLES, V(*(const WORD *)q), (const WORD *)q + 1, n);
             q += 2 + 6 * n;
             break;
         case D3DDP2OP_INDEXEDTRIANGLESTRIP:
             READY()
+            SAID(*(const WORD *)q)
             surface(STRIP, V(*(const WORD *)q), (const WORD *)q + 1, n);
             q += 2 + 2 * (n + 2);
             break;
         case D3DDP2OP_INDEXEDTRIANGLEFAN:
             READY()
+            SAID(*(const WORD *)q)
             surface(FAN, V(*(const WORD *)q), (const WORD *)q + 1, n);
             q += 2 + 2 * (n + 2);
             break;
@@ -2463,8 +2587,14 @@ static DWORD draw(LPD3DHAL_DRAWPRIMITIVES2DATA d)
             w = buffer(c, c->indices);
             for (i = 0; i < n; i++, q += sizeof(INDEXED8)) {
                 const INDEXED8 *s = (const INDEXED8 *)q;
-                if (v && w && c->wide != 4)     /* no index is above 65535, as MaxVertexIndex says */
-                    primitives(s->type, v + s->base * (whole ? (int)size : 1), (const WORD *)(w + s->first * (whole ? 2 : 1)), s->count);
+                if (v && w && c->wide != 4) {   /* no index is above 65535, as MaxVertexIndex says */
+                    const WORD *x = (const WORD *)(w + s->first * (whole ? 2 : 1));
+                    said_least = s->least;
+                    said = s->vertices;
+                    if (s->type != D3DPT_TRIANGLELIST || !has(x, 3 * s->count, s->least, s->least + s->vertices - 1))
+                        said = 0;
+                    primitives(s->type, v + s->base * (whole ? (int)size : 1), x, s->count);
+                }
             }
             break;
         }

@@ -27,6 +27,14 @@ static DWORD *sent;                     /* up to here submitted */
 static DWORD by_hand[4096];             /* instead of the ring */
 static int resets;                      /* since DriverInit */
 
+/* Memory for vertices, a ring of its own in PARTS. Leaving a part writes a
+ * number behind the work that reads from it; the part is free again when the
+ * chip has come to the number. */
+#define PARTS       4
+static DWORD *vb;                       /* NULL: none */
+static DWORD vb_chip, vb_part, vb_at, vb_end;   /* dwords, but the first */
+static DWORD number, left[PARTS];
+
 #define PATIENCE    2000000             /* reads of a register: a second or more */
 #define GART_SIZE   0x400000            /* what one page of the table covers */
 
@@ -69,7 +77,7 @@ static void load_microcode(void)
 /* the chip's page table and the range of addresses that go through it */
 static DWORD map_ring(void)
 {
-    DWORD *table = (DWORD *)m6->bm_lin, pages = m6->bm_pages - 1, end, at;
+    DWORD *table = (DWORD *)m6->bm_lin, pages = m6->bm_pages - 1 + m6->vb_pages, end, at;
     for (DWORD i = 0; i < 1024; i++)
         table[i] = m6->bm_phys + 4096 * (1 + (i < pages ? i : 0));
     end = rd(R_MC_FB_LOCATION) | 0xFFFF;
@@ -85,6 +93,18 @@ static DWORD map_ring(void)
     return at;
 }
 
+static void start_vertices(void)
+{
+    vb = m6->vb_pages ? (DWORD *)(m6->bm_lin + m6->bm_pages * 4096) : NULL;
+    vb_part = m6->vb_pages * 1024 / PARTS;
+    vb_at = 0;
+    vb_end = vb_part;
+    number = 0;
+    for (int i = 0; i < PARTS; i++)
+        left[i] = 0;
+    wr(R_SCRATCH_REG1, 0);
+}
+
 static BOOL start_ring(void)
 {
     DWORD cntl = RB_NO_UPDATE | 1 << 18 | 9 << 8, pages = m6->bm_pages - 1, n;
@@ -97,7 +117,9 @@ static BOOL start_ring(void)
         return FALSE;
     wr(R_CP_CSQ_CNTL, 0);
     load_microcode();
-    wr(R_CP_RB_BASE, map_ring());
+    vb_chip = map_ring();
+    wr(R_CP_RB_BASE, vb_chip);
+    vb_chip += pages * 4096;
     wr(R_CP_RB_CNTL, cntl | RB_RPTR_WRITE);
     wr(R_CP_RB_RPTR_WR, 0);
     wr(R_CP_RB_WPTR, 0);
@@ -116,8 +138,10 @@ static BOOL start_ring(void)
     put(R_SCRATCH_REG0, 0x4D36);
     submit();
     for (n = 0; n < PATIENCE; n++)
-        if (rd(R_SCRATCH_REG0) == 0x4D36)
+        if (rd(R_SCRATCH_REG0) == 0x4D36) {
+            start_vertices();
             return TRUE;
+        }
     return FALSE;
 }
 
@@ -149,6 +173,7 @@ void engine_init(void)
     m6->reinit = 0;
     m6->ring = 0;
     ring = 0;
+    vb = NULL;
     card = (rd(R_MC_FB_LOCATION) & 0xFFFF) << 16;
     wr(R_SURFACE_CNTL, SURF_TRANSL_DIS);
     if (m6->bm_pages && resets < 3 && !start_ring()) {
@@ -283,6 +308,37 @@ void make_room(int dwords)
         }
     }
     lockup();
+}
+
+/* What is in the vertex memory is read by packets that are written before the
+ * next call. */
+DWORD *vertex_room(DWORD dwords, DWORD *chip)
+{
+    DWORD *p;
+
+    if (!ring || !vb || dwords > vb_part)
+        return NULL;
+    if (vb_at + dwords > vb_end) {
+        const DWORD now = vb_end / vb_part - 1, next = (now + 1) % PARTS;
+        long i;
+        need(1);
+        put(R_SCRATCH_REG1, ++number);
+        left[now] = number;
+        if ((int)(rd(R_SCRATCH_REG1) - left[next]) < 0) {
+            submit();
+            for (i = 0; (int)(rd(R_SCRATCH_REG1) - left[next]) < 0; i++)
+                if (i > PATIENCE) {
+                    lockup();
+                    return NULL;
+                }
+        }
+        vb_at = next * vb_part;
+        vb_end = vb_at + vb_part;
+    }
+    p = vb + vb_at;
+    *chip = vb_chip + vb_at * 4;
+    vb_at += dwords;
+    return p;
 }
 
 /* may a blit go in without a long wait? */

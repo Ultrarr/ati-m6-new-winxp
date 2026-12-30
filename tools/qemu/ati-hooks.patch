@@ -10,29 +10,80 @@
      /* FIXME handle cur_hv_offs correctly */
      srcoff = s->cursor_offset + (scr_y - vga->hw_cursor_y) * 16;
      dp = &dp[vga->hw_cursor_x];
-@@ -280,6 +283,10 @@
+@@ -280,6 +283,16 @@
      ATIVGAState *s = opaque;
      uint64_t val = 0;
  
++    if (s->dev_id == PCI_DEVICE_ID_ATI_RADEON_QY && ati_r100_pll(s, addr, &val, size, false)) {
++        return val;
++    }
 +    if (s->dev_id == PCI_DEVICE_ID_ATI_RADEON_QY && size == 4 && !(addr & 3) &&
 +        ati_r100_read(s, addr, &val)) {
 +        return val;
 +    }
++    if (s->dev_id == PCI_DEVICE_ID_ATI_RADEON_QY && size < 4 && ati_r100_read(s, addr & ~3, &val)) {
++        return extract32(val, (addr & 3) * 8, size * 8);
++    }
      switch (addr) {
      case MM_INDEX:
          val = s->regs.mm_index;
-@@ -537,6 +544,10 @@
+@@ -324,6 +337,9 @@
+         break;
+     case DAC_CNTL:
+         val = s->regs.dac_cntl;
++        if (s->dev_id == PCI_DEVICE_ID_ATI_RADEON_QY && val & 8) {
++            val |= 0x80;                /* the comparator: a monitor's load */
++        }
+         break;
+     case GPIO_VGA_DDC ... GPIO_VGA_DDC + 3:
+         val = ati_reg_read_offs(s->regs.gpio_vga_ddc,
+@@ -510,6 +526,9 @@
+         val = s->regs.default_sc_bottom_right;
+         break;
+     default:
++        if (s->dev_id == PCI_DEVICE_ID_ATI_RADEON_QY && addr < 0x4000) {
++            val = ati_reg_read_offs(s->r100[addr / 4], addr & 3, size);
++        }
+         break;
+     }
+     if (addr < CUR_OFFSET || addr > CUR_CLR1 || ATI_DEBUG_HW_CURSOR) {
+@@ -534,9 +553,19 @@
+ {
+     ATIVGAState *s = opaque;
+ 
++    if (s->dev_id == PCI_DEVICE_ID_ATI_RADEON_QY && ati_r100_pll(s, addr, &data, size, true)) {
++        return;
++    }
      if (addr < CUR_OFFSET || addr > CUR_CLR1 || ATI_DEBUG_HW_CURSOR) {
          trace_ati_mm_write(size, addr, ati_reg_name(addr & ~3ULL), data);
      }
 +    if (s->dev_id == PCI_DEVICE_ID_ATI_RADEON_QY && size == 4 && !(addr & 3) &&
-+        !s->r100_pass && ati_r100_write(s, addr, data)) {
++        ati_r100_write(s, addr, data)) {
 +        return;
++    }
++    if (s->dev_id == PCI_DEVICE_ID_ATI_RADEON_QY && size < 4 && addr < 0x4000) {
++        ati_reg_write_offs(&s->r100[addr / 4], addr & 3, data, size);
 +    }
      switch (addr) {
      case MM_INDEX:
          s->regs.mm_index = data & ~3;
-@@ -941,6 +952,18 @@
+@@ -634,7 +663,14 @@
+      */
+     case GPIO_VGA_DDC ... GPIO_VGA_DDC + 3:
+         if (s->dev_id != PCI_DEVICE_ID_ATI_RAGE128_PF) {
+-            /* FIXME: Maybe add a property to select VGA or DVI port? */
++            /* the monitor answers on both ports, the vgabios asks DVI's */
++            ati_reg_write_offs(&s->regs.gpio_vga_ddc,
++                               addr - GPIO_VGA_DDC, data, size);
++            if ((addr <= GPIO_VGA_DDC + 2 && addr + size > GPIO_VGA_DDC + 2) ||
++                (addr == GPIO_VGA_DDC && (s->regs.gpio_vga_ddc & 0x30000))) {
++                s->regs.gpio_vga_ddc = ati_i2c(&s->bbi2c,
++                                               s->regs.gpio_vga_ddc, 0);
++            }
+         }
+         break;
+     case GPIO_DVI_DDC ... GPIO_DVI_DDC + 3:
+@@ -941,6 +977,11 @@
      }
  }
  
@@ -41,17 +92,10 @@
 +    ati_mm_write(s, addr, data, 4);
 +}
 +
-+void ati_r100_pass(ATIVGAState *s, hwaddr addr, uint32_t data)
-+{
-+    s->r100_pass = true;
-+    ati_mm_write(s, addr, data, 4);
-+    s->r100_pass = false;
-+}
-+
  static const MemoryRegionOps ati_mm_ops = {
      .read = ati_mm_read,
      .write = ati_mm_write,
-@@ -1017,6 +1040,7 @@
+@@ -1017,6 +1058,7 @@
      /* most interrupts are not yet emulated but MacOS needs at least VBlank */
      dev->config[PCI_INTERRUPT_PIN] = 1;
      timer_init_ns(&s->vblank_timer, QEMU_CLOCK_VIRTUAL, ati_vga_vblank_irq, s);
@@ -59,7 +103,7 @@
  }
  
  static void ati_vga_reset(DeviceState *dev)
-@@ -1025,6 +1049,7 @@
+@@ -1025,6 +1067,7 @@
  
      timer_del(&s->vblank_timer);
      ati_vga_update_irq(s);
@@ -67,7 +111,7 @@
  
      /* reset vga */
      vga_common_reset(&s->vga);
-@@ -1036,6 +1061,7 @@
+@@ -1036,6 +1079,7 @@
      ATIVGAState *s = ATI_VGA(dev);
  
      timer_del(&s->vblank_timer);
@@ -75,44 +119,17 @@
      graphic_console_close(s->vga.con);
  }
  
---- a/hw/display/ati_2d.c
-+++ b/hw/display/ati_2d.c
-@@ -89,6 +89,10 @@
-             s->regs.dst_width, s->regs.dst_height,
-             (s->regs.dp_cntl & DST_X_LEFT_TO_RIGHT ? '>' : '<'),
-             (s->regs.dp_cntl & DST_Y_TOP_TO_BOTTOM ? 'v' : '^'));
-+    if (ati_r100_2d(s, bpp, dst_bits, dst_x, dst_y, dst_stride)) {
-+        memory_region_set_dirty(&s->vga.vram, 0, s->vga.vram_size);
-+        return;
-+    }
-     switch (s->regs.dp_mix & GMC_ROP3_MASK) {
-     case ROP3_SRCCOPY:
-     {
-@@ -117,6 +121,11 @@
-             return;
-         }
- 
-+        if (ati_r100_blt(s, bpp, dst_bits, dst_x, dst_y, dst_stride,
-+                         src_bits, src_x, src_y, src_stride)) {
-+            memory_region_set_dirty(&s->vga.vram, 0, s->vga.vram_size);
-+            break;
-+        }
-         src_stride /= sizeof(uint32_t);
-         dst_stride /= sizeof(uint32_t);
-         DPRINTF("pixman_blt(%p, %p, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d)\n",
 --- a/hw/display/ati_int.h
 +++ b/hw/display/ati_int.h
-@@ -100,10 +100,37 @@
+@@ -100,10 +100,31 @@
      MemoryRegion io;
      MemoryRegion mm;
      ATIVGARegs regs;
 +    /* ati_r100.c */
 +    QEMUTimer flip_timer;
-+    bool flip_waits, r100_pass;
++    bool flip_waits;
 +    int64_t flip_frame;
 +    uint32_t rptr, ucode, nport;
-+    bool host_on;                       /* a blit waits for HOST_DATA */
-+    uint32_t host_x, host_y;
 +    uint32_t port[0x4000];
 +    uint32_t r100[0x4000 / 4];
 +    /* the overlay */
@@ -125,17 +142,13 @@
  
  void ati_2d_blt(ATIVGAState *s);
  
++bool ati_r100_pll(ATIVGAState *s, hwaddr addr, uint64_t *val, unsigned size,
++                   bool write);
 +bool ati_r100_read(ATIVGAState *s, hwaddr addr, uint64_t *val);
 +bool ati_r100_write(ATIVGAState *s, hwaddr addr, uint32_t data);
-+bool ati_r100_2d(ATIVGAState *s, int bpp, uint8_t *dst, unsigned dst_x,
-+                 unsigned dst_y, int dst_stride);
-+bool ati_r100_blt(ATIVGAState *s, int bpp, uint8_t *dst, unsigned dst_x,
-+                  unsigned dst_y, int dst_stride, const uint8_t *src,
-+                  unsigned src_x, unsigned src_y, int src_stride);
 +bool ati_r100_cursor(ATIVGAState *s, uint32_t *line, int y);
-+/* a register as the CPU writes it, and past the hook, in ati.c */
++/* a register as the CPU writes it, in ati.c */
 +void ati_r100_mmio(ATIVGAState *s, hwaddr addr, uint32_t data);
-+void ati_r100_pass(ATIVGAState *s, hwaddr addr, uint32_t data);
 +void ati_r100_init(ATIVGAState *s);
 +void ati_r100_reset(ATIVGAState *s);
 +

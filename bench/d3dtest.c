@@ -556,7 +556,11 @@ static void s_indexed(void)             /* a mesh, its triangles in changing ord
     rs(D3DRENDERSTATE_ZENABLE, TRUE);
     rs(D3DRENDERSTATE_CULLMODE, D3DCULL_CCW);
     tex(0, T565);
-    IDirect3DDevice7_DrawIndexedPrimitive(dev, D3DPT_TRIANGLELIST, FVF, v, NX * NY, list, (DWORD)n, 0);
+    /* Same mesh across the inline / shared packet boundary. The second
+     * slice has a nonzero first index and need not be dword-aligned. */
+    IDirect3DDevice7_DrawIndexedPrimitive(dev, D3DPT_TRIANGLELIST, FVF, v, NX * NY, list, 21, 0);
+    IDirect3DDevice7_DrawIndexedPrimitive(dev, D3DPT_TRIANGLELIST, FVF, v, NX * NY, list + 21, 24, 0);
+    IDirect3DDevice7_DrawIndexedPrimitive(dev, D3DPT_TRIANGLELIST, FVF, v, NX * NY, list + 45, (DWORD)n - 45, 0);
     IDirect3DDevice7_DrawIndexedPrimitive(dev, D3DPT_TRIANGLESTRIP, FVF, v, NX * NY, strip, NX * 2, 0);
 }
 static void s_large_mesh(void)          /* more triangles than go into one packet, and vertices that none takes */

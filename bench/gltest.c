@@ -655,6 +655,24 @@ static void s_near(void)
     glVertex3f(-5000, -5000, -2); glVertex3f(5000, -5000, -2); glVertex3f(0, 9000, -2);
     glEnd();
     see(3, 3, 255, 0, 255, "a huge triangle"); see(250, 250, 255, 0, 255, "a huge triangle");
+
+    /* Homogeneous coordinates. For w = 2, |x| > 1 is still visible.
+     * The same rectangle outside either depth plane must not cover it. */
+    glMatrixMode(GL_PROJECTION);
+    glLoadIdentity();
+    glMatrixMode(GL_MODELVIEW);
+    glClear(GL_COLOR_BUFFER_BIT);
+    for (int i = 0; i < 4; i++) {
+        const float w = i == 3 ? -2 : 2, z = i == 1 ? -2.01f : i == 2 ? 2.01f : 0;
+        glColor3f(i != 0, i == 0, 0);
+        glBegin(GL_QUADS);
+        glVertex4f(-1.5f, -1.5f, z, w); glVertex4f(1.5f, -1.5f, z, w);
+        glVertex4f(1.5f, 2, z, w); glVertex4f(-1.5f, 2, z, w);
+        glEnd();
+    }
+    see(36, 128, 0, 255, 0, "inside with w = 2");
+    see(128, 128, 0, 255, 0, "behind the eye and beyond near/far planes");
+    see(30, 128, 0, 0, 0, "outside the projected rectangle");
 }
 static void lit_quad(int x, int y)
 {

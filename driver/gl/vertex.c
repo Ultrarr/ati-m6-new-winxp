@@ -362,6 +362,14 @@ typedef union { float f; DWORD d; LONG i; } BITS;
 static inline int code_of(const float *c)
 {
     float w = c[3];
+    /* The magnitudes of finite IEEE floats have the same order as their
+     * unsigned bit patterns. For positive w an interior point needs no
+     * plane distances. Keep the usual tests on the boundary and behind
+     * the eye, where both sides of an axis can reject the same point. */
+    DWORD limit = ((BITS){ w }).d;
+    if (limit < 0x7F800000u && (((BITS){ c[0] }).d & 0x7FFFFFFFu) < limit &&
+        (((BITS){ c[1] }).d & 0x7FFFFFFFu) < limit && (((BITS){ c[2] }).d & 0x7FFFFFFFu) < limit)
+        return 0;
     int code = (int)(SIGN_OF(w + c[0]) * C_LEFT | SIGN_OF(w - c[0]) * C_RIGHT | SIGN_OF(w + c[1]) * C_BOTTOM |
                      SIGN_OF(w - c[1]) * C_TOP | SIGN_OF(w + c[2]) * C_NEAR | SIGN_OF(w - c[2]) * C_FAR);
     if (code & 15) {

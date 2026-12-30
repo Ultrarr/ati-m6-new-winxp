@@ -1783,11 +1783,18 @@ static BOOL shared(DWORD type, const BYTE *v, const WORD *x, DWORD n)
 /* n vertices as one primitive, in several packets when there are many */
 static void emit(DWORD type, const BYTE *v, const WORD *x, DWORD n)
 {
-    const DWORD most = PACKET_DWORDS / vs.size / 6 * 6;
-    const BYTE *first = x ? v + *x * stride : v;
-    DWORD again = 0;                    /* vertices that the next packet repeats */
+    DWORD most, again = 0;             /* vertices that the next packet repeats */
+    const BYTE *first;
 
-    if (x && n >= INDEXED_LEAST) {
+    /* Small draws always fit, even with specular and three projected
+     * texture coordinates. Avoid the division and split loop for them. */
+    if (n < INDEXED_LEAST) {
+        DWORD *o = begin(type, n);
+        out = copy(o, v, x, n);
+        return;
+    }
+
+    if (x) {
         if (n > INDEXED_MOST)
             said = 0;                   /* each packet takes a part of them */
         while (type == TRIANGLES && n > INDEXED_MOST) {
@@ -1799,6 +1806,8 @@ static void emit(DWORD type, const BYTE *v, const WORD *x, DWORD n)
         if (n <= INDEXED_MOST && shared(type, v, x, n))
             return;
     }
+    most = PACKET_DWORDS / vs.size / 6 * 6;
+    first = x ? v + *x * stride : v;
     if (type == STRIP)
         again = 2;
     else if (type == LINE_STRIP || type == FAN)

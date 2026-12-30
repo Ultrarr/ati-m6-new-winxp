@@ -4,7 +4,7 @@
 #ifndef M6INFO_H
 #define M6INFO_H
 
-#define M6_VERSION   4
+#define M6_VERSION   5
 #define M6_MODES     48         /* the most modes taken from the BIOS */
 #define M6_HAL_OFS   4096       /* the DirectDraw part (drv/dddrv.c) starts here */
 #define M6_PAGES     4          /* 4 KiB pages allocated in all */
@@ -13,6 +13,7 @@
 #define OV_WIDTH     2048       /* the largest picture for the overlay */
 #define OV_HEIGHT    1152
 #define M6_BM_PAGES  64         /* pages of the command ring, a power of 2 */
+#define M6_VB_PAGES  64         /* and as many at most for vertices that an indexed mesh shares */
 
 /* M6INFO.owner */
 #define OWNER_NONE   0
@@ -55,6 +56,7 @@ typedef struct {
     volatile DWORD ring_at;     /* the next one to write */
     volatile DWORD reinit;      /* a mode was set: the engine's registers are lost */
     DWORD bm_lin, bm_phys, bm_pages;    /* one block: a page for the chip's page table, then the ring; 0: none */
+    DWORD vb_pages;             /* behind the ring in the same block, a power of 2 or 0 */
     DWORD nmodes;
     M6MODE modes[M6_MODES];
     M6CB32 cb;
@@ -136,9 +138,11 @@ typedef struct {
 #define R_DST_HEIGHT_WIDTH   0x143C     /* starts the blit */
 #define R_DP_GUI_MASTER_CNTL 0x146C
 #define   GMC_PITCH_OFFSETS  0x00000003ul   /* both surfaces have registers of their own */
+#define   GMC_SRC_PITCH_OFFSET 0x00000001ul /* in a packet its value follows */
 #define   GMC_DST_CLIPPING   0x00000008ul   /* SC_* is the clip, else there is none */
 #define   GMC_BRUSH_8X8_MONO 0x00000000ul
 #define   GMC_LEFT_IS_BIT0   0x00004000ul   /* the order of the pixels in a byte of it */
+#define   GMC_BRUSH_8X8_COLOR 0x000000A0ul
 #define   GMC_BRUSH_SOLID    0x000000D0ul
 #define   GMC_BRUSH_NONE     0x000000F0ul
 #define   GMC_SRC_COLOR      0x00003000ul
@@ -151,7 +155,7 @@ typedef struct {
 #define R_BRUSH_Y_X          0x1474
 #define R_DP_BRUSH_BKGD_CLR  0x1478
 #define R_DP_BRUSH_FRGD_CLR  0x147C
-#define R_BRUSH_DATA0        0x1480     /* and 1: the 8 x 8 bits */
+#define R_BRUSH_DATA0        0x1480     /* and 1: the 8 x 8 bits; or on from here 8 x 8 pixels */
 #define R_CLR_CMP_CNTL       0x15C0
 #define   CLR_CMP_SRC_KEY    0x01000004ul   /* source pixels equal to the colour are not drawn */
 #define R_CLR_CMP_CLR_SRC    0x15C4
@@ -159,6 +163,7 @@ typedef struct {
 #define R_DP_SRC_FRGD_CLR    0x15D8     /* of a monochrome source */
 #define R_DP_SRC_BKGD_CLR    0x15DC
 #define R_SCRATCH_REG0       0x15E0
+#define R_SCRATCH_REG1       0x15E4
 #define R_DP_CNTL            0x16C0         /* 1: left to right, 2: top to bottom */
 #define R_DP_WRITE_MASK      0x16CC
 #define R_DEFAULT_SC_BOTTOM_RIGHT 0x16E8

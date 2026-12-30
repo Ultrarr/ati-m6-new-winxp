@@ -559,6 +559,35 @@ static void s_indexed(void)             /* a mesh, its triangles in changing ord
     IDirect3DDevice7_DrawIndexedPrimitive(dev, D3DPT_TRIANGLELIST, FVF, v, NX * NY, list, (DWORD)n, 0);
     IDirect3DDevice7_DrawIndexedPrimitive(dev, D3DPT_TRIANGLESTRIP, FVF, v, NX * NY, strip, NX * 2, 0);
 }
+static void s_large_mesh(void)          /* more triangles than go into one packet, and vertices that none takes */
+{
+    enum { NX = 40, NY = 30, NONE_OF = 5 };
+    static struct vtx v[NONE_OF + NX * NY];
+    static WORD list[(NX - 1) * (NY - 2) * 6], strip[NX * 2];
+    int n = 0;
+    for (int i = 0; i < NONE_OF; i++)
+        v[i] = at(0, 0, 0, 1, WHITE, NONE, 0, 0);
+    for (int y = 0; y < NY; y++)
+        for (int x = 0; x < NX; x++)
+            v[NONE_OF + y * NX + x] = at(6 + x * 6.0f + (y & 1) * 2, 4 + y * 4.0f, .2f + x * .01f, 1,
+                                         0xFF000000 | (DWORD)(x * 6) << 16 | (DWORD)(y * 8) << 8 | (DWORD)((x * y) & 255), NONE,
+                                         x / 8.0f, y / 8.0f);
+    for (int y = 0; y < NY - 2; y++)
+        for (int x = 0; x < NX - 1; x++) {
+            const int a = NONE_OF + y * NX + x, q[6] = { a, a + 1, a + NX, a + NX, a + 1, a + NX + 1 };
+            for (int i = 0; i < 6; i++)
+                list[n++] = (WORD)q[i];
+        }
+    for (int x = 0; x < NX; x++) {
+        strip[x * 2] = (WORD)(NONE_OF + (NY - 2) * NX + x);
+        strip[x * 2 + 1] = (WORD)(NONE_OF + (NY - 1) * NX + x);
+    }
+    rs(D3DRENDERSTATE_ZENABLE, TRUE);
+    rs(D3DRENDERSTATE_CULLMODE, D3DCULL_CCW);
+    tex(0, T565);
+    IDirect3DDevice7_DrawIndexedPrimitive(dev, D3DPT_TRIANGLELIST, FVF, v, NONE_OF + NX * NY, list, (DWORD)n, 0);
+    IDirect3DDevice7_DrawIndexedPrimitive(dev, D3DPT_TRIANGLESTRIP, FVF, v, NONE_OF + NX * NY, strip, NX * 2, 0);
+}
 static void s_wire(void) { rs(D3DRENDERSTATE_FILLMODE, D3DFILL_WIREFRAME); fan_and_strip(); }
 static void s_lines(void)
 {
@@ -931,7 +960,7 @@ static const struct { const char *name; void (*draw)(void); int off; } scenes[] 
     S(s_wire, 40), S(s_lines, 40), S(s_points, 14), S(s_viewport, 14), S(s_affine, 16),
     S(s_wide, 16), S(s_anisotropic, 16), S(s_zbias, 10), S(s_into_4444, 18),
     S(s_dxt1, 18), S(s_dxt3, 18), S(s_dxt5, 18), S(s_yuy2, 18), S(s_uyvy, 18), S(s_changes, 34), S(s_more_changes, 34), S(s_odd_size, 18), S(s_surfaces, 10), S(s_after_blit, 16),
-    S(s_w_near, 10), S(s_w_far, 10),
+    S(s_w_near, 10), S(s_w_far, 10), S(s_large_mesh, 14),
 };
 
 static void defaults(void)

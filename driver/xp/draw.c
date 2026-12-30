@@ -273,12 +273,38 @@ static void put_shifted_row(const BYTE *s, int shift, DWORD bits)
         t[i] = (BYTE)(s[i] << shift | (i + 1 < have ? s[i + 1] >> (8 - shift) : 0));
 }
 
+/* the same blit by the registers, n rows of dwords each */
+static void host_by_registers(const RECTL *clip, LONG x, LONG y, LONG wide, LONG n, DWORD dwords, DWORD cntl, DWORD one,
+                              DWORD zero, const DWORD *v)
+{
+    DWORD left = (DWORD)n * dwords;
+
+    room_for(14 + (LONG)(left + left / 8 + 2));
+    put(R_DP_GUI_MASTER_CNTL, cntl | GMC_DST_CLIPPING);
+    put(R_SC_TOP_LEFT, (DWORD)y << 16 | (DWORD)clip->left);
+    put(R_SC_BOTTOM_RIGHT, (DWORD)(y + n) << 16 | (DWORD)clip->right);
+    put(R_DP_SRC_FRGD_CLR, one);
+    put(R_DP_SRC_BKGD_CLR, zero);
+    box(x, y, wide, n);
+    while (left > 1) {
+        const DWORD now = left - 1 < 8 ? left - 1 : 8;
+        *out++ = PACKET0(R_HOST_DATA0, now);
+        for (DWORD i = 0; i < now; i++)
+            *out++ = *v++;
+        left -= now;
+    }
+    put(R_HOST_DATA_LAST, *v);
+}
+
 /* Fills r with the pixels from sx,sy on. cntl has the kind of source, for
  * one with a bit for each pixel these are the colours of 1 and 0. The rows
  * are whole dwords, the clip cuts off what is too much. */
 static void host_blt(const PDEV *p, const RECTL *r, const BYTE *bits, LONG row, LONG sx, LONG sy, DWORD cntl,
                      DWORD one, DWORD zero)
 {
+    static DWORD rows[MOST];
+    /* in the packet a brush would have to follow the clip */
+    const BOOL packet = (cntl & GMC_BRUSH_NONE) == GMC_BRUSH_NONE;
     BOOL mono = (cntl & GMC_SRC_COLOR) != GMC_SRC_COLOR;
     LONG size = p->format == BMF_8BPP ? 1 : p->format == BMF_16BPP ? 2 : 4;
     LONG w = r->right - r->left, h = r->bottom - r->top, x = r->left, y = r->top, at_once, wide;
@@ -304,27 +330,38 @@ static void host_blt(const PDEV *p, const RECTL *r, const BYTE *bits, LONG row, 
     at_once = MOST / (LONG)dwords;
     for (; h > 0; h -= at_once) {
         LONG n = min(h, at_once);
+        DWORD *o = NULL;
         room_for(HEADER + n * (LONG)dwords);
-        out[0] = PACKET3(HOSTDATA_BLT, HEADER - 1 + n * (LONG)dwords);
-        out[1] = cntl | GMC_DST_CLIPPING;
-        out[2] = place_of(p);
-        out[3] = (DWORD)y << 16 | (DWORD)r->left;
-        out[4] = (DWORD)(y + n) << 16 | (DWORD)r->right;
-        out[5] = one;
-        out[6] = zero;
-        out[7] = (DWORD)y << 16 | (DWORD)x;
-        out[8] = (DWORD)n << 16 | (DWORD)wide;
-        out[9] = (DWORD)n * dwords;
-        out += HEADER;
+        if (!packet) {
+            o = out;
+            out = rows;
+        } else {
+            out[0] = PACKET3(HOSTDATA_BLT, HEADER - 1 + n * (LONG)dwords);
+            out[1] = (cntl & ~GMC_SRC_PITCH_OFFSET) | GMC_DST_CLIPPING;
+            out[2] = place_of(p);
+            out[3] = (DWORD)y << 16 | (DWORD)r->left;
+            out[4] = (DWORD)(y + n) << 16 | (DWORD)r->right;
+            out[5] = one;
+            out[6] = zero;
+            out[7] = (DWORD)y << 16 | (DWORD)x;
+            out[8] = (DWORD)n << 16 | (DWORD)wide;
+            out[9] = (DWORD)n * dwords;
+            out += HEADER;
+        }
         for (LONG i = 0; i < n; i++, bits += row)
             if (shift)
                 put_shifted_row(bits, shift, (DWORD)w);
             else
                 put_row(bits, bytes);
+        if (!packet) {
+            out = o;
+            host_by_registers(r, x, y, wide, n, dwords, cntl, one, zero, rows);
+        }
         y += n;
     }
     now.cntl = 0;
     now.to = place_of(p);
+    now.from = 0;                       /* the packet has set it to the default */
 }
 
 void draw_mask(PDEV *p, CLIPOBJ *co, const MASK *m, DWORD color)

@@ -253,12 +253,12 @@ static void init_bm(CARD *c)
     VideoPortZeroMemory(&d, sizeof d);
     d.ScatterGather = TRUE;
     d.Dma32BitAddresses = TRUE;
-    d.MaximumLength = (M6_BM_PAGES + 1) * 4096;
+    d.MaximumLength = (M6_BM_PAGES + M6_VB_PAGES + 1) * 4096;
     dma = VideoPortGetDmaAdapter(c, &d);
     if (!dma)
         return;
     for (n = M6_BM_PAGES; n >= 16; n /= 2) {
-        p = VideoPortAllocateCommonBuffer(c, dma, (n + 1) * 4096, &at, TRUE, NULL);
+        p = VideoPortAllocateCommonBuffer(c, dma, (2 * n + 1) * 4096, &at, TRUE, NULL);
         if (!p)
             continue;
         if (at.HighPart || at.LowPart & 0xFFF || (ULONG_PTR)p & 0xFFF)
@@ -266,6 +266,7 @@ static void init_bm(CARD *c)
         c->info.bm_lin = (ULONG)(ULONG_PTR)p;
         c->info.bm_phys = at.LowPart;
         c->info.bm_pages = n + 1;
+        c->info.vb_pages = n;
         VideoPortGetBusData(c, PCIConfiguration, 0, &command, 4, 2);
         command |= 4;
         VideoPortSetBusData(c, PCIConfiguration, 0, &command, 4, 2);

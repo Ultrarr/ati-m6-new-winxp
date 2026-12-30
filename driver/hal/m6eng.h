@@ -24,10 +24,13 @@ BOOL engine_busy(void);
 void engine_wait(void);
 void engine_init(void);
 void take_engine(void);         /* before the first packet of a call */
+DWORD *vertex_room(DWORD dwords, DWORD *chip);  /* for vertices that the chip fetches itself; NULL: not that way */
 
 #define PACKET0(r, n)   ((DWORD)((n) - 1) << 16 | (DWORD)(r) / 4)       /* n values from register r on */
 #define PACKET3(op, n)  (3u << 30 | (DWORD)((n) - 1) << 16 | (DWORD)(op) << 8)
 #define DRAW_IMMD       0x29    /* vertex format, SE_VF_CNTL, vertices */
+#define LOAD_VBPNTR     0x2F    /* arrays of vertices: how many, dwords of one and from one to the next, address */
+#define DRAW_INDX       0x2A    /* vertex format, SE_VF_CNTL, two indices in a dword */
 #define HOSTDATA_BLT    0x94    /* DP_GUI_MASTER_CNTL, DST_PITCH_OFFSET, the clip's corners, two colours, y and x, height and width, dwords, pixels */
 
 static inline void room_for(int dwords)

@@ -120,22 +120,25 @@ static HRESULT from_buffer(D3DPOOL pool)
 static HRESULT s_buffer(void) { return from_buffer(D3DPOOL_DEFAULT); }
 static HRESULT s_managed_buffer(void) { return from_buffer(D3DPOOL_MANAGED); }
 
-static HRESULT s_indices(void)
+/* the third square, times over */
+static HRESULT indices(DWORD times)
 {
-    static const WORD x[] = { 0, 1, 2, 0, 1, 2, 2, 1, 3 };
+    static const WORD x[] = { 0, 1, 2, 2, 1, 3 };
     IDirect3DVertexBuffer8 *b = NULL;
     IDirect3DIndexBuffer8 *ib = NULL;
     BYTE *p;
     HRESULT hr = vertex_buffer(&b, D3DPOOL_DEFAULT);
     if (SUCCEEDED(hr))
-        hr = IDirect3DDevice8_CreateIndexBuffer(dev, sizeof x, D3DUSAGE_WRITEONLY, D3DFMT_INDEX16, D3DPOOL_DEFAULT, &ib);
+        hr = IDirect3DDevice8_CreateIndexBuffer(dev, 3 * sizeof(WORD) + times * sizeof x, D3DUSAGE_WRITEONLY, D3DFMT_INDEX16, D3DPOOL_DEFAULT, &ib);
     if (SUCCEEDED(hr))
         hr = IDirect3DIndexBuffer8_Lock(ib, 0, 0, &p, 0);
     if (SUCCEEDED(hr)) {
-        CopyMemory(p, x, sizeof x);
+        CopyMemory(p, x, 3 * sizeof(WORD));
+        for (DWORD i = 0; i < times; i++)
+            CopyMemory(p + 3 * sizeof(WORD) + i * sizeof x, x, sizeof x);
         IDirect3DIndexBuffer8_Unlock(ib);
         IDirect3DDevice8_SetIndices(dev, ib, 8);        /* the third square */
-        hr = IDirect3DDevice8_DrawIndexedPrimitive(dev, D3DPT_TRIANGLELIST, 0, 4, 3, 2);
+        hr = IDirect3DDevice8_DrawIndexedPrimitive(dev, D3DPT_TRIANGLELIST, 0, 4, 3, 2 * times);
     }
     IDirect3DDevice8_SetIndices(dev, NULL, 0);
     IDirect3DDevice8_SetStreamSource(dev, 0, NULL, 0);
@@ -145,6 +148,8 @@ static HRESULT s_indices(void)
         IDirect3DVertexBuffer8_Release(b);
     return hr;
 }
+static HRESULT s_indices(void) { return indices(1); }
+static HRESULT s_many_indices(void) { return indices(8); }
 
 static HRESULT s_indices_up(void)
 {
@@ -375,6 +380,7 @@ enum { ANY, MASKS, MULTIPLYADD, LERP, SIZES, L8, A8, A8L8, BUMP };
 static const struct { const char *name; HRESULT (*draw)(void); DWORD want; int needs; } scenes[] = {
     { "colour", s_colour, 0x804020, ANY }, { "texture", s_texture, 0xC08040, ANY }, { "buffer", s_buffer, 0x20C040, ANY },
     { "managed_buffer", s_managed_buffer, 0x20C040, ANY }, { "indices", s_indices, 0x20C040, ANY },
+    { "many_indices", s_many_indices, 0x20C040, ANY },
     { "indices_up", s_indices_up, 0x20C040, ANY }, { "clipped", s_clipped, 0x20C040, ANY },
     { "transformed", s_transformed, 0x20C040, ANY }, { "depth", s_depth, 0x20C040, ANY },
     { "no_levels", s_no_levels, 0xFF0000, ANY }, { "levels", s_levels, 0x0000FF, ANY },

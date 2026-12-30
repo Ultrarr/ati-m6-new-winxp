@@ -1,12 +1,14 @@
 /*
  * Test model of parts of the Radeon R100/RV100 that QEMU's ati-vga leaves
- * out: page flips and the vertical blank, the 2D engine's source colour key,
- * brushes of 8 x 8 bits, all raster operations, pixels that the CPU sends,
- * the pointer with four bytes a pixel,
+ * out: page flips and the vertical blank, a 2D engine with everything that
+ * drivers use of it, the pointer with four bytes a pixel, the PLL's registers,
  * the command processor with the PCI GART, and the 3D engine.
  *
  * R100_NOCP in the environment: the command processor never starts.
  * R100_NODRAW: triangles take no time, to measure the driver alone.
+ * To run ATI's own driver, with a video BIOS that has the tables it reads:
+ * R100_PCIID, the device that the card says it is once its BIOS has run (hex);
+ * R100_MEM, the MB of memory it says it has; R100_B1, BIOS_1_SCRATCH (hex).
  *
  * Written for the driver tests of ati-m6-new-winxp from the register names
  * and use in the MIT-licensed DRM, X.org and Mesa drivers. It is not checked
@@ -81,241 +83,7 @@ static void flip_timer(void *opaque)
     }
 }
 
-/* ------------------------------------------------- the 2D colour key */
-
-/* true: the blit is done here */
-bool ati_r100_blt(ATIVGAState *s, int bpp, uint8_t *dst, unsigned dst_x,
-                  unsigned dst_y, int dst_stride, const uint8_t *src,
-                  unsigned src_x, unsigned src_y, int src_stride)
-{
-    uint32_t cntl = s->r100[CLR_CMP_CNTL / 4], key, mask;
-    unsigned x, y, by = bpp / 8, w = s->regs.dst_width, h = s->regs.dst_height;
-    bool l2r = s->regs.dp_cntl & 1, t2b = s->regs.dp_cntl & 2;
-
-    if (s->dev_id != PCI_DEVICE_ID_ATI_RADEON_QY ||
-        s->regs.dp_gui_master_cntl & GMC_DST_CLR_CMP_FCN_CLEAR ||
-        !(cntl & 7)) {
-        return false;
-    }
-    if (cntl != (4 | 1 << 24)) {
-        qemu_log_mask(LOG_UNIMP, "r100: CLR_CMP_CNTL %08x\n", cntl);
-        return false;
-    }
-    mask = s->r100[CLR_CMP_MASK / 4];
-    key = s->r100[CLR_CMP_CLR_SRC / 4] & mask;
-    if (by < 4) {
-        mask &= (1u << bpp) - 1;
-        key &= mask;
-    }
-    for (y = 0; y < h; y++) {
-        unsigned r = t2b ? y : h - 1 - y;
-        for (x = 0; x < w; x++) {
-            unsigned c = l2r ? x : w - 1 - x;
-            const uint8_t *p = src + (src_y + r) * src_stride + (src_x + c) * by;
-            uint32_t v = by == 1 ? *p : by == 2 ? lduw_le_p(p) : ldl_le_p(p);
-            if ((v & mask) != key) {
-                memcpy(dst + (dst_y + r) * dst_stride + (dst_x + c) * by, p, by);
-            }
-        }
-    }
-    return true;
-}
-
-/* Blits with a brush of 8 x 8 bits or a raster operation that ati_2d.c does
- * not have. The pattern starts at the destination's corner; the leftmost
- * pixel is bit 0 with GMC_BYTE_LSB_TO_MSB, else bit 7. */
-bool ati_r100_2d(ATIVGAState *s, int bpp, uint8_t *dst, unsigned dst_x,
-                 unsigned dst_y, int dst_stride)
-{
-    uint32_t cntl = s->r100[0x146c / 4], brush = cntl >> 4 & 15;
-    unsigned rop = s->regs.dp_mix >> 16 & 0xff;
-    unsigned x, y, by = bpp / 8, w = s->regs.dst_width, h = s->regs.dst_height;
-    bool l2r = s->regs.dp_cntl & 1, t2b = s->regs.dp_cntl & 2;
-    bool reads = (rop >> 2 ^ rop) & 0x33, paints = (rop >> 4 ^ rop) & 0x0f;
-    unsigned src_x = l2r ? s->regs.src_x : s->regs.src_x + 1 - w;
-    unsigned src_y = t2b ? s->regs.src_y : s->regs.src_y + 1 - h;
-    const uint8_t *src = s->vga.vram_ptr + s->regs.src_offset;
-    uint32_t origin = s->r100[0x1474 / 4];
-
-    if (s->dev_id != PCI_DEVICE_ID_ATI_RADEON_QY || rop == 0xcc ||
-        (rop == 0xf0 && brush == 13)) {
-        return false;
-    }
-    if ((paints && brush != 13 && brush != 0) || (reads && (cntl >> 24 & 7) != 2) ||
-        !(cntl & GMC_DST_CLR_CMP_FCN_CLEAR) || (cntl & 3) != 3) {
-        qemu_log_mask(LOG_UNIMP, "r100: 2D blit %08x\n", cntl);
-        return true;
-    }
-    if (reads && (src_x > 0x3fff || src_y > 0x3fff ||
-                  (uint64_t)s->regs.src_offset + (src_y + h - 1) * s->regs.src_pitch +
-                  (src_x + w) * by > s->vga.vram_size)) {
-        qemu_log_mask(LOG_GUEST_ERROR, "r100: source outside vram\n");
-        return true;
-    }
-    for (y = 0; y < h; y++) {
-        unsigned r = t2b ? y : h - 1 - y;
-        for (x = 0; x < w; x++) {
-            unsigned c = l2r ? x : w - 1 - x, i, px, py;
-            uint8_t *d = dst + (dst_y + r) * dst_stride + (dst_x + c) * by;
-            uint32_t D = by == 1 ? *d : by == 2 ? lduw_le_p(d) : ldl_le_p(d);
-            uint32_t S = 0, P = s->regs.dp_brush_frgd_clr, v = 0;
-
-            if (reads) {
-                const uint8_t *p = src + (src_y + r) * s->regs.src_pitch + (src_x + c) * by;
-                S = by == 1 ? *p : by == 2 ? lduw_le_p(p) : ldl_le_p(p);
-            }
-            if (brush == 0) {
-                px = (dst_x + c + origin) & 7;
-                py = (dst_y + r + (origin >> 8)) & 7;
-                i = s->r100[(0x1480 + (py & 4)) / 4] >> (py & 3) * 8 & 0xff;
-                if (!(i >> (cntl & 1 << 14 ? px : 7 - px) & 1)) {
-                    P = s->regs.dp_brush_bkgd_clr;
-                }
-            }
-            for (i = 0; i < 8; i++) {
-                if (rop >> i & 1) {
-                    v |= (i & 4 ? P : ~P) & (i & 2 ? S : ~S) & (i & 1 ? D : ~D);
-                }
-            }
-            memcpy(d, &(uint32_t){ cpu_to_le32(v) }, by);
-        }
-    }
-    return true;
-}
-
-/* ------------------------------------------ 2D: pixels from the CPU */
-
 #define REG(r) (s->r100[(r) / 4])
-
-/* a pixel of the brush */
-static uint32_t brush_at(ATIVGAState *s, uint32_t cntl, unsigned x, unsigned y)
-{
-    uint8_t row;
-
-    if ((cntl >> 4 & 15) != 0) {
-        return s->regs.dp_brush_frgd_clr;
-    }
-    row = REG(0x1480 + (y & 4)) >> (y & 3) * 8;
-    return row >> (cntl & 1 << 14 ? x & 7 : 7 - (x & 7)) & 1 ?
-           s->regs.dp_brush_frgd_clr : s->regs.dp_brush_bkgd_clr;
-}
-
-static void host_pixel(ATIVGAState *s, uint32_t S)
-{
-    uint32_t cntl = REG(0x146c), tl = REG(0x16ec), br = REG(0x16f0);
-    int by = (cntl >> 8 & 15) == 2 ? 1 : (cntl >> 8 & 15) == 4 ? 2 : 4;
-    int x = s->regs.dst_x + s->host_x, y = s->regs.dst_y + s->host_y, i;
-    uint8_t *d = s->vga.vram_ptr + s->regs.dst_offset +
-                 (uint64_t)y * s->regs.dst_pitch + x * by;
-    uint8_t rop = cntl >> 16;
-    uint32_t D, P, v = 0;
-
-    if (++s->host_x == s->regs.dst_width) {
-        s->host_x = 0;
-        s->host_y++;
-    }
-    /* the clip's right and lower edge are outside */
-    if (cntl & 8 && (x < (tl & 0x3fff) || y < (tl >> 16 & 0x3fff) ||
-                     x >= (br & 0x3fff) || y >= (br >> 16 & 0x3fff))) {
-        return;
-    }
-    if (d + by > s->vga.vram_ptr + s->vga.vram_size) {
-        qemu_log_mask(LOG_GUEST_ERROR, "r100: host data outside vram\n");
-        return;
-    }
-    D = by == 1 ? *d : by == 2 ? lduw_le_p(d) : ldl_le_p(d);
-    P = brush_at(s, cntl, x, y);
-    for (i = 0; i < 8; i++) {
-        if (rop >> i & 1) {
-            v |= (i & 4 ? P : ~P) & (i & 2 ? S : ~S) & (i & 1 ? D : ~D);
-        }
-    }
-    memcpy(d, &(uint32_t){ cpu_to_le32(v) }, by);
-}
-
-static void host_begin(ATIVGAState *s, uint32_t height_width)
-{
-    uint32_t cntl = REG(0x146c), brush = cntl >> 4 & 15;
-
-    s->regs.dst_width = height_width & 0x3fff;
-    s->regs.dst_height = height_width >> 16 & 0x3fff;
-    s->host_x = s->host_y = 0;
-    s->host_on = s->regs.dst_width && s->regs.dst_height;
-    if ((cntl & 3) != 3 || (s->regs.dp_cntl & 3) != 3 ||
-        (brush != 0 && brush != 13 && brush != 15) || REG(0x1474)) {
-        qemu_log_mask(LOG_UNIMP, "r100: host blit %08x\n", cntl);
-        s->host_on = false;
-    }
-}
-
-/* Each row begins with a new dword; what is left of the last one is lost. */
-static void host_data(ATIVGAState *s, uint32_t data)
-{
-    uint32_t cntl = REG(0x146c), row = s->host_y;
-    int i, n, bits;
-
-    if (!s->host_on) {
-        qemu_log_mask(LOG_GUEST_ERROR, "r100: host data without a blit\n");
-        return;
-    }
-    switch (cntl >> 12 & 3) {
-    case 0:
-    case 1:
-        for (i = 0; i < 32 && s->host_y == row; i++) {
-            /* bytes from the low one on, their bits as bit 14 says */
-            int bit = cntl & 1 << 14 ? i : i ^ 7;
-            if (data >> bit & 1) {
-                host_pixel(s, REG(0x15d8));
-            } else if (cntl >> 12 & 1) {
-                uint32_t tl = REG(0x16ec);
-                REG(0x16ec) = 0x3fff3fff;       /* clear: nothing is drawn */
-                REG(0x146c) |= 8;
-                host_pixel(s, 0);
-                REG(0x16ec) = tl;
-                REG(0x146c) = cntl;
-            } else {
-                host_pixel(s, REG(0x15dc));
-            }
-        }
-        break;
-    case 3:
-        bits = (cntl >> 8 & 15) == 2 ? 8 : (cntl >> 8 & 15) == 4 ? 16 : 32;
-        n = 32 / bits;
-        for (i = 0; i < n && s->host_y == row; i++) {
-            host_pixel(s, bits == 32 ? data : data >> i * bits & ((1u << bits) - 1));
-        }
-        break;
-    default:
-        qemu_log_mask(LOG_UNIMP, "r100: host blit %08x\n", cntl);
-    }
-    if (s->host_y >= s->regs.dst_height) {
-        s->host_on = false;
-        memory_region_set_dirty(&s->vga.vram, 0, s->vga.vram_size);
-    }
-}
-
-/* the packet: the same registers at once, then the pixels */
-static void host_packet(ATIVGAState *s, const uint32_t *d, uint32_t n)
-{
-    static const uint16_t to[8] = { 0x146c, 0x142c, 0x16ec, 0x16f0,
-                                    0x15d8, 0x15dc, 0x1438, 0x143c };
-    uint32_t i;
-
-    if (n < 9 || d[8] != n - 9) {
-        qemu_log_mask(LOG_GUEST_ERROR, "r100: host packet of %u\n", n);
-        return;
-    }
-    for (i = 0; i < 8; i++) {
-        ati_r100_mmio(s, to[i], d[i]);
-    }
-    for (i = 9; i < n; i++) {
-        host_data(s, d[i]);
-    }
-    if (s->host_on) {
-        qemu_log_mask(LOG_GUEST_ERROR, "r100: host packet is short\n");
-        s->host_on = false;
-    }
-}
 
 /* --------------------------------------------------- the coloured pointer */
 
@@ -356,12 +124,16 @@ bool ati_r100_cursor(ATIVGAState *s, uint32_t *line, int y)
 #define AIC_HI_ADDR     0x01e0
 #define BUS_CNTL        0x0030
 
-#define FB_BASE         0xd0000000u     /* where the BIOS put it */
+/* where the BIOS put it, or the driver */
+#define FB_BASE         (REG(MC_FB_LOCATION) ? REG(MC_FB_LOCATION) << 16 : 0xd0000000u)
 
 /* video memory at an address of the chip; NULL: not all of it is there */
 static uint8_t *video(ATIVGAState *s, uint32_t addr, uint32_t len)
 {
     uint32_t ofs = addr - FB_BASE;
+    if (REG(MC_FB_LOCATION) && addr > (REG(MC_FB_LOCATION) | 0xffff)) {
+        return NULL;
+    }
     return ofs < s->vga.vram_size && len <= s->vga.vram_size - ofs
            ? s->vga.vram_ptr + ofs : NULL;
 }
@@ -495,7 +267,7 @@ static bool get_texture(ATIVGAState *s, int n, Texture *t)
                       n, REG(PP_TX(n, TXFILTER)));
         return false;
     }
-    if (ofs & 31) {
+    if (ofs & 19) {                     /* tiles look linear to all here */
         qemu_log_mask(LOG_UNIMP, "r100: texture offset %08x\n", ofs);
     }
     ofs &= ~31u;
@@ -913,6 +685,11 @@ static void combine(ATIVGAState *s, int n, double *cur, const double *diffuse,
 
 static double factor(int f, int i, const double *src, const double *dst)
 {
+    static const uint8_t d3d[16] = { 0, 32, 33, 34, 35, 38, 39, 40, 41, 36, 37, 42 };
+
+    if (f < 16) {                       /* Direct3D's own numbers */
+        f = d3d[f];
+    }
     switch (f) {
     case 32: return 0;
     case 33: return 1;
@@ -1173,8 +950,8 @@ static bool target(ATIVGAState *s, Target *t)
         qemu_log_mask(LOG_UNIMP, "r100: RB3D_CNTL %08x\n", rb);
         return false;
     }
-    if (REG(RB3D_COLOROFFSET) & 15 || REG(RB3D_COLORPITCH) & ~0x1ff8 ||
-        REG(RB3D_DEPTHOFFSET) & 15 || REG(RB3D_DEPTHPITCH) & ~0x1ff8) {
+    if (REG(RB3D_COLOROFFSET) & 15 || REG(RB3D_COLORPITCH) & ~0x31ff8 ||
+        REG(RB3D_DEPTHOFFSET) & 15 || REG(RB3D_DEPTHPITCH) & ~0x31ff8) {
         qemu_log_mask(LOG_UNIMP, "r100: targets %08x %08x %08x %08x\n",
                       REG(RB3D_COLOROFFSET), REG(RB3D_COLORPITCH),
                       REG(RB3D_DEPTHOFFSET), REG(RB3D_DEPTHPITCH));
@@ -1189,11 +966,10 @@ static bool target(ATIVGAState *s, Target *t)
     t->x1 = (REG(RE_WIDTH_HEIGHT) & 0x7ff) + 1;
     t->y1 = (REG(RE_WIDTH_HEIGHT) >> 16 & 0x7ff) + 1;
     if (!(pp & BIT(1))) {
-        qemu_log_mask(LOG_UNIMP, "r100: drawing without scissors\n");
-        return false;
+        t->x0 = t->y0 = 0;              /* the caller's clip is the only one */
     }
-    t->cpitch = REG(RB3D_COLORPITCH) * t->cbytes;
-    t->x1 = MIN(t->x1, REG(RB3D_COLORPITCH));
+    t->cpitch = (REG(RB3D_COLORPITCH) & 0x1ff8) * t->cbytes;
+    t->x1 = MIN(t->x1, (REG(RB3D_COLORPITCH) & 0x1ff8));
     h = t->y1;
     t->color = video(s, REG(RB3D_COLOROFFSET), h * t->cpitch);
     t->depth = NULL;
@@ -1205,9 +981,9 @@ static bool target(ATIVGAState *s, Target *t)
                           REG(RB3D_ZSTENCILCNTL));
             return false;
         }
-        t->zpitch = REG(RB3D_DEPTHPITCH) * t->zbytes;
+        t->zpitch = (REG(RB3D_DEPTHPITCH) & 0x1ff8) * t->zbytes;
         t->depth = video(s, REG(RB3D_DEPTHOFFSET), h * t->zpitch);
-        t->x1 = MIN(t->x1, REG(RB3D_DEPTHPITCH));
+        t->x1 = MIN(t->x1, (REG(RB3D_DEPTHPITCH) & 0x1ff8));
         if (!t->depth) {
             qemu_log_mask(LOG_GUEST_ERROR, "r100: depth outside\n");
             return false;
@@ -1556,6 +1332,359 @@ static void port_data(ATIVGAState *s, uint32_t data)
     }
 }
 
+/* ---------------------------------------- the whole 2D engine at once */
+
+/* what DP_GUI_MASTER_CNTL and the coordinate registers say */
+typedef struct {
+    int sx, sy, dx, dy, w, h;
+    int hx, hy;                 /* where the CPU's pixels go on */
+    bool host;
+    uint32_t src, spitch, dst, dpitch;      /* bytes */
+} Eng;
+static Eng e2;
+
+static void gui_cntl(ATIVGAState *s, uint32_t v)
+{
+    REG(0x146c) = v;
+    REG(0x16c4) = (REG(0x16c4) & ~0x40030f0fu) | (v >> 8 & 15) | (v >> 4 & 15) << 8 |
+                  (v >> 12 & 3) << 16 | (v >> 14 & 1) << 30;
+    REG(0x16c8) = (v & 0xff0000) | (v >> 24 & 7) << 8;
+    if (!(v & 8)) {
+        REG(0x16ec) = 0;
+        REG(0x16f0) = REG(0x16e8);
+    }
+    if (v & BIT(28)) {
+        REG(0x15c0) = 0;
+    }
+    if (v & BIT(30)) {
+        REG(0x16cc) = ~0u;
+    }
+    if (!(v & 1)) {
+        REG(0x1428) = REG(0x16e0);
+        e2.src = REG(0x1428) << 10;
+        e2.spitch = (REG(0x1428) >> 22 & 0xff) * 64;
+    }
+    if (!(v & 2)) {
+        REG(0x142c) = REG(0x16e0);
+        e2.dst = REG(0x142c) << 10;
+        e2.dpitch = (REG(0x142c) >> 22 & 0xff) * 64;
+    }
+}
+
+static int e2_by(uint32_t type)
+{
+    switch (type) {
+    case 2: case 7: case 9: return 1;
+    case 3: case 4: case 11: case 12: case 15: return 2;
+    case 6: case 14: return 4;
+    }
+    return 0;
+}
+
+static uint32_t e2_get(ATIVGAState *s, uint32_t a, int by)
+{
+    uint8_t *p = video(s, a, by);
+    if (p) {
+        return by == 1 ? *p : by == 2 ? lduw_le_p(p) : ldl_le_p(p);
+    }
+    a = mc_read(s, a & ~3u) >> (a & 3) * 8;
+    return by == 4 ? a : a & ((1u << by * 8) - 1);
+}
+
+/* the brush at a pixel; false: the pixel stays */
+static bool e2_brush(ATIVGAState *s, int x, int y, int by, uint32_t *P)
+{
+    uint32_t type = REG(0x16c4) >> 8 & 15, lsb = REG(0x16c4) >> 30 & 1, bit, i;
+    int px = x + (REG(0x1474) & 31), py = y + (REG(0x1474) >> 8 & 31);
+
+    switch (type) {
+    case 0:
+    case 1:
+        i = REG(0x1480 + (py & 4)) >> (py & 3) * 8;
+        bit = i >> (lsb ? px & 7 : 7 - (px & 7)) & 1;
+        break;
+    case 4:
+    case 5:
+        i = REG(0x1480);
+        bit = i >> (py & 7) & 1;
+        break;
+    case 6:
+    case 7:
+    case 8:
+    case 9:
+        i = REG(0x1480 + (type < 8 ? 0 : (py & 31) * 4));
+        px &= 31;
+        bit = i >> (lsb ? px : px ^ 7) & 1;
+        break;
+    case 10:
+        i = ((py & 7) * 8 + (px & 7)) * by;
+        *P = REG(0x1480 + (i & ~3)) >> (i & 3) * 8;
+        return true;
+    case 13:
+    case 14:
+        *P = REG(0x147c);
+        return true;
+    case 15:
+        *P = 0;
+        return true;
+    default:
+        qemu_log_mask(LOG_UNIMP, "r100: brush %u\n", type);
+        return false;
+    }
+    *P = bit ? REG(0x147c) : REG(0x1478);
+    return bit || !(type & 1);
+}
+
+static void e2_put(ATIVGAState *s, int x, int y, uint32_t S, bool stay)
+{
+    uint32_t tl = REG(0x16ec), br = REG(0x16f0), v = 0, D, P;
+    int by = e2_by(REG(0x16c4) & 15), i;
+    uint32_t a = e2.dst + y * e2.dpitch + x * by;
+    uint32_t cmp = REG(0x15c0), all = by == 4 ? ~0u : (1u << by * 8) - 1, m, wm;
+    uint8_t rop = REG(0x16c8) >> 16, *d;
+
+    if (stay || x < (int)(tl & 0x3fff) || y < (int)(tl >> 16 & 0x3fff) ||
+        x >= (int)(br & 0x3fff) || y >= (int)(br >> 16 & 0x3fff)) {
+        return;
+    }
+    if (!e2_brush(s, x, y, by, &P)) {
+        return;
+    }
+    d = video(s, a, by);
+    if (!d) {
+        qemu_log_mask(LOG_GUEST_ERROR, "r100: 2D outside vram, %08x\n", a);
+        return;
+    }
+    D = by == 1 ? *d : by == 2 ? lduw_le_p(d) : ldl_le_p(d);
+    if (cmp & 0x707) {
+        m = REG(0x15cc) & all;
+        for (i = 0; i < 2; i++) {
+            uint32_t f = cmp >> i * 8 & 7;
+            uint32_t c = i ? D : S, k = REG(i ? 0x15c8 : 0x15c4);
+            if (f == 1 || (f == 4 && ((c ^ k) & m) == 0) || (f == 5 && ((c ^ k) & m))) {
+                return;
+            }
+        }
+    }
+    for (i = 0; i < 8; i++) {
+        if (rop >> i & 1) {
+            v |= (i & 4 ? P : ~P) & (i & 2 ? S : ~S) & (i & 1 ? D : ~D);
+        }
+    }
+    wm = REG(0x16cc);
+    v = (v & wm) | (D & ~wm);
+    memcpy(d, &(uint32_t){ cpu_to_le32(v) }, by);
+}
+
+static void e2_blit(ATIVGAState *s)
+{
+    uint32_t dt = REG(0x16c4), mix = REG(0x16c8), po = REG(0x1428), S = 0;
+    int by = e2_by(dt & 15), x, y;
+    bool l2r = REG(0x16c0) & 1, t2b = REG(0x16c0) & 2, stay = false;
+    uint8_t rop = mix >> 16;
+    uint32_t pitch = e2.spitch, from = e2.src;
+
+    if (!by) {
+        qemu_log_mask(LOG_UNIMP, "r100: 2D of type %08x\n", dt);
+        return;
+    }
+    if ((mix >> 8 & 7) == 3 || (mix >> 8 & 7) == 4) {
+        e2.hx = e2.hy = 0;
+        e2.host = e2.w && e2.h;
+        return;
+    }
+    for (y = 0; y < e2.h; y++) {
+        int r = t2b ? y : -y;
+        for (x = 0; x < e2.w; x++) {
+            int c = l2r ? x : -x;
+            if ((rop >> 2 ^ rop) & 0x33) {
+                if ((dt >> 16 & 3) == 3) {
+                    S = e2_get(s, from + (e2.sy + r) * pitch + (e2.sx + c) * by, by);
+                } else {
+                    int k = e2.sx + c;
+                    S = e2_get(s, from + (e2.sy + r) * pitch + (k >> 3), 1);
+                    S = S >> (dt & BIT(30) ? k & 7 : 7 - (k & 7)) & 1;
+                    stay = !S && (dt >> 16 & 1);
+                    S = S ? REG(0x15d8) : REG(0x15dc);
+                }
+            }
+            e2_put(s, e2.dx + c, e2.dy + r, S, stay);
+        }
+    }
+    memory_region_set_dirty(&s->vga.vram, 0, s->vga.vram_size);
+}
+
+static void e2_step(ATIVGAState *s, uint32_t S, bool stay)
+{
+    e2_put(s, e2.dx + e2.hx, e2.dy + e2.hy, S, stay);
+    if (++e2.hx == e2.w) {
+        e2.hx = 0;
+        e2.hy++;
+    }
+}
+
+static void e2_host(ATIVGAState *s, uint32_t data)
+{
+    uint32_t dt = REG(0x16c4);
+    int row = e2.hy, i, by = e2_by(dt & 15);
+
+    if (!e2.host) {
+        qemu_log_mask(LOG_GUEST_ERROR, "r100: host data without a blit\n");
+        return;
+    }
+    if ((dt >> 16 & 3) == 3) {
+        for (i = 0; i < 4 / by && e2.hy == row; i++) {
+            e2_step(s, by == 4 ? data : data >> i * by * 8, false);
+        }
+    } else {
+        bool packed = (REG(0x16c8) >> 8 & 7) == 4;      /* rows begin at bytes */
+        for (i = 0; i < 32 && (e2.hy == row || packed) && e2.hy < e2.h; i++) {
+            bool bit = data >> (dt & BIT(30) ? i : i ^ 7) & 1;
+            e2_step(s, REG(bit ? 0x15d8 : 0x15dc), !bit && (dt >> 16 & 1));
+            if (packed && !e2.hx) {
+                i |= 7;
+            }
+        }
+    }
+    if (e2.hy >= e2.h) {
+        e2.host = false;
+        memory_region_set_dirty(&s->vga.vram, 0, s->vga.vram_size);
+    }
+}
+
+/* the registers of the 2D engine; false: another one */
+static bool e2_write(ATIVGAState *s, hwaddr a, uint32_t v)
+{
+    int lo = v & 0x3fff, hi = v >> 16 & 0x3fff;
+#define SGN(q) ((int)((q) << 18) >> 18)
+    REG(a) = v;
+    switch (a) {
+    case 0x146c: gui_cntl(s, v); return true;
+    case 0x1428: e2.src = v << 10; e2.spitch = (v >> 22 & 0xff) * 64; return true;
+    case 0x142c: e2.dst = v << 10; e2.dpitch = (v >> 22 & 0xff) * 64; return true;
+    case 0x1404: e2.dst = v; return true;
+    case 0x1408: e2.dpitch = v & 0x3fff; return true;
+    case 0x15ac: e2.src = v; return true;
+    case 0x15b0: e2.spitch = v & 0x3fff; return true;
+    case 0x1414: e2.sx = SGN(lo); return true;
+    case 0x1418: e2.sy = SGN(lo); return true;
+    case 0x141c: e2.dx = SGN(lo); return true;
+    case 0x1420: e2.dy = SGN(lo); return true;
+    case 0x1434: e2.sx = SGN(lo); e2.sy = SGN(hi); return true;
+    case 0x1590: e2.sx = SGN(hi); e2.sy = SGN(lo); return true;
+    case 0x1438: e2.dx = SGN(lo); e2.dy = SGN(hi); return true;
+    case 0x1594: e2.dx = SGN(hi); e2.dy = SGN(lo); return true;
+    case 0x143c: e2.w = lo; e2.h = hi; e2_blit(s); return true;
+    case 0x1598: e2.w = hi; e2.h = lo; e2_blit(s); return true;
+    case 0x1588: e2.dx = SGN(lo); e2.w = hi; e2_blit(s); return true;
+    case 0x158c: e2.w = lo; return true;
+    case 0x15a0: e2.dy = SGN(lo); e2.h = hi; e2_blit(s); return true;
+    case 0x16d0: REG(0x16c0) = (REG(0x16c0) & ~3u) | v >> 31 | (v >> 15 & 1) << 1; return true;
+    case 0x1640: REG(0x16ec) = (REG(0x16ec) & 0x3fff0000) | lo; return true;
+    case 0x1648: REG(0x16ec) = (REG(0x16ec) & 0x3fff) | lo << 16; return true;
+    case 0x1644: REG(0x16f0) = (REG(0x16f0) & 0x3fff0000) | lo; return true;
+    case 0x164c: REG(0x16f0) = (REG(0x16f0) & 0x3fff) | lo << 16; return true;
+    case 0x17c0 ... 0x17e0: e2_host(s, v); return true;
+    case 0x1474: case 0x1478: case 0x147c:
+    case 0x1480 ... 0x157c: case 0x15c0 ... 0x15cc: case 0x15d8: case 0x15dc:
+    case 0x16c0 ... 0x16cc: case 0x16e0: case 0x16e8: case 0x16ec: case 0x16f0:
+        return true;
+    }
+    return false;
+}
+
+/* a packet that draws: registers, the brush, then rectangles */
+static bool e2_packet(ATIVGAState *s, uint32_t op, uint32_t *d, uint32_t n)
+{
+    static const uint8_t brush[16] = { 4, 3, 0, 0, 3, 2, 3, 2, 34, 33, 0, 0, 0, 1, 1, 0 };
+    uint32_t c = d[0], b = c >> 4 & 15, i = 1, k;
+#define TAKE(r) do { if (i < n) { e2_write(s, r, d[i++]); } } while (0)
+    int by = e2_by(c >> 8 & 15);
+
+    e2_write(s, 0x146c, c);
+    if (c & 1) {
+        TAKE(0x1428);
+    }
+    if (c & 2) {
+        TAKE(0x142c);
+    }
+    if (c & 4) {
+        TAKE(0x16f4);
+    }
+    if (c & 8) {
+        TAKE(0x16ec);
+        TAKE(0x16f0);
+    }
+    if (b == 10) {
+        for (k = 0; k < 16 * by; k++) {
+            TAKE(0x1480 + k * 4);
+        }
+    } else if (brush[b]) {
+        k = brush[b];
+        if (!(b & 1)) {
+            TAKE(0x1478);
+            k--;
+        }
+        TAKE(0x147c);
+        for (k--; k; k--) {
+            TAKE(0x1480 + (brush[b] - (b & 1 ? 1 : 2) - k) * 4);
+        }
+    }
+    REG(0x16c0) |= 3;
+    switch (op) {
+    case 0x91:                          /* PAINT: y before x, height before width */
+        while (i + 1 < n) {
+            TAKE(0x1438);
+            TAKE(0x143c);
+        }
+        break;
+    case 0x9a:                          /* PAINT_MULTI: the other way round */
+        while (i + 1 < n) {
+            TAKE(0x1594);
+            TAKE(0x1598);
+        }
+        break;
+    case 0x92:                          /* BITBLT, BITBLT_MULTI */
+    case 0x9b:
+        while (i + 2 < n) {
+            TAKE(0x1590);
+            TAKE(0x1594);
+            TAKE(0x1598);
+        }
+        break;
+    case 0x9c:                          /* TRANS_BITBLT */
+        TAKE(0x15c0);
+        TAKE(0x15c4);
+        TAKE(0x15c8);
+        while (i + 2 < n) {
+            TAKE(0x1590);
+            TAKE(0x1594);
+            TAKE(0x1598);
+        }
+        break;
+    case 0x94:                          /* HOSTDATA_BLT */
+        TAKE(0x15d8);
+        TAKE(0x15dc);
+        TAKE(0x1438);
+        TAKE(0x143c);
+        i++;
+        while (i < n) {
+            if (!e2.host) {
+                break;
+            }
+            TAKE(0x17c0);
+        }
+        e2.host = false;
+        break;
+    default:
+        return false;
+    }
+    if (i != n) {
+        qemu_log_mask(LOG_GUEST_ERROR, "r100: packet %02x cntl %08x: %u of %u\n", op, c, i, n);
+    }
+    return true;
+}
+
 /* ------------------------------------------------- the command processor */
 
 #define CP_RB_BASE      0x0700
@@ -1566,6 +1695,127 @@ static void port_data(ATIVGAState *s, uint32_t data)
 #define CP_CSQ_CNTL     0x0740
 #define CP_ME_RAM_DATAL 0x07e0
 
+#define CP_IB_BASE      0x0738
+#define CP_IB_BUFSZ     0x073c
+
+/* 3D_LOAD_VBPNTR: up to 12 arrays, their dwords and strides */
+static struct { uint32_t n, addr[12]; uint8_t size[12], stride[12]; } vb;
+
+static void load_arrays(const uint32_t *d, uint32_t n)
+{
+    uint32_t i, k;
+
+    vb.n = MIN(d[0] & 0x1f, 12);
+    for (i = 0, k = 1; i < vb.n && k + 1 < n; i++) {
+        uint32_t c = d[k];
+        vb.size[i] = c >> (i & 1) * 16;
+        vb.stride[i] = c >> ((i & 1) * 16 + 8);
+        vb.addr[i] = d[k + 1 + (i & 1)];
+        k += i & 1 ? 3 : 0;
+    }
+}
+
+/* vertices from the arrays, in turn or with 16 bit indices */
+static void draw_arrays(ATIVGAState *s, uint32_t fmt, uint32_t cntl,
+                        const uint32_t *idx, uint32_t nidx)
+{
+    uint32_t n = cntl >> 16, i, a, k, size = 0;
+    g_autofree uint32_t *b = NULL;
+    uint32_t *p;
+
+    for (a = 0; a < vb.n; a++) {
+        size += vb.size[a];
+    }
+    if (size != vertex_dwords(fmt) || (idx && nidx < (n + 1) / 2)) {
+        qemu_log_mask(LOG_GUEST_ERROR, "r100: arrays of %u dwords for fmt %08x, %u indices in %u\n",
+                      size, fmt, n, nidx);
+        return;
+    }
+    if (getenv("R100_NODRAW")) {
+        return;
+    }
+    p = b = g_new(uint32_t, n * size + 1);
+    for (i = 0; i < n; i++) {
+        uint32_t v = idx ? idx[i / 2] >> (i & 1) * 16 & 0xffff : i;
+        for (a = 0; a < vb.n; a++) {
+            for (k = 0; k < vb.size[a]; k++) {
+                *p++ = mc_read(s, vb.addr[a] + (v * vb.stride[a] + k) * 4);
+            }
+        }
+    }
+    draw(s, fmt, (cntl & ~0xb0u) | 0x30, b, n * size);
+}
+
+/* 3D_CLEAR_ZMASK: tiles of 16 x 16 pixels get RB3D_DEPTHCLEARVALUE */
+static void clear_zmask(ATIVGAState *s, uint32_t first, uint32_t count)
+{
+    uint32_t z = REG(0x3230), i, n = REG(RB3D_ZSTENCILCNTL) & 15;
+    uint32_t by = n == 0 || n == 7 ? 2 : 4, size = count * 256 * by;
+    uint8_t *p = video(s, REG(RB3D_DEPTHOFFSET) + first * 256 * by, size);
+
+    if (!p || getenv("R100_NODRAW")) {
+        return;
+    }
+    for (i = 0; i < size; i += by) {
+        memcpy(p + i, &z, by);
+    }
+}
+
+/* one packet, n dwords after its header */
+static void cp_packet(ATIVGAState *s, uint32_t h, uint32_t *d, uint32_t n)
+{
+    uint32_t i, op = h >> 8 & 0xff;
+
+    if (h >> 30 == 0) {
+        for (i = 0; i < n; i++) {
+            uint32_t r = (h & 0x1fff) * 4 + (h & BIT(15) ? 0 : i * 4);
+            ati_r100_mmio(s, r, d[i]);
+        }
+    } else if (h >> 30 == 1) {
+        ati_r100_mmio(s, (h & 0x7ff) * 4, d[0]);
+        ati_r100_mmio(s, (h >> 11 & 0x7ff) * 4, d[1]);
+    } else if (op == 0x29 && n >= 2) {
+        draw(s, d[0], d[1], d + 2, n - 2);
+    } else if (op == 0x2f && n >= 3) {
+        load_arrays(d, n);
+    } else if (op == 0x2f) {
+        return;                         /* arrays off */
+    } else if (op == 0x28 && n >= 2) {
+        draw_arrays(s, d[0], d[1], NULL, 0);
+    } else if (op == 0x2a && n >= 2) {
+        draw_arrays(s, d[0], d[1], d + 2, n - 2);
+    } else if (op == 0x32 && n >= 2) {
+        clear_zmask(s, d[0], d[1]);
+    } else if (op >= 0x90 && e2_packet(s, op, d, n)) {
+        return;
+    } else if (op != 0x10 && op != 0x26) {
+        qemu_log_mask(LOG_GUEST_ERROR, "r100: packet %08x\n", h);
+    }
+}
+
+/* the indirect buffer */
+static void cp_indirect(ATIVGAState *s, uint32_t dwords)
+{
+    uint32_t base = REG(CP_IB_BASE), i = 0, k, n, h;
+    g_autofree uint32_t *d = g_new(uint32_t, 0x4000);
+
+    while (i < dwords) {
+        h = mc_read(s, base + i++ * 4);
+        if (h >> 30 == 2) {
+            continue;
+        }
+        n = h >> 30 == 1 ? 2 : (h >> 16 & 0x3fff) + 1;
+        if (n > dwords - i) {
+            qemu_log_mask(LOG_GUEST_ERROR, "r100: packet %08x is cut\n", h);
+            return;
+        }
+        for (k = 0; k < n; k++) {
+            d[k] = mc_read(s, base + i++ * 4);
+        }
+        cp_packet(s, h, d, n);
+    }
+}
+
 static void cp_run(ATIVGAState *s)
 {
     uint32_t mask = (2u << (REG(CP_RB_CNTL) & 63)) - 1, mode;
@@ -1573,7 +1823,7 @@ static void cp_run(ATIVGAState *s)
     g_autofree uint32_t *d = NULL;
 
     mode = REG(CP_CSQ_CNTL) >> 28;
-    if ((mode != 2 && mode != 4) || getenv("R100_NOCP")) {
+    if ((mode != 2 && mode != 4 && mode != 8) || getenv("R100_NOCP")) {
         return;                         /* it is off */
     }
     if (s->ucode < 256 || base & 0xfff || !REG(CP_RB_CNTL)) {
@@ -1589,7 +1839,7 @@ static void cp_run(ATIVGAState *s)
         if (h >> 30 == 2) {
             continue;
         }
-        n = (h >> 16 & 0x3fff) + 1;
+        n = h >> 30 == 1 ? 2 : (h >> 16 & 0x3fff) + 1;
         if (n > ((wptr - s->rptr) & mask)) {
             qemu_log_mask(LOG_GUEST_ERROR, "r100: packet %08x is cut\n", h);
             s->rptr = wptr;
@@ -1599,18 +1849,11 @@ static void cp_run(ATIVGAState *s)
             d[i] = NEXT();
         }
 #undef NEXT
-        if (h >> 30 == 0) {
-            for (i = 0; i < n; i++) {
-                uint32_t r = (h & 0x1fff) * 4 + (h & BIT(15) ? 0 : i * 4);
-                ati_r100_mmio(s, r, d[i]);
-            }
-        } else if (h >> 30 == 3 && (h >> 8 & 0xff) == 0x29 && n >= 2) {
-            draw(s, d[0], d[1], d + 2, n - 2);
-        } else if (h >> 30 == 3 && (h >> 8 & 0xff) == 0x94) {
-            host_packet(s, d, n);
-        } else if (h >> 30 != 3 || (h >> 8 & 0xff) != 0x10) {
-            qemu_log_mask(LOG_GUEST_ERROR, "r100: packet %08x\n", h);
-        }
+        cp_packet(s, h, d, n);
+    }
+    if (!(REG(CP_RB_CNTL) & BIT(27)) && REG(0x070c)) {      /* CP_RB_RPTR_ADDR */
+        uint32_t v = cpu_to_le32(s->rptr);
+        pci_dma_write(&s->dev, REG(0x070c) & ~3u, &v, 4);
     }
 }
 
@@ -1749,12 +1992,61 @@ static const GraphicHwOps r100_ops = {
 
 /* ---------------------------------------------------------- registers */
 
+/* CLOCK_CNTL_INDEX and _DATA: the PLL's registers. The test counter runs,
+ * ATI's BIOS waits for it. */
+bool ati_r100_pll(ATIVGAState *s, hwaddr addr, uint64_t *val, unsigned size,
+                  bool write)
+{
+    /* as ATI's BIOS leaves them: 27 MHz / 12, memory and engine 166 MHz */
+    static uint32_t pll[64] = { [0x02] = 0x0000a300, [0x03] = 0x000c, [0x04] = 0x000300b2,
+        [0x05] = 0x000300b2, [0x06] = 0x000300b2, [0x07] = 0x000300b2, [0x08] = 0x00c3,
+        [0x0a] = 0x0025250c, [0x0c] = 0x0000a300, [0x0d] = 0x1, [0x0e] = 0x0000a300,
+        [0x12] = 0x1, [0x2b] = 0x000c };
+    static uint32_t index, count;
+    const int bit = (addr & 3) * 8;
+    const uint32_t mask = (size == 4 ? ~0u : (1u << size * 8) - 1) << bit;
+    uint32_t *r;
+
+    if (addr < CLOCK_CNTL_INDEX || addr >= CLOCK_CNTL_DATA + 4) {
+        return false;
+    }
+    r = addr < CLOCK_CNTL_DATA ? &index : &pll[index & 63];
+    if (write) {
+        if (r == &index || index & BIT(7)) {
+            *r = (*r & ~mask) | ((uint32_t)*val << bit & mask);
+        }
+    } else {
+        uint32_t v = *r;
+        if (r != &index && (index & 63) == 0x13) {
+            v = (v & 0xffffff) | (++count % 255 + 1) << 24;
+        }
+        if (r != &index && ((index & 63) == 3 || (index & 63) == 0x2b)) {
+            v &= ~BIT(15);              /* an update of the dividers is over */
+        }
+        *val = (v & mask) >> bit;
+    }
+    return true;
+}
+
 /* true: handled here alone */
 bool ati_r100_read(ATIVGAState *s, hwaddr addr, uint64_t *val)
 {
     int64_t in;
 
+    if (getenv("R100_MEM") && addr == CNFG_MEMSIZE) {
+        *val = atoi(getenv("R100_MEM")) << 20;
+        return true;
+    }
+    if (getenv("R100_MEM") && addr == CONFIG_APER_SIZE) {
+        *val = s->vga.vram_size;
+        return true;
+    }
     switch (addr) {
+    case 0x0210:                        /* CRTC_VLINE_CRNT_VLINE */
+        frame_now(&in);
+        *val = (uint32_t)(in * 525 / FRAME_NS) << 16;
+        return true;
+    case 0x03fc:                        /* CRTC2_STATUS */
     case CRTC_STATUS:
         frame_now(&in);
         *val = in >= FRAME_NS - BLANK_NS;
@@ -1788,6 +2080,12 @@ bool ati_r100_read(ATIVGAState *s, hwaddr addr, uint64_t *val)
     case 0x1c14 ... 0x1e27:
         *val = REG(addr);
         return true;
+    case 0x0790:                        /* DMA_GUI_STATUS, DMA_VID_STATUS: the */
+        *val = 2;                       /* queues are empty, nothing is moved */
+        return true;
+    case 0x07b0:
+        *val = 8;
+        return true;
     }
     return false;
 }
@@ -1797,10 +2095,6 @@ bool ati_r100_write(ATIVGAState *s, hwaddr addr, uint32_t data)
     int64_t in;
 
     switch (addr) {
-    case SRC_PITCH_OFFSET:              /* QEMU's have no FB_BASE */
-    case DST_PITCH_OFFSET:
-        ati_r100_pass(s, addr, data - (FB_BASE >> 10));
-        return true;
     case CRTC_OFFSET:
         if (!(s->vga.vbe_regs[VBE_DISPI_INDEX_ENABLE] & VBE_DISPI_ENABLED)) {
             return false;
@@ -1812,21 +2106,12 @@ bool ati_r100_write(ATIVGAState *s, hwaddr addr, uint32_t data)
         s->regs.crtc_offset = data & 0x87ffffff;
         flip_timer(s);
         return true;
-    case DST_HEIGHT_WIDTH:
-        if ((REG(0x146c) >> 24 & 7) == 3) {
-            host_begin(s, data);
-            return true;
-        }
-        if (REG(0x146c) & 8) {
-            qemu_log_mask(LOG_UNIMP, "r100: clip for a blit\n");
-        }
-        break;
+    }
+    if (addr >= 0x1404 && addr < 0x1800 && e2_write(s, addr, data)) {
+        return true;
     }
     REG(addr) = data;
     switch (addr) {
-    case 0x17c0 ... 0x17e0:             /* HOST_DATA0 to 7 and _LAST */
-        host_data(s, data);
-        return true;
     case SE_PORT_DATA0 ... SE_PORT_DATA0 + 0x3c:
         port_data(s, data);
         return true;
@@ -1856,6 +2141,15 @@ bool ati_r100_write(ATIVGAState *s, hwaddr addr, uint32_t data)
     case OV0_REG_LOAD + 4 ... OV0_SCALE_CNTL - 4:
     case OV0_SCALE_CNTL + 4 ... OV0_LAST:
         return true;
+    case 0x15e0 ... 0x15f4:             /* SCRATCH_UMSK and _ADDR */
+        if (REG(0x0770) >> (addr - 0x15e0) / 4 & 1) {
+            uint32_t v = cpu_to_le32(data);
+            pci_dma_write(&s->dev, (REG(0x0774) & ~31u) + (addr - 0x15e0), &v, 4);
+        }
+        return true;
+    case CP_IB_BUFSZ:
+        cp_indirect(s, data & 0x7fffff);
+        return true;
     case CP_RB_WPTR:
     case CP_CSQ_CNTL:
         cp_run(s);
@@ -1868,8 +2162,18 @@ bool ati_r100_write(ATIVGAState *s, hwaddr addr, uint32_t data)
     return false;
 }
 
+static QEMUTimer *pciid_t;
+static void id_on(void *o)              /* once the vgabios has started */
+{
+    ATIVGAState *s = o;
+    pci_set_word(s->dev.config + PCI_DEVICE_ID, strtoul(getenv("R100_PCIID"), NULL, 16));
+}
 void ati_r100_init(ATIVGAState *s)
 {
+    if (getenv("R100_PCIID")) {
+        pciid_t = timer_new_ms(QEMU_CLOCK_VIRTUAL, id_on, s);
+        timer_mod(pciid_t, 700);
+    }
     if (s->dev_id == PCI_DEVICE_ID_ATI_RADEON_QY) {
         graphic_console_set_hwops(s->vga.con, &r100_ops, s);
     }
@@ -1881,10 +2185,14 @@ void ati_r100_reset(ATIVGAState *s)
     timer_del(&s->flip_timer);
     s->flip_waits = false;
     s->rptr = s->ucode = s->nport = 0;
-    s->host_on = false;
     memset(s->r100, 0, sizeof(s->r100));
     memset(s->ov0, 0, sizeof(s->ov0));
     s->ov0_waits = s->ov0_shown = false;
     s->ov0_frame = 0;
     REG(BUS_CNTL) = BIT(6);
+    REG(0x0144) = 0x01e21a2a;           /* memory timing; CAS latency 3 */
+    REG(0x0158) = 0x00300031;
+    if (getenv("R100_B1")) {
+        s->regs.bios_scratch[1] = strtoul(getenv("R100_B1"), NULL, 16);
+    }
 }

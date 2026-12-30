@@ -12,7 +12,7 @@ C32   = wcc386 -q -wx -s -zls -mf -DVXD32 -ei -oeatxhn -4s -d0 -wcd=303 -I. -I$(
 CDLL  = -O2 -march=pentium -mtune=pentium-mmx -std=gnu11 -Wall -Wextra -Wno-unused-parameter -ffreestanding
 
 DRV = enable init modes scrsw dibcall palette control dddrv rt16 accel pointer bitmaps
-OBJ = $(DRV:%=$(B)/%.obj) $(B)/u4d.obj $(B)/dibwait.obj $(B)/dibthunk.obj $(B)/sswhook.obj
+OBJ = $(DRV:%=$(B)/%.obj) $(B)/u4d.obj $(B)/dibwait.obj $(B)/fast.obj $(B)/dibthunk.obj $(B)/sswhook.obj
 
 all: $(B)/atim6.drv $(B)/atim6.vxd $(B)/atim6dd.dll $(B)/atim6gl.dll $(B)/atim6.inf xp
 # Windows XP; MinGW-w64 alone builds it
@@ -20,7 +20,7 @@ xp: $(B)/atim6mp.sys $(B)/atim6xp.dll $(B)/test/atim6xp.dll $(B)/atim6ogl.dll $(
 
 $(B)/%.obj: drv/%.c m6info.h line.h drv/m6drv.h | $(B)
 	$(C16) -fo=$@ $<
-$(B)/u4d.obj $(B)/dibwait.obj: $(B)/%.obj: drv/%.asm | $(B)
+$(B)/u4d.obj $(B)/dibwait.obj $(B)/fast.obj: $(B)/%.obj: drv/%.asm | $(B)
 	wasm -q -fo=$@ $<
 # without the jumps for what drv/ has itself
 $(B)/dibthunk.asm: $(V)/dibthunk.asm Makefile | $(B)

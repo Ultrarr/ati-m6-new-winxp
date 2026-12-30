@@ -86,12 +86,13 @@ static void init_bm(DWORD dev)
 {
     DWORD n, phys = 0, lin;
     for (n = M6_BM_PAGES; n >= 16; n /= 2) {
-        lin = _PageAllocate(n + 1, PG_SYS, 0, 0, 0, 0xFFFFF, &phys, PAGEFIXED | PAGECONTIG | PAGEUSEALIGN);
+        lin = _PageAllocate(2 * n + 1, PG_SYS, 0, 0, 0, 0xFFFFF, &phys, PAGEFIXED | PAGECONTIG | PAGEUSEALIGN);
         if (!lin)
             continue;
         info->bm_lin = lin;
         info->bm_phys = phys;
         info->bm_pages = n + 1;
+        info->vb_pages = n;
         /* the upper half are status bits that a 1 clears */
         pci_write(dev, 4, (pci(dev, 4) & 0xFFFF) | 4);
         return;

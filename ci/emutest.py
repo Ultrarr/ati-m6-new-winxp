@@ -213,9 +213,13 @@ def test(a, base, name, lines, want, timeout):
         ok = False
     ran = [s for s in log.splitlines() if s.startswith("RUN exit")]
     ok = ok and ran == ["RUN exit 0"] * len(lines) and all(w in log for w in want) and "FAIL" not in log
+    if name == "d3dtest_8mb":
+        # Check local bytes independently of the RAM-backed texture heap.
+        heaps = re.findall(r"driver heap 0: flags 1, ([0-9a-f]+)-([0-9a-f]+)", log)
+        ok = ok and any(int(b, 16) - int(a, 16) + 1 == 7588 * 1024 for a, b in heaps)
     if name == "d3dtest_8mb" and not ok:
         for line in log.splitlines():
-            if "KiB video memory" in line or "texture uploads" in line:
+            if "KiB video memory" in line or "texture uploads" in line or "driver heap " in line:
                 print(f"{name}: {line}")
     if name.startswith("d3dtest"):
         ok = scene_sums(m, log) and ok
@@ -244,7 +248,8 @@ def main():
         ("gdiddraw", [r"C:\GDITEST.EXE /B 16 /D /N 8000 /T 0"], ["GDITEST: PASS"], 300),
         ("d3dtest", [r"C:\D3DTEST.EXE"], ["D3DTEST: PASS"], 420),
         # The HAL heap excludes the 640x480x16 primary and the 4 KiB cursor.
-        ("d3dtest_8mb", [r"C:\D3DTEST.EXE"], ["7588 KiB video memory", "full and partial texture uploads OK", "D3DTEST: PASS"], 420),
+        ("d3dtest_8mb", [r"C:\D3DTEST.EXE /P"], ["driver heap 1: flags 1,", "textures allocated with local memory full",
+                                               "full and partial texture uploads OK", "D3DTEST: PASS"], 420),
         ("d3dtest_32", [r"C:\D3DTEST.EXE /T"], ["D3DTEST: PASS"], 420),
         ("d3dtest_stencil", [r"C:\D3DTEST.EXE /D"], ["D3DTEST: PASS"], 420),
         ("d3dold", [r"C:\D3DOLD.EXE"], ["D3DOLD: PASS"], 240),

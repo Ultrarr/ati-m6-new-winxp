@@ -5,10 +5,11 @@
  * fails when more than 2% of the pixels do (edges may differ by a pixel;
  * in "perspective" 5%: both devices approximate it).
  *
- *   D3DTEST [/V] [/D] [/T] [/A | /M | /N]
+ *   D3DTEST [/V] [/D] [/T] [/A | /M | /N | /P]
  *     /V also prints the first pixels that differ
  *     /D a depth buffer of 24 bits and 8 of stencil, and scenes that need it
  *     /T a render target of 32 bits
+ *     /P fills local memory before creating PCI GART textures
  *     /A puts the textures into AGP memory, /M and /N only every other one
  *
  * Results go to C:\D3DTEST.LOG and to port E9 (the emulators' debug port).
@@ -248,6 +249,10 @@ static HRESULT make_texture(int kind, DWORD caps, DWORD caps2, IDirectDrawSurfac
         caps = DDSCAPS_VIDEOMEMORY;
         caps2 = 0;
     }
+    if (agp == 'p' && !(caps & DDSCAPS_SYSTEMMEMORY)) {
+        caps = DDSCAPS_VIDEOMEMORY;
+        caps2 = 0;
+    }
     n = caps & DDSCAPS_NONLOCALVIDMEM ? fill_up(room, sizeof room / sizeof *room) : 0;
     hr = surface(DDSCAPS_TEXTURE | caps, caps2, w, h, f, mips ? 7 : 1, out);
     for (int i = 0; i < n; i++)
@@ -321,9 +326,22 @@ static HRESULT open_dev(struct dev *v, const GUID *id, DWORD memory)
     TRY(surface(DDSCAPS_ZBUFFER | memory, 0, W, H, &z, 1, &v->zb));
     TRY(IDirectDrawSurface7_AddAttachedSurface(v->rt, v->zb));
     TRY(IDirect3D7_CreateDevice(d3d, id, v->rt, &v->d));
+    IDirectDrawSurface7 *room[128];
+    int count = 0;
+    if (agp == 'p' && memory == DDSCAPS_VIDEOMEMORY) {
+        IDirectDrawSurface7 *probe;
+        count = fill_up(room, sizeof room / sizeof *room);
+        if (!count || SUCCEEDED(surface(DDSCAPS_TEXTURE | DDSCAPS_VIDEOMEMORY | DDSCAPS_LOCALVIDMEM, 0,
+                                        64, 64, &formats[T565], 1, &probe)))
+            return E_FAIL;
+    }
     for (int i = 0; i < NTEX; i++)
         TRY(make_texture(i, memory == DDSCAPS_SYSTEMMEMORY ? memory : 0,
                          memory == DDSCAPS_SYSTEMMEMORY ? 0 : DDSCAPS2_TEXTUREMANAGE, &v->tex[i]));
+    for (int i = 0; i < count; i++)
+        IDirectDrawSurface7_Release(room[i]);
+    if (count)
+        say("D3DTEST: textures allocated with local memory full");
     if (memory == DDSCAPS_VIDEOMEMORY)
         TRY(surface(DDSCAPS_TEXTURE | DDSCAPS_3DDEVICE | memory, 0, 128, 64, &formats[T4444], 1, &v->drawn));
     D3DVIEWPORT7 vp = { 0, 0, W, H, 0, 1 };

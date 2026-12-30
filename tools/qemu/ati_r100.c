@@ -211,10 +211,17 @@ typedef struct {
 } Vertex;
 
 typedef struct {
+    const uint8_t *local;
+    uint32_t addr;
+} ImageLevel;
+
+typedef struct {
+    ATIVGAState *device;
+    bool cube;
     int w, h, bpp, format, levels;
-    const uint8_t *level[12];
+    ImageLevel level[12];
     int pitch[12];
-    const uint8_t *face[6];     /* of a cube map */
+    ImageLevel face[6];     /* of a cube map */
 } Texture;
 
 typedef struct {
@@ -245,6 +252,52 @@ static bool is_dxt(const Texture *t)
     return t->format >= 12 && t->format < 16;
 }
 
+/* Local textures can be accessed directly. For host textures translate
+ * each fetch, not just the first page of the image. The two windows are
+ * distinct: AIC walks the Radeon table, AGP goes to the host bridge. */
+static bool image_level(ATIVGAState *s, ImageLevel *im, uint32_t addr,
+                        uint32_t pitch, int rows)
+{
+    uint32_t agp = REG(0x014c), end;  /* MC_AGP_LOCATION */
+
+    if (!pitch || pitch > 8192 || !rows || pitch * rows - 1 > UINT32_MAX - addr) {
+        return false;
+    }
+    im->addr = addr;
+    im->local = video(s, addr, pitch * rows);
+    if (im->local) {
+        return true;
+    }
+    end = addr + pitch * rows - 1;
+    return !(REG(BUS_CNTL) & BIT(6)) &&
+           (((REG(AIC_CNTL) & 1) && addr >= REG(AIC_LO_ADDR) &&
+             end <= REG(AIC_HI_ADDR)) ||
+            (agp && agp != 0xffffffc0 && addr >= (agp << 16) &&
+             end <= (agp | 0xffff)));
+}
+
+/* All formats have aligned fetches of at most 16 bytes. They cannot
+ * straddle a 4 KiB page, including a DXT block or a packed YUV pair. */
+static const uint8_t *texture_bytes(ATIVGAState *s, const ImageLevel *im,
+                                    uint32_t off, uint32_t size, uint8_t *buf)
+{
+    uint32_t a, page = 0;
+
+    if (im->local) {
+        return im->local + off;
+    }
+    a = im->addr + off;
+    if ((REG(AIC_CNTL) & 1) && a >= REG(AIC_LO_ADDR) && a <= REG(AIC_HI_ADDR)) {
+        pci_dma_read(&s->dev, REG(AIC_PT_BASE) +
+                     ((a - REG(AIC_LO_ADDR)) >> 12) * 4, &page, 4);
+        a = (le32_to_cpu(page) & ~0xfffu) | (a & 0xfff);
+    } else {
+        a = REG(0x0170) + (a - (REG(0x014c) << 16));
+    }
+    pci_dma_read(&s->dev, a, buf, size);
+    return buf;
+}
+
 /* a chain of levels, each row padded to 32 bytes */
 static bool get_texture(ATIVGAState *s, int n, Texture *t)
 {
@@ -253,6 +306,8 @@ static bool get_texture(ATIVGAState *s, int n, Texture *t)
     uint32_t f = REG(PP_TX(n, TXFORMAT)), ofs = REG(PP_TX(n, TXOFFSET));
     int i, rows;
 
+    t->device = s;
+    t->cube = false;
     t->format = f & 31;
     t->w = 1 << (f >> 8 & 15);
     t->h = 1 << (f >> 12 & 15);
@@ -282,16 +337,15 @@ static bool get_texture(ATIVGAState *s, int n, Texture *t)
         t->w = (size & 0x7ff) + 1;
         t->h = (size >> 16 & 0x7ff) + 1;
         t->pitch[0] = REG(PP_TEX_PITCH(n)) + 32;
-        t->level[0] = video(s, ofs, t->pitch[0] * t->h);
         if (is_dxt(t) || t->levels > 1 || (filter >> 23 & 7) != 2 ||
             (filter >> 27 & 7) != 2 || f & BIT(30) || t->pitch[0] & 31 ||
-            t->pitch[0] < t->w * t->bpp / 8 || !t->level[0]) {
+            t->pitch[0] < t->w * t->bpp / 8 ||
+            !image_level(s, &t->level[0], ofs, t->pitch[0], t->h)) {
             qemu_log_mask(LOG_GUEST_ERROR,
                           "r100: texture of %dx%d, pitch %d, format %08x, "
                           "filter %08x\n", t->w, t->h, t->pitch[0], f, filter);
             return false;
         }
-        memset(t->face, 0, sizeof(t->face));
         return true;
     }
     for (i = 0; i < t->levels; i++) {
@@ -301,14 +355,12 @@ static bool get_texture(ATIVGAState *s, int n, Texture *t)
                           : w * t->bpp / 8;
         t->pitch[i] = (t->pitch[i] + 31) & ~31;
         rows = dxt ? (h + 3) / 4 : h;
-        t->level[i] = video(s, ofs, t->pitch[i] * rows);
-        if (!t->level[i]) {
+        if (!image_level(s, &t->level[i], ofs, t->pitch[i], rows)) {
             qemu_log_mask(LOG_GUEST_ERROR, "r100: texture at %08x\n", ofs);
             return false;
         }
         ofs += t->pitch[i] * rows;
     }
-    memset(t->face, 0, sizeof(t->face));
     if (f & BIT(30)) {                  /* +X -X +Y -Y +Z, and -Z in TXOFFSET */
         uint32_t size = f >> 8 & 15;
         rows = is_dxt(t) ? (t->h + 3) / 4 : t->h;
@@ -319,11 +371,11 @@ static bool get_texture(ATIVGAState *s, int n, Texture *t)
                           f, REG(PP_CUBIC_FACES(n)), REG(PP_TX(n, TXFILTER)));
             return false;
         }
+        t->cube = true;
         t->face[5] = t->level[0];
         for (i = 0; i < 5; i++) {
             ofs = REG(PP_CUBIC_OFFSET(n) + 4 * i);
-            t->face[i] = ofs & 31 ? NULL : video(s, ofs, t->pitch[0] * rows);
-            if (!t->face[i]) {
+            if (ofs & 31 || !image_level(s, &t->face[i], ofs, t->pitch[0], rows)) {
                 qemu_log_mask(LOG_GUEST_ERROR, "r100: face at %08x\n", ofs);
                 return false;
             }
@@ -378,7 +430,8 @@ static void unpack565(uint32_t v, double *c)
 static void texel(const Texture *t, int l, int x, int y, double *c,
                   uint32_t *raw)
 {
-    const uint8_t *p = t->level[l];
+    uint8_t buf[16] = { 0 };
+    const uint8_t *p;
     uint32_t v;
     int i;
 
@@ -386,7 +439,8 @@ static void texel(const Texture *t, int l, int x, int y, double *c,
         int size = t->bpp == 4 ? 8 : 16, k;
         uint32_t c0, c1;
         double e[4][4];
-        p += y / 4 * t->pitch[l] + x / 4 * size;
+        p = texture_bytes(t->device, &t->level[l],
+                          y / 4 * t->pitch[l] + x / 4 * size, size, buf);
         k = (y & 3) * 4 + (x & 3);
         const uint8_t *q = p + size - 8;
         c0 = lduw_le_p(q);
@@ -415,7 +469,13 @@ static void texel(const Texture *t, int l, int x, int y, double *c,
         *raw = 0;
         return;
     }
-    p += y * t->pitch[l] + x * t->bpp / 8;
+    bool yuv = t->format == 10 || t->format == 11;
+    p = texture_bytes(t->device, &t->level[l], y * t->pitch[l] +
+                      (yuv ? (x & ~1) * 2 : x * t->bpp / 8),
+                      yuv ? 4 : t->bpp / 8, buf);
+    if (yuv && (x & 1)) {
+        p += 2;
+    }
     v = t->bpp == 8 ? *p : t->bpp == 16 ? lduw_le_p(p) : ldl_le_p(p);
     *raw = v;
     c[3] = 255;
@@ -448,7 +508,7 @@ static void texel(const Texture *t, int l, int x, int y, double *c,
         }
         break;
     case 10: case 11: {                 /* Y U Y V, U Y V Y: video's colours */
-        const uint8_t *q = t->level[l] + y * t->pitch[l] + (x & ~1) * 2;
+        const uint8_t *q = p - (x & 1) * 2;
         double luma = 1.164 * (q[(x & 1) * 2 + (t->format == 11)] - 16);
         double u = q[t->format == 10] - 128, w = q[2 + (t->format == 10)] - 128;
         c[0] = MIN(MAX(luma + 2.018 * u, 0), 255);
@@ -737,7 +797,7 @@ static bool bump(Target *t, double st[3][3], const Print *print)
     double d[4], m[4];
 
     if (n > 1 || !(pp & BIT(6)) || !(pp >> (4 + n) & 1) ||
-        t->tex[2].format != 18 || t->tex[n].face[0]) {
+        t->tex[2].format != 18 || t->tex[n].cube) {
         qemu_log_mask(LOG_UNIMP, "r100: bump mapping, PP_CNTL %08x\n", pp);
         return false;
     }
@@ -791,7 +851,7 @@ static void pixel(Target *t, int x, int y, double depth, const double *diffuse,
     for (n = 0; n < 3; n++) {
         if (pp >> (4 + n) & 1 && !(n == 2 && pp & BIT(26))) {
             Texture *u = &t->tex[n];
-            if (u->face[0]) {
+            if (u->cube) {
                 to_face(u, st[n]);
             }
             if (REG(PP_TX(n, TXFORMAT)) & BIT(29)) {    /* chroma key */
@@ -1124,7 +1184,7 @@ static void triangle(Target *t, const Vertex *v0, const Vertex *v1,
                 if (!(pp >> (4 + n) & 1)) {
                     continue;
                 }
-                if (t->tex[n].face[0]) {
+                if (t->tex[n].cube) {
                     for (i = 0; i < 3; i++) {
                         uv[n][i] = at(&st[n][i], px, py);
                     }
@@ -2073,6 +2133,8 @@ bool ati_r100_read(ATIVGAState *s, hwaddr addr, uint64_t *val)
         return true;
     case CLR_CMP_CNTL ... CLR_CMP_MASK:
     case BUS_CNTL:
+    case 0x014c:                       /* MC_AGP_LOCATION */
+    case 0x0170:                       /* AGP_BASE */
     case AIC_CNTL ... AIC_HI_ADDR:
     case CP_RB_BASE ... CP_RB_CNTL:
     case CP_RB_WPTR ... CP_CSQ_CNTL:

@@ -99,6 +99,61 @@ static void init_bm(DWORD dev)
     }
 }
 
+/* The mini-VDD loads before the chipset miniport negotiates a rate.
+ * Only UpdateNonLocalHeap, later, supplies a usable mapping. */
+static BOOL agp_capable(DWORD dev)
+{
+    DWORD cap, i;
+    if (!(pci(dev, 4) & 0x100000ul))
+        return FALSE;
+    cap = pci(dev, 0x34) & 0xFC;
+    for (i = 0; i < 48 && cap >= 0x40 && cap <= 0xF4; i++) {
+        DWORD id = pci(dev, cap);
+        if ((id & 255) == 2)
+            return TRUE;
+        cap = (id >> 8) & 0xFC;
+    }
+    return FALSE;
+}
+
+/* On PCI, reserve a texture-only heap on small boards. No chipset GART:
+ * keep every page fixed for the lifetime of the mini-VDD. Only the page
+ * table has to be contiguous. Its first page is for the ring and vertices. */
+static void init_textures(DWORD dev)
+{
+    DWORD free, lockable = 0, n, phys = 0, lin, i;
+    DWORD *pt;
+    info->agp = agp_capable(dev) && agp_capable(0);
+    if (info->agp || !info->bm_pages || info->vram > (8ul << 20))
+        return;
+    free = _GetFreePageCount(&lockable);
+    if (free > lockable)
+        free = lockable;
+    for (n = 4096; n >= 1024; n /= 2) {
+        if (n > free / 3 || free - n < 6144)
+            continue;
+        pt = (DWORD *)_PageAllocate(1 + n / 1024, PG_SYS, 0, 0, 0, 0xFFFFF, &phys, PAGEFIXED | PAGECONTIG | PAGEUSEALIGN);
+        if (!pt)
+            continue;
+        lin = _PageAllocate(n, PG_SYS, 0, 0, 0, 0, NULL, PAGEFIXED);
+        if (lin && _CopyPageTable(lin >> 12, n, pt + 1024, 0)) {
+            for (i = 0; i < n && (pt[1024 + i] & 1); i++)
+                pt[1024 + i] &= 0xFFFFF000ul;
+            if (i == n) {
+                for (i = 0; i < 1024; i++)
+                    pt[i] = info->bm_phys + 4096 * (1 + (i < info->bm_pages - 1 + info->vb_pages ? i : 0));
+                info->pci_pt = phys;
+                info->tex_lin = lin;
+                info->tex_bytes = n << 12;
+                return;
+            }
+        }
+        if (lin)
+            _PageFree((PVOID)lin, 0);
+        _PageFree(pt, 0);
+    }
+}
+
 static BOOL init_card(void)
 {
     DWORD dev = find_card(), aux;
@@ -129,6 +184,7 @@ static BOOL init_card(void)
         return FALSE;
     info->vram -= 4096;         /* for the pointer's image */
     init_bm(dev);
+    init_textures(dev);
     return TRUE;
 }
 

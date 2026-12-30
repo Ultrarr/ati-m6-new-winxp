@@ -4,7 +4,7 @@
 #ifndef M6INFO_H
 #define M6INFO_H
 
-#define M6_VERSION   5
+#define M6_VERSION   6
 #define M6_MODES     48         /* the most modes taken from the BIOS */
 #define M6_HAL_OFS   4096       /* the DirectDraw part (drv/dddrv.c) starts here */
 #define M6_PAGES     4          /* 4 KiB pages allocated in all */
@@ -12,6 +12,7 @@
 #define M6_PITCH     64         /* the engine's pitches are multiples of this, bytes */
 #define OV_WIDTH     2048       /* the largest picture for the overlay */
 #define OV_HEIGHT    1152
+#define M6_AGP_SIZE  (16ul << 20)  /* reserved by DirectDraw, committed on demand */
 #define M6_BM_PAGES  64         /* pages of the command ring, a power of 2 */
 #define M6_VB_PAGES  64         /* and as many at most for vertices that an indexed mesh shares */
 
@@ -57,6 +58,9 @@ typedef struct {
     volatile DWORD reinit;      /* a mode was set: the engine's registers are lost */
     DWORD bm_lin, bm_phys, bm_pages;    /* one block: a page for the chip's page table, then the ring; 0: none */
     DWORD vb_pages;             /* behind the ring in the same block, a power of 2 or 0 */
+    DWORD pci_pt;               /* physical address of the extended AIC table, or zero */
+    DWORD agp;                  /* AGP capabilities on adapter and host bridge */
+    DWORD tex_lin, tex_gpu, tex_bytes;  /* extra texture heap, in CPU and chip address spaces */
     DWORD nmodes;
     M6MODE modes[M6_MODES];
     M6CB32 cb;
@@ -89,6 +93,7 @@ typedef struct {
 #define R_HOST_PATH_CNTL     0x0130
 #define   HDP_INVALIDATE     0x08000000ul   /* the CPU's reads must not come from an old buffer */
 #define R_MC_FB_LOCATION     0x0148     /* the frame buffer's place in the chip's address space / 64 KB */
+#define R_AGP_BASE           0x0170
 #define R_MC_AGP_LOCATION    0x014C
 #define R_AIC_CNTL           0x01D0     /* the page table for addresses in the PC's memory */
 #define R_AIC_PT_BASE        0x01D8

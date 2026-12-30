@@ -36,7 +36,7 @@ THE SOFTWARE.
 /* In the memory of the VxD, so that DDRAW can read it at any time */
 typedef struct {
     DDHALINFO_t                 info;
-    VIDMEM_t                    heap[1];
+    VIDMEM_t                    heap[2];
     DDHAL_DDCALLBACKS_t         dd;
     DDHAL_DDSURFACECALLBACKS_t  surf;
     DDHAL_DDPALETTECALLBACKS_t  pal;
@@ -155,6 +155,27 @@ BOOL DDCreateDriverObject( int bReset )
         h->info.lpdwFourCC = h->fourcc;
     }
     if( cb->d3d_global ) {
+        if( m6->agp || m6->pci_pt ) {
+            VIDMEM_t FAR *v = &h->heap[1];
+
+            h->info.vmiData.dwNumHeaps = 2;
+            v->dwFlags = VIDMEM_ISLINEAR;
+            v->ddsCaps.dwCaps = v->ddsCapsAlt.dwCaps = DDSCAPS_BACKBUFFER | DDSCAPS_FRONTBUFFER |
+                DDSCAPS_PRIMARYSURFACE | DDSCAPS_OFFSCREENPLAIN | DDSCAPS_OVERLAY | DDSCAPS_ZBUFFER |
+                DDSCAPS_3DDEVICE | DDSCAPS_FLIP;
+            if( m6->agp ) {
+                v->dwFlags |= VIDMEM_ISNONLOCAL;
+                v->fpStart = 0;
+                v->fpEnd = M6_AGP_SIZE - 1;
+                h->info.ddCaps.dwCaps2 |= DDCAPS2_NONLOCALVIDMEM;
+                h->info.ddCaps.ddsCaps.dwCaps |= DDSCAPS_NONLOCALVIDMEM;
+            } else {
+                /* Without a chipset miniport DDRAW drops ISNONLOCAL heaps.
+                 * The VxD has already backed this linear heap with RAM. */
+                v->fpStart = m6->tex_lin;
+                v->fpEnd = m6->tex_lin + m6->tex_bytes - 1;
+            }
+        }
         h->info.ddCaps.dwCaps         |= DDCAPS_3D | DDCAPS_BLTDEPTHFILL;
         h->info.ddCaps.dwCaps2        |= 0x1000;              /* wider than the screen */
         h->info.ddCaps.dwZBufferBitDepths = DDBD_16 | DDBD_32;

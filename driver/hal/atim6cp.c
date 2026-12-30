@@ -80,16 +80,22 @@ static DWORD map_ring(void)
     DWORD *table = (DWORD *)m6->bm_lin, pages = m6->bm_pages - 1 + m6->vb_pages, end, at;
     for (DWORD i = 0; i < 1024; i++)
         table[i] = m6->bm_phys + 4096 * (1 + (i < pages ? i : 0));
+    DWORD span = GART_SIZE + (m6->pci_pt ? m6->tex_bytes : 0);
     end = rd(R_MC_FB_LOCATION) | 0xFFFF;
     at = (end + GART_SIZE) & ~(GART_SIZE - 1);
-    if (at < end || at + GART_SIZE < at)        /* the video memory is at the end */
-        at = card - GART_SIZE;
-    wr(R_AIC_CNTL, rd(R_AIC_CNTL) | 1);
-    wr(R_AIC_PT_BASE, m6->bm_phys);
+    if (at < end || at + span < at)
+        at = (card - span) & ~(GART_SIZE - 1);
+    if (m6->agp && m6->tex_bytes && at <= m6->tex_gpu + m6->tex_bytes - 1 &&
+        at + span - 1 >= m6->tex_gpu)
+        at = card >= span ? (card - span) & ~(GART_SIZE - 1) : m6->tex_gpu + m6->tex_bytes;
+    if (m6->pci_pt)
+        m6->tex_gpu = at + GART_SIZE;
+    write_out();
+    wr(R_AIC_CNTL, rd(R_AIC_CNTL) & ~1u);
+    wr(R_AIC_PT_BASE, m6->pci_pt ? m6->pci_pt : m6->bm_phys);
     wr(R_AIC_LO_ADDR, at);
-    wr(R_AIC_HI_ADDR, at + GART_SIZE - 1);
-    wr(R_MC_AGP_LOCATION, 0xFFFFFFC0);          /* no AGP */
-    wr(R_AGP_COMMAND, 0);
+    wr(R_AIC_HI_ADDR, at + span - 1);
+    wr(R_AIC_CNTL, rd(R_AIC_CNTL) | 1);
     return at;
 }
 
@@ -176,6 +182,16 @@ void engine_init(void)
     vb = NULL;
     card = (rd(R_MC_FB_LOCATION) & 0xFFFF) << 16;
     wr(R_SURFACE_CNTL, SURF_TRANSL_DIS);
+    if (m6->agp && m6->tex_bytes) {
+        /* Keep the AGP command negotiated by the OS. The chipset and
+         * Radeon use the same bus addresses in this window. */
+        wr(R_AGP_BASE, m6->tex_gpu);
+        wr(R_MC_AGP_LOCATION, ((m6->tex_gpu + m6->tex_bytes - 1) & 0xFFFF0000u) | (m6->tex_gpu >> 16));
+    } else {
+        wr(R_MC_AGP_LOCATION, 0xFFFFFFC0);
+        if (!m6->agp)
+            wr(R_AGP_COMMAND, 0);
+    }
     if (m6->bm_pages && resets < 3 && !start_ring()) {
         resets = 3;                     /* never again */
         ring = 0;

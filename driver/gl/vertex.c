@@ -37,7 +37,8 @@ static DWORD (*backs)[2];               /* colours of the other side */
 #define P_FACES   32                    /* each triangle on its own: offsets, glPolygonMode, both sides */
 #define P_Q       64                    /* texture coordinates may come out with a q */
 static DWORD pipe;
-static BOOL affine;                     /* w is 1 for all vertices */
+static BOOL affine;                     /* an input w of 1 stays 1 */
+static BOOL diagonal;                   /* scale and translate only */
 static GLenum fill[2];                  /* by side */
 static BOOL offsets;                    /* glPolygonOffset has something to do */
 
@@ -270,6 +271,7 @@ static void choose(void)
         update_matrices();
     }
     affine = m[3] == 0 && m[7] == 0 && m[11] == 0 && m[15] == 1;
+    diagonal = affine && m[1] == 0 && m[2] == 0 && m[4] == 0 && m[6] == 0 && m[8] == 0 && m[9] == 0;
     pipe = 0;
     if (on[E_LIGHTING]) {
         pipe |= P_LIGHT;
@@ -416,7 +418,14 @@ static inline __attribute__((always_inline)) DWORD positions_of(const ATTR *a, i
         const float *v = (const float *)p;
         float *c = clip[i], x = v[0], y = v[1];
         int code;
-        if (LIKELY(size == 3)) {
+        if (size == 3 && affine && diagonal) {
+            /* Orthographic text and HUD quads. Keep the clip coordinates
+             * for the same clipping and viewport path as other vertices. */
+            c[0] = m[0] * x + m[12];
+            c[1] = m[5] * y + m[13];
+            c[2] = m[10] * v[2] + m[14];
+            c[3] = 1;
+        } else if (LIKELY(size == 3)) {
             float z = v[2];
             c[0] = m[0] * x + m[4] * y + m[8] * z + m[12];
             c[1] = m[1] * x + m[5] * y + m[9] * z + m[13];
@@ -461,7 +470,8 @@ static inline __attribute__((always_inline)) DWORD positions(const ATTR *a, int 
 {
     if (a->size == 3)
         return affine ? positions_of(a, n, to, 3, TRUE) : positions_of(a, n, to, 3, FALSE);
-    return positions_of(a, n, to, a->size, affine);
+    /* With glVertex4 the input w can differ from 1 even for an affine matrix. */
+    return positions_of(a, n, to, a->size, a->size != 4 && affine);
 }
 
 static void eye_positions(const ATTR *a, int n)

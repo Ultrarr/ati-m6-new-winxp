@@ -673,6 +673,18 @@ static void s_near(void)
     see(36, 128, 0, 255, 0, "inside with w = 2");
     see(128, 128, 0, 255, 0, "behind the eye and beyond near/far planes");
     see(30, 128, 0, 0, 0, "outside the projected rectangle");
+
+    /* Switch from scale and translation to a matrix with off-diagonal terms. */
+    glClear(GL_COLOR_BUFFER_BIT);
+    glColor3f(1, 1, 0);
+    glScalef(0.5f, 0.5f, 1);
+    glTranslatef(0.5f, 0, 0);
+    quad(0, 0, 1, 1, 0);
+    glColor3f(0, 0, 1);
+    glRotatef(90, 0, 0, 1);
+    quad(0, 0, 1, 1, 0);
+    see(190, 160, 255, 255, 0, "axis-aligned quad");
+    see(130, 160, 0, 0, 255, "rotated quad");
 }
 static void lit_quad(int x, int y)
 {

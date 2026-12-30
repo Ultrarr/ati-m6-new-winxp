@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Runs the driver on win98rw in QEMU: Radeon 7000 (the M6 for desktops), 16 MB,
+"""Runs the driver on win98rw in QEMU: Radeon 7000 (the M6 for desktops), 8 or 16 MB,
 with the model of its 3D part from tools/qemu.
 
   emutest.py --qemu DIR/qemu-system-i386 --image win98rw.img --runner RUNNER.EXE
@@ -86,11 +86,12 @@ class Machine:
 
     def run(self, end, timeout):
         """boots the machine until its log has the text END; False: it did not"""
+        vram = 8 if self.name == "d3dtest_8mb" else 16
         with open(self.dir / "qemu.out", "wb") as out:
             self.proc = subprocess.Popen(
                 [self.qemu, "-L", "/usr/share/qemu", "-L", "/usr/share/seabios", "-cpu", "pentium3", "-m", "64", "-display", "none", "-no-reboot", "-nic", "none",
                  "-serial", "none", "-debugcon", f"file:{self.log}",
-                 "-vga", "none", "-device", "ati-vga,model=rv100,vgamem_mb=16,guest_hwcursor=true",
+                 "-vga", "none", "-device", f"ati-vga,model=rv100,vgamem_mb={vram},guest_hwcursor=true",
                  "-monitor", f"unix:{self.dir}/mon,server,nowait",
                  "-drive", f"file={self.disk},format=raw,if=ide,cache=writeback", "-boot", "c"],
                 stdout=out, stderr=out, stdin=subprocess.DEVNULL, start_new_session=True)
@@ -238,6 +239,8 @@ def main():
         ("gdibitmap16", [r"C:\GDITEST.EXE /B 16 /M /N 3000 /T 0"], ["the bitmap was in video memory", "GDITEST: PASS"], 300),
         ("gdiddraw", [r"C:\GDITEST.EXE /B 16 /D /N 8000 /T 0"], ["GDITEST: PASS"], 300),
         ("d3dtest", [r"C:\D3DTEST.EXE"], ["D3DTEST: PASS"], 420),
+        # The HAL heap excludes the 640x480x16 primary and the 4 KiB cursor.
+        ("d3dtest_8mb", [r"C:\D3DTEST.EXE"], ["7588 KiB video memory", "full and partial texture uploads OK", "D3DTEST: PASS"], 420),
         ("d3dtest_32", [r"C:\D3DTEST.EXE /T"], ["D3DTEST: PASS"], 420),
         ("d3dtest_stencil", [r"C:\D3DTEST.EXE /D"], ["D3DTEST: PASS"], 420),
         ("d3dold", [r"C:\D3DOLD.EXE"], ["D3DOLD: PASS"], 240),

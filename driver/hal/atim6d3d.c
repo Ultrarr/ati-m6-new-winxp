@@ -2198,6 +2198,10 @@ static BOOL stream_level(LPDDRAWI_DDRAWSURFACE_LCL dl, const SOURCE *s, DWORD w,
     DWORD pitch, words, rows;
     int x;
 
+    /* At 8 MiB the ring wins under pressure. On the 16 MiB test card
+     * direct writes were faster for the larger working set. */
+    if (m6->vram > (8u << 20))
+        return FALSE;
     /* Only DirectX 7 on Windows 98 keeps the source LCL for us. */
     if (!m6->ring || !s->lcl || !(s->lcl->ddsCaps.dwCaps & DDSCAPS_SYSTEMMEMORY) ||
         !(dl->ddsCaps.dwCaps & DDSCAPS_VIDEOMEMORY) || w != s->w || w != g->wWidth ||
